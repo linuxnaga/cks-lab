@@ -1,0 +1,105 @@
+# CKS Lab
+
+A gamified training platform for the **Certified Kubernetes Security Specialist (CKS)** exam. It combines:
+
+- **Lab Arena**: hands-on scenarios in a simulated kubeadm cluster that runs entirely in the browser. You get a real terminal (Xterm.js) and a vi/nano editor, and an automatic verifier checks your work.
+- **Flashcards**: spaced repetition with the SM-2 algorithm (Again / Hard / Good / Easy).
+- **Exam Simulator**: a timed 120-minute exam mode and an untimed practice mode with explanations for every option.
+- **Gamification**: XP, levels, five ranks (Pod Rookie → Node Hardener → Cluster Defender → SecOps Architect → CKS Grandmaster), 15 badges, hints that cost XP, daily streaks and a skill tree across the six CKS domains.
+
+Everything runs client-side. Progress is stored in LocalStorage, and in-progress lab environments are stored in IndexedDB so you can close the tab and resume later. A Prisma/PostgreSQL schema is included for future account sync.
+
+## Quick start
+
+```bash
+npm install
+npm run dev          # http://localhost:3000
+npm test             # unit tests + every lab's reference solution
+npm run typecheck
+npm run build && npm start
+```
+
+Requires Node.js 20.9 or newer.
+
+## Tech stack
+
+Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4, shadcn/ui-style components (Radix), Lucide icons, Framer Motion, Xterm.js, `yaml`, Vitest.
+
+## Project layout
+
+```
+src/
+  app/                      Routes: / (dashboard), /labs, /labs/[id], /flashcards, /exam, /skills
+  components/
+    ui/                     Button, Card, Badge, Progress, Tabs, Dialog
+    layout/app-shell.tsx    Sidebar with level, rank, streak and XP bar
+    lab/                    LabArena, Terminal (xterm line editor), EditorPane (vi/nano), LabList
+    flashcards/             FlashcardDeck (3D flip, SM-2 grading, keyboard shortcuts)
+    exam/                   ExamSimulator (exam + practice modes, results breakdown)
+    skills/                 SkillTree
+    gamification/           XP bar, toasts, level-up modal, badge icons
+  data/
+    labs/labs-001-020.json  Lab batches (20 labs per file)
+    flashcards/flashcards.json
+    questions/questions.json
+  lib/
+    types.ts                Lab, Check, Flashcard, Question, UserProgress, ...
+    domains.ts              The 6 CKS domains, weights, planned lab counts and skills
+    content/                Content registry and load-time validation
+    srs/sm2.ts              SM-2 scheduler
+    gamification/           XP formulas, ranks, badges and the pure progress engine
+    runtime/                The simulated Kubernetes node and cluster (see below)
+    verify/engine.ts        Objective checks against the live runtime
+    storage/                LocalStorage progress store, IndexedDB lab snapshots
+    store/progress-context  React context that wires it all together
+prisma/schema.prisma        PostgreSQL schema for server-side persistence
+tests/                      Vitest suites
+```
+
+## The lab runtime
+
+`src/lib/runtime` is a deterministic, serialisable simulation of a kubeadm control plane node (`controlplane`, Kubernetes v1.31) plus a worker (`node01`).
+
+- **Filesystem**: an in-memory VFS with modes and owners. It is seeded with `/etc/kubernetes/manifests`, `/etc/kubernetes/pki` (simulated PEM certificates and keys), kubeconfigs, `/var/lib/kubelet/config.yaml`, `/etc/falco`, `/etc/apparmor.d`, `/var/lib/etcd`, seccomp profiles and the Kubernetes binaries.
+- **Control plane**: static pod manifests are parsed on every change. An unknown flag, an invalid boolean, a missing or unmounted file, or broken YAML takes the component down exactly like the real kubelet would. While the API server is down, kubectl answers `connection refused` and `crictl ps -a` shows the crashed container.
+- **Cluster API**: objects with validation, Pod Security Admission, RBAC, NetworkPolicy evaluation (pod/namespace selectors, ipBlock, ports, named ports, DNS), Services, Ingress with TLS, Secrets with encryption-at-rest tracking, Deployments/ReplicaSets/DaemonSets reconciling to pods, RuntimeClass, AppArmor and seccomp.
+- **Shell**: pipes, `&&`, `||`, `;`, redirects, heredocs, variables, `$( )`, globs, aliases (`k=kubectl`, `$do`), history and tab completion.
+- **Commands**: `kubectl` (get, describe, apply, create, delete, edit, patch, label, run, expose, exec, logs, auth can-i, rollout, set image, scale and more), `kube-bench` (CIS 1.9 subset evaluated against live state), `trivy`, `falco`, `apparmor_parser`, `aa-status`, `openssl`, `crictl`, `systemctl`, `journalctl`, `etcdctl`, `kubeadm`, `curl`, `wget`, `nc`, `ss`, `ps`, `sha256sum`, `sha512sum`, `vi`, `nano` and the usual coreutils (`cat`, `grep`, `sed`, `awk`, `find`, ...).
+
+`systemctl restart kubelet` reloads the kubelet configuration, so labs can check the file and the running config separately.
+
+## Authoring labs
+
+Labs are JSON. Every lab has a `setup` (files, removed files, chmod/chown, Kubernetes manifests, control plane flag patches, kubelet config overrides, loaded AppArmor profiles, Falco events), `objectives` made of machine-checked `checks`, XP-priced `hints`, a reference `solution` and an `explanation`.
+
+Check types: `fileExists`, `fileContains`, `fileMode`, `fileOwner`, `yamlPath`, `staticPodFlag`, `resourceExists`, `resourceField`, `connectivity`, `commandOutput`, `historyMatches`, `kubeletLoaded`, `apparmorLoaded`, `serviceRestarted`, `apiServerHealthy` and `rbacCan`. `resourceField` and `yamlPath` take a query such as `spec.egress[*].to[*].ipBlock.except` plus a comparator (`equals`, `notEquals`, `contains`, `notContains`, `matches`, `exists`, `absent`, `includes`, `gte`, `lte`).
+
+File content can use templates that are rendered at setup time: `{{cert:CN=shop.example.com;days=365;key=shop}}`, `{{key:shop}}`, `{{binary:<label>}}`, `{{sha256:<path or label>}}` and `{{sha512:<path or label>}}`.
+
+To add a batch, drop `labs-021-040.json` into `src/data/labs/` and add it to `LAB_BATCHES` in `src/lib/content/index.ts`. `tests/labs.test.ts` then checks every lab: the initial state must fail verification, and running the reference solution through the runtime must pass every objective.
+
+## Gamification rules
+
+| Activity | XP |
+| --- | --- |
+| Lab (easy / medium / hard / expert) | 100 / 200 / 350 / 500, +20% under half the time limit, +10% within the limit, 10% on replays |
+| Flashcard review (again / hard / good / easy) | 2 / 5 / 8 / 10 |
+| Practice or exam question | 15 correct, 2 attempted |
+| Passing the exam simulation (67%+) | +250 |
+| Daily streak | 20 + 10 per streak day (max 90) |
+| Badges | 50 to 1,000 each |
+
+Levels follow `50 · L · (L − 1)` XP. Ranks unlock at 0, 2,000, 7,500, 20,000 and 45,000 XP. Hints spend from your spendable XP balance; your lifetime XP, level and rank never go down.
+
+## Content roadmap
+
+| Domain | Weight | Planned labs | Available |
+| --- | --- | --- | --- |
+| 1 Cluster Setup | 15% | 001–030 | 001–020 |
+| 2 Cluster Hardening | 15% | 031–060 | next batches |
+| 3 System Hardening | 15% | 061–090 | |
+| 4 Minimize Microservice Vulnerabilities | 20% | 091–130 | |
+| 5 Supply Chain Security | 20% | 131–170 | |
+| 6 Monitoring, Logging and Runtime Security | 15% | 171–200 | |
+
+All manifests use current APIs (Kubernetes v1.30+): `networking.k8s.io/v1`, `securityContext.appArmorProfile` and Pod Security Admission labels. Deprecated beta APIs and PodSecurityPolicy are not used.

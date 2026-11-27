@@ -1,0 +1,552 @@
+/**
+ * In-memory Kubernetes API: object store, validation, admission (Pod Security,
+ * RuntimeClass) and lightweight controllers (Deployments, DaemonSets, ServiceAccounts).
+ */
+import YAML from "yaml";
+import { type K8sObject, KINDS, clone, deepEqual, kindInfo, matchesSelector, shortHash, isValidCidr, type LabelSelector } from "./k8s";
+import { NODE_IP, WORKER_IP } from "./control-plane";
+import { toBase64 } from "./crypto";
+
+export class ApiError extends Error {
+  constructor(message: string, public code = 422) {
+    super(message);
+  }
+}
+
+export interface ClusterEnv {
+  now(): number;
+  apparmorLoaded(profile: string): boolean;
+  fileExists(path: string): boolean;
+  readFile(path: string): string | undefined;
+  encryptionProvider?(): string;
+}
+
+export interface ClusterEvent {
+  object: string; // Kind/ns/name
+  type: "Normal" | "Warning";
+  reason: string;
+  message: string;
+  at: number;
+}
+
+export interface ClusterState {
+  objects: K8sObject[];
+  events: ClusterEvent[];
+  nextIp: number;
+  rv: number;
+  /** How each Secret is stored in etcd ("identity" or e.g. "aescbc:v1:key1"). */
+  storage?: Record<string, string>;
+}
+
+export interface ApplyResult {
+  action: "created" | "configured" | "unchanged" | "replaced";
+  object: K8sObject;
+  warnings: string[];
+}
+
+const DNS1123 = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
+
+export function objKey(kind: string, name: string, namespace?: string): string {
+  const info = kindInfo(kind);
+  return info?.namespaced ? `${kind}/${namespace ?? "default"}/${name}` : `${kind}//${name}`;
+}
+
+export function refOf(o: K8sObject): string {
+  return objKey(o.kind, o.metadata.name, o.metadata.namespace);
+}
+
+type Spec = Record<string, unknown>;
+type Container = {
+  name: string;
+  image?: string;
+  securityContext?: Record<string, unknown>;
+  ports?: { containerPort: number; name?: string; protocol?: string }[];
+  [k: string]: unknown;
+};
+
+export function podContainers(pod: K8sObject): Container[] {
+  const spec = (pod.spec ?? {}) as Spec;
+  return [...((spec.initContainers as Container[]) ?? []), ...((spec.containers as Container[]) ?? [])];
+}
+
+export class Cluster {
+  state: ClusterState;
+  env: ClusterEnv;
+
+  constructor(env: ClusterEnv, state?: ClusterState) {
+    this.env = env;
+    this.state = state ?? { objects: [], events: [], nextIp: 10, rv: 1000 };
+  }
+
+  // -------------------------------------------------------------------------
+  // Reads
+  // -------------------------------------------------------------------------
+
+  get(kind: string, name: string, namespace?: string): K8sObject | undefined {
+    const key = objKey(kind, name, namespace);
+    return this.state.objects.find((o) => refOf(o) === key);
+  }
+
+  list(kind: string, namespace?: string | null): K8sObject[] {
+    const info = kindInfo(kind);
+    return this.state.objects
+      .filter((o) => o.kind === kind && (!info?.namespaced || namespace === null || namespace === undefined || o.metadata.namespace === namespace))
+      .sort((a, b) => (a.metadata.namespace ?? "").localeCompare(b.metadata.namespace ?? "") || a.metadata.name.localeCompare(b.metadata.name));
+  }
+
+  namespaceLabels(ns: string): Record<string, string> {
+    const obj = this.get("Namespace", ns);
+    return { ...(obj?.metadata.labels ?? {}), "kubernetes.io/metadata.name": ns };
+  }
+
+  eventsFor(o: K8sObject): ClusterEvent[] {
+    const key = refOf(o);
+    return this.state.events.filter((e) => e.object === key);
+  }
+
+  private event(o: K8sObject, type: ClusterEvent["type"], reason: string, message: string) {
+    this.state.events.push({ object: refOf(o), type, reason, message, at: this.env.now() });
+    if (this.state.events.length > 300) this.state.events.splice(0, this.state.events.length - 300);
+  }
+
+  // -------------------------------------------------------------------------
+  // Writes
+  // -------------------------------------------------------------------------
+
+  parseManifests(text: string): K8sObject[] {
+    let docs: unknown[];
+    try {
+      docs = YAML.parseAllDocuments(text).map((d) => {
+        if (d.errors.length) throw new ApiError(`error converting YAML to JSON: yaml: ${d.errors[0].message.split("\n")[0]}`, 400);
+        return d.toJSON();
+      });
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      throw new ApiError(`error converting YAML to JSON: yaml: ${(e as Error).message.split("\n")[0]}`, 400);
+    }
+    const out: K8sObject[] = [];
+    for (const d of docs) {
+      if (d === null || d === undefined) continue;
+      if (typeof d !== "object" || Array.isArray(d)) throw new ApiError("error: unable to decode: Object 'Kind' is missing", 400);
+      const o = d as K8sObject;
+      if (o.kind === "List" && Array.isArray((o as Record<string, unknown>).items)) {
+        out.push(...((o as Record<string, unknown>).items as K8sObject[]));
+        continue;
+      }
+      out.push(o);
+    }
+    return out;
+  }
+
+  /** Seeds objects without admission (lab setup). */
+  seed(text: string): void {
+    for (const o of this.parseManifests(text)) {
+      this.normalize(o);
+      const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
+      if (existing) this.state.objects = this.state.objects.filter((x) => x !== existing);
+      this.state.objects.push(o);
+    }
+    this.reconcile();
+  }
+
+  private normalize(o: K8sObject): void {
+    if (!o.metadata) throw new ApiError("error: error validating data: metadata is required", 422);
+    const info = kindInfo(o.kind);
+    if (info?.namespaced && !o.metadata.namespace) o.metadata.namespace = "default";
+    if (!info?.namespaced) delete o.metadata.namespace;
+    this.state.rv++;
+    o.metadata.uid ??= `${shortHash(`${o.kind}/${o.metadata.namespace}/${o.metadata.name}`, 8)}-${shortHash(String(this.state.rv), 4)}-4${shortHash(o.metadata.name, 3)}-8${shortHash(o.kind, 3)}-${shortHash(String(this.env.now()) + o.metadata.name, 12)}`;
+    o.metadata.creationTimestamp ??= new Date(this.env.now()).toISOString().replace(/\.\d+Z$/, "Z");
+    o.metadata.resourceVersion = String(this.state.rv);
+    if (o.kind === "Secret") {
+      this.normalizeSecret(o);
+      (this.state.storage ??= {})[`Secret/${o.metadata.namespace}/${o.metadata.name}`] = this.env.encryptionProvider?.() ?? "identity";
+    }
+  }
+
+  private normalizeSecret(o: K8sObject): void {
+    const s = o as K8sObject & { stringData?: Record<string, string>; data?: Record<string, string>; type?: string };
+    if (s.stringData) {
+      s.data = { ...(s.data ?? {}) };
+      for (const [k, v] of Object.entries(s.stringData)) s.data[k] = toBase64(String(v));
+      delete s.stringData;
+    }
+    s.type ??= "Opaque";
+  }
+
+  validate(o: K8sObject): void {
+    const info = kindInfo(o.kind);
+    const source = o.metadata?.name ?? "";
+    if (!o.kind) throw new ApiError("error: error validating data: kind not set", 400);
+    if (!info) throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "${o.kind}" in version "${o.apiVersion}"\nensure CRDs are installed first`, 404);
+    if (o.apiVersion !== info.apiVersion && !(o.kind === "Deployment" && o.apiVersion === "apps/v1")) {
+      throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "${o.kind}" in version "${o.apiVersion}"\nensure CRDs are installed first`, 404);
+    }
+    if (!o.metadata?.name) throw new ApiError(`The ${o.kind} "" is invalid: metadata.name: Required value: name or generateName is required`);
+    if (!DNS1123.test(o.metadata.name) && !["ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding"].includes(o.kind)) {
+      throw new ApiError(`The ${o.kind} "${o.metadata.name}" is invalid: metadata.name: Invalid value: "${o.metadata.name}": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.'`);
+    }
+    if (info.namespaced) {
+      const ns = o.metadata.namespace ?? "default";
+      if (!this.get("Namespace", ns)) throw new ApiError(`namespaces "${ns}" not found`, 404);
+    }
+    const spec = (o.spec ?? {}) as Spec;
+    const invalid = (field: string, msg: string) => new ApiError(`The ${o.kind} "${o.metadata.name}" is invalid: ${field}: ${msg}`);
+    switch (o.kind) {
+      case "Pod": {
+        const cs = (spec.containers as Container[] | undefined) ?? [];
+        if (!cs.length) throw invalid("spec.containers", "Required value");
+        cs.forEach((c, i) => {
+          if (!c.name) throw invalid(`spec.containers[${i}].name`, "Required value");
+          if (!c.image) throw invalid(`spec.containers[${i}].image`, "Required value");
+        });
+        break;
+      }
+      case "Deployment":
+      case "DaemonSet":
+      case "StatefulSet": {
+        const sel = spec.selector as LabelSelector | undefined;
+        const tmpl = spec.template as { metadata?: { labels?: Record<string, string> }; spec?: Spec } | undefined;
+        if (!sel) throw invalid("spec.selector", "Required value");
+        if (!tmpl?.spec?.containers) throw invalid("spec.template.spec.containers", "Required value");
+        if (!matchesSelector(tmpl.metadata?.labels, sel)) throw invalid("spec.template.metadata.labels", `Invalid value: ${JSON.stringify(tmpl.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``);
+        break;
+      }
+      case "NetworkPolicy": {
+        if (!("podSelector" in spec)) throw invalid("spec.podSelector", "Required value");
+        for (const t of (spec.policyTypes as string[]) ?? []) if (t !== "Ingress" && t !== "Egress") throw invalid("spec.policyTypes", `Unsupported value: "${t}": supported values: "Ingress", "Egress"`);
+        const rules = [...(((spec.ingress as Spec[]) ?? []).flatMap((r) => (r.from as Spec[]) ?? [])), ...(((spec.egress as Spec[]) ?? []).flatMap((r) => (r.to as Spec[]) ?? []))];
+        for (const peer of rules) {
+          const ip = peer.ipBlock as { cidr?: string; except?: string[] } | undefined;
+          if (ip) {
+            if (!ip.cidr || !isValidCidr(ip.cidr)) throw invalid("spec.ipBlock.cidr", `Invalid value: "${ip.cidr ?? ""}": must be a valid CIDR`);
+            for (const ex of ip.except ?? []) if (!isValidCidr(ex)) throw invalid("spec.ipBlock.except", `Invalid value: "${ex}": must be a valid CIDR`);
+            if (peer.podSelector || peer.namespaceSelector) throw invalid("spec.ipBlock", "Forbidden: may not specify both ipBlock and another peer");
+          }
+        }
+        break;
+      }
+      case "Ingress": {
+        for (const [ri, rule] of (((spec.rules as Spec[]) ?? []).entries())) {
+          const paths = ((rule.http as Spec | undefined)?.paths as Spec[]) ?? [];
+          paths.forEach((p, pi) => {
+            if (!p.pathType) throw invalid(`spec.rules[${ri}].http.paths[${pi}].pathType`, "Required value: pathType must be specified");
+            const svc = (p.backend as Spec | undefined)?.service as Spec | undefined;
+            if (!svc?.name) throw invalid(`spec.rules[${ri}].http.paths[${pi}].backend`, "Invalid value: must specify a service backend");
+          });
+        }
+        for (const t of (spec.tls as Spec[]) ?? []) if (t.secretName !== undefined && typeof t.secretName !== "string") throw invalid("spec.tls.secretName", "Invalid value");
+        break;
+      }
+      case "Secret": {
+        const s = o as K8sObject & { type?: string; data?: Record<string, string> };
+        if (s.type === "kubernetes.io/tls" && (!s.data?.["tls.crt"] || !s.data?.["tls.key"])) throw invalid("data[tls.crt]", "Required value");
+        break;
+      }
+      case "RoleBinding":
+      case "ClusterRoleBinding": {
+        const roleRef = (o as Record<string, unknown>).roleRef as Spec | undefined;
+        if (!roleRef?.kind || !roleRef?.name) throw invalid("roleRef", "Required value");
+        if (o.kind === "ClusterRoleBinding" && roleRef.kind !== "ClusterRole") throw invalid("roleRef.kind", `Unsupported value: "${roleRef.kind}": supported values: "ClusterRole"`);
+        break;
+      }
+      case "Service": {
+        const type = (spec.type as string | undefined) ?? "ClusterIP";
+        ((spec.ports as Spec[]) ?? []).forEach((p, i) => {
+          if (p.nodePort !== undefined && type === "ClusterIP") throw invalid(`spec.ports[${i}].nodePort`, "Forbidden: may not be used when `type` is 'ClusterIP'");
+        });
+        break;
+      }
+      case "RuntimeClass": {
+        if (!(o as Record<string, unknown>).handler) throw invalid("handler", "Required value");
+        break;
+      }
+    }
+  }
+
+  /** Pod Security Admission. Returns violations for the namespace level (enforce/warn/audit). */
+  podSecurityViolations(podSpec: Spec, level: string): string[] {
+    const v: string[] = [];
+    if (level !== "baseline" && level !== "restricted") return v;
+    const containers = [...((podSpec.initContainers as Container[]) ?? []), ...((podSpec.containers as Container[]) ?? [])];
+    const podSc = (podSpec.securityContext ?? {}) as Spec;
+    if (podSpec.hostNetwork || podSpec.hostPID || podSpec.hostIPC) v.push("host namespaces (hostNetwork=true, hostPID=true or hostIPC=true)");
+    const priv = containers.filter((c) => (c.securityContext as Spec | undefined)?.privileged === true).map((c) => c.name);
+    if (priv.length) v.push(`privileged (container${priv.length > 1 ? "s" : ""} ${priv.map((n) => `"${n}"`).join(", ")} must not set securityContext.privileged=true)`);
+    const hostPaths = ((podSpec.volumes as Spec[]) ?? []).filter((vol) => vol.hostPath).map((vol) => String(vol.name));
+    if (hostPaths.length) v.push(`hostPath volumes (volume${hostPaths.length > 1 ? "s" : ""} ${hostPaths.map((n) => `"${n}"`).join(", ")})`);
+    const baselineCaps = new Set(["AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"]);
+    const badCaps = containers.flatMap((c) => (((c.securityContext as Spec | undefined)?.capabilities as Spec | undefined)?.add as string[] | undefined) ?? []).filter((cap) => !baselineCaps.has(cap));
+    if (badCaps.length) v.push(`non-default capabilities (capabilities ${badCaps.map((c) => `"${c}"`).join(", ")} must not be added)`);
+    const hostPorts = containers.flatMap((c) => (c.ports ?? []).filter((p) => (p as Spec).hostPort)).length;
+    if (hostPorts) v.push("hostPort (containers must not set hostPort)");
+    if (level === "restricted") {
+      const noEsc = containers.filter((c) => (c.securityContext as Spec | undefined)?.allowPrivilegeEscalation !== false).map((c) => c.name);
+      if (noEsc.length) v.push(`allowPrivilegeEscalation != false (container${noEsc.length > 1 ? "s" : ""} ${noEsc.map((n) => `"${n}"`).join(", ")} must set securityContext.allowPrivilegeEscalation=false)`);
+      const noDrop = containers.filter((c) => !((((c.securityContext as Spec | undefined)?.capabilities as Spec | undefined)?.drop as string[] | undefined) ?? []).includes("ALL")).map((c) => c.name);
+      if (noDrop.length) v.push(`unrestricted capabilities (container${noDrop.length > 1 ? "s" : ""} ${noDrop.map((n) => `"${n}"`).join(", ")} must set securityContext.capabilities.drop=["ALL"])`);
+      const nonRoot = containers.filter((c) => ((c.securityContext as Spec | undefined)?.runAsNonRoot ?? podSc.runAsNonRoot) !== true).map((c) => c.name);
+      if (nonRoot.length) v.push(`runAsNonRoot != true (pod or container${nonRoot.length > 1 ? "s" : ""} ${nonRoot.map((n) => `"${n}"`).join(", ")} must set securityContext.runAsNonRoot=true)`);
+      const seccompOk = (c: Container) => {
+        const t = (((c.securityContext as Spec | undefined)?.seccompProfile as Spec | undefined)?.type ?? (podSc.seccompProfile as Spec | undefined)?.type) as string | undefined;
+        return t === "RuntimeDefault" || t === "Localhost";
+      };
+      const noSeccomp = containers.filter((c) => !seccompOk(c)).map((c) => c.name);
+      if (noSeccomp.length) v.push(`seccompProfile (pod or container${noSeccomp.length > 1 ? "s" : ""} ${noSeccomp.map((n) => `"${n}"`).join(", ")} must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")`);
+    }
+    return v;
+  }
+
+  private admitPod(pod: K8sObject, warnings: string[]): void {
+    const ns = pod.metadata.namespace ?? "default";
+    const labels = this.namespaceLabels(ns);
+    const spec = (pod.spec ?? {}) as Spec;
+    const enforce = labels["pod-security.kubernetes.io/enforce"];
+    const warn = labels["pod-security.kubernetes.io/warn"];
+    if (enforce) {
+      const v = this.podSecurityViolations(spec, enforce);
+      if (v.length) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: violates PodSecurity "${enforce}:latest": ${v.join(", ")}`, 403);
+    }
+    if (warn) {
+      const v = this.podSecurityViolations(spec, warn);
+      if (v.length) warnings.push(`Warning: would violate PodSecurity "${warn}:latest": ${v.join(", ")}`);
+    }
+    const rc = spec.runtimeClassName as string | undefined;
+    if (rc && !this.get("RuntimeClass", rc)) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: pod rejected: RuntimeClass "${rc}" not found`, 403);
+    const sa = (spec.serviceAccountName as string | undefined) ?? "default";
+    if (sa !== "default" && !this.get("ServiceAccount", sa, ns)) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: error looking up service account ${ns}/${sa}: serviceaccount "${sa}" not found`, 403);
+  }
+
+  apply(input: K8sObject, mode: "apply" | "create" | "replace" = "apply"): ApplyResult {
+    const o = clone(input);
+    this.validate(o);
+    const info = kindInfo(o.kind)!;
+    if (info.namespaced) o.metadata.namespace ??= "default";
+    const warnings: string[] = [];
+    const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
+    if (existing && mode === "create") throw new ApiError(`${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${o.metadata.name}" already exists`, 409);
+    if (!existing && mode === "replace") throw new ApiError(`${info.plural} "${o.metadata.name}" not found`, 404);
+    if (o.kind === "Pod") {
+      if (existing && mode !== "replace") {
+        const strip = (p: K8sObject) => {
+          const s = clone((p.spec ?? {}) as Spec);
+          for (const c of (s.containers as Container[]) ?? []) delete c.image;
+          delete s.nodeName;
+          return s;
+        };
+        if (!deepEqual(strip(existing), strip(o))) {
+          throw new ApiError(`The Pod "${o.metadata.name}" is invalid: spec: Forbidden: pod updates may not change fields other than \`spec.containers[*].image\`,\`spec.initContainers[*].image\`,\`spec.activeDeadlineSeconds\`,\`spec.tolerations\` (only additions to existing tolerations),\`spec.terminationGracePeriodSeconds\` (allow it to be set to 1 if it was previously negative)`);
+        }
+      }
+      this.admitPod(o, warnings);
+    }
+    if (o.kind === "Deployment" || o.kind === "DaemonSet" || o.kind === "StatefulSet") {
+      const ns = o.metadata.namespace!;
+      const labels = this.namespaceLabels(ns);
+      const tmplSpec = ((o.spec as Spec).template as Spec).spec as Spec;
+      for (const lvl of ["enforce", "warn"]) {
+        const level = labels[`pod-security.kubernetes.io/${lvl}`];
+        if (!level) continue;
+        const v = this.podSecurityViolations(tmplSpec, level);
+        if (v.length) warnings.push(`Warning: would violate PodSecurity "${level}:latest": ${v.join(", ")}`);
+      }
+    }
+    if (existing) {
+      const comparable = (x: K8sObject) => {
+        const c = clone(x);
+        delete c.metadata.uid;
+        delete c.metadata.creationTimestamp;
+        delete c.metadata.resourceVersion;
+        delete (c as Record<string, unknown>).status;
+        if (c.kind === "Secret") this.normalizeSecret(c);
+        return c;
+      };
+      if (deepEqual(comparable(existing), comparable(o))) return { action: "unchanged", object: existing, warnings };
+      o.metadata.uid = existing.metadata.uid;
+      o.metadata.creationTimestamp = existing.metadata.creationTimestamp;
+      if (o.kind === "Pod" && (existing as Record<string, unknown>).status) (o as Record<string, unknown>).status = (existing as Record<string, unknown>).status;
+      this.normalize(o);
+      this.state.objects = this.state.objects.map((x) => (x === existing ? o : x));
+      this.reconcile();
+      return { action: mode === "replace" ? "replaced" : "configured", object: o, warnings };
+    }
+    this.normalize(o);
+    this.state.objects.push(o);
+    if (o.kind === "Namespace") this.ensureDefaultSa(o.metadata.name);
+    this.reconcile();
+    return { action: "created", object: o, warnings };
+  }
+
+  delete(kind: string, name: string, namespace?: string): K8sObject {
+    const info = kindInfo(kind)!;
+    const o = this.get(kind, name, namespace);
+    if (!o) throw new ApiError(`Error from server (NotFound): ${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${name}" not found`, 404);
+    if (kind === "Namespace" && ["default", "kube-system", "kube-public", "kube-node-lease"].includes(name)) throw new ApiError(`Error from server (Forbidden): namespaces "${name}" is forbidden: this namespace may not be deleted`, 403);
+    this.state.objects = this.state.objects.filter((x) => x !== o);
+    if (kind === "Namespace") this.state.objects = this.state.objects.filter((x) => x.metadata.namespace !== name);
+    // Cascade owned pods
+    if (["Deployment", "DaemonSet", "StatefulSet"].includes(kind)) {
+      this.state.objects = this.state.objects.filter((x) => !(x.kind === "Pod" && x.metadata.namespace === namespace && x.metadata.ownerReferences?.some((r) => r.kind === kind && r.name === name)));
+    }
+    this.reconcile();
+    return o;
+  }
+
+  /** Replace an object in-place (used by kubectl label/annotate/patch/edit). */
+  update(o: K8sObject): ApplyResult {
+    return this.apply(o, "apply");
+  }
+
+  // -------------------------------------------------------------------------
+  // Controllers
+  // -------------------------------------------------------------------------
+
+  private ensureDefaultSa(ns: string) {
+    if (!this.get("ServiceAccount", "default", ns)) {
+      const sa: K8sObject = { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: ns } };
+      this.normalize(sa);
+      this.state.objects.push(sa);
+    }
+  }
+
+  private allocateIp(onControlPlane: boolean): string {
+    const n = this.state.nextIp++;
+    return onControlPlane ? `10.244.0.${n % 250 + 2}` : `10.244.1.${n % 250 + 2}`;
+  }
+
+  reconcile(): void {
+    for (const ns of this.list("Namespace")) this.ensureDefaultSa(ns.metadata.name);
+    for (const kind of ["Deployment", "DaemonSet", "StatefulSet"]) {
+      for (const w of this.list(kind, null)) this.reconcileWorkload(w);
+    }
+    for (const pod of this.list("Pod", null)) this.reconcilePod(pod);
+  }
+
+  private reconcileWorkload(w: K8sObject) {
+    const spec = w.spec as Spec;
+    const tmpl = clone(spec.template as { metadata?: K8sObject["metadata"]; spec: Spec });
+    const ns = w.metadata.namespace!;
+    const hash = shortHash(JSON.stringify(tmpl), 10);
+    const replicas = w.kind === "DaemonSet" ? (w.metadata.namespace === "kube-system" ? 2 : 1) : Number(spec.replicas ?? 1);
+    const owned = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
+    const current = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
+    const stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
+    // Pod Security enforce blocks pod creation by the ReplicaSet controller.
+    const enforce = this.namespaceLabels(ns)["pod-security.kubernetes.io/enforce"];
+    const violations = enforce ? this.podSecurityViolations(tmpl.spec, enforce) : [];
+    if (violations.length) {
+      this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
+      if (!current.length) {
+        const already = this.eventsFor(w).some((e) => e.reason === "FailedCreate");
+        if (!already) this.event(w, "Warning", "FailedCreate", `Error creating: pods "${w.metadata.name}-${hash}-xxxxx" is forbidden: violates PodSecurity "${enforce}:latest": ${violations.join(", ")}`);
+      }
+      (w as Record<string, unknown>).status = { replicas: current.length, readyReplicas: current.length, availableReplicas: current.length };
+      return;
+    }
+    this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
+    for (let i = current.length; i < replicas; i++) {
+      const suffix = w.kind === "StatefulSet" ? String(i) : w.kind === "DaemonSet" ? shortHash(`${w.metadata.name}-${i}`, 5) : `${hash}-${shortHash(`${w.metadata.name}-${hash}-${i}`, 5)}`;
+      const pod: K8sObject = {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name: `${w.metadata.name}-${suffix}`,
+          namespace: ns,
+          labels: { ...(tmpl.metadata?.labels ?? {}), "pod-template-hash": hash },
+          annotations: { ...(tmpl.metadata?.annotations ?? {}) },
+          ownerReferences: [{ kind: w.kind, name: w.metadata.name }],
+        },
+        spec: clone(tmpl.spec),
+      };
+      if (!Object.keys(pod.metadata.annotations ?? {}).length) delete pod.metadata.annotations;
+      if (w.kind === "DaemonSet") (pod.spec as Spec).nodeName = i === 0 ? "controlplane" : "node01";
+      this.normalize(pod);
+      this.state.objects.push(pod);
+    }
+    const extra = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
+    if (extra.length > replicas) {
+      const remove = extra.slice(replicas);
+      this.state.objects = this.state.objects.filter((p) => !remove.includes(p));
+    }
+    const ready = Math.min(replicas, extra.length);
+    (w as Record<string, unknown>).status = { replicas: ready, readyReplicas: ready, availableReplicas: ready, updatedReplicas: ready, observedGeneration: 1 };
+  }
+
+  private reconcilePod(pod: K8sObject) {
+    const spec = (pod.spec ?? {}) as Spec;
+    const ns = pod.metadata.namespace!;
+    const status = ((pod as Record<string, unknown>).status ?? {}) as Spec;
+    const onCp = ns === "kube-system" || spec.nodeName === "controlplane";
+    if (!spec.nodeName) spec.nodeName = onCp ? "controlplane" : "node01";
+    if (spec.serviceAccountName === undefined) spec.serviceAccountName = "default";
+    if (!status.podIP) status.podIP = spec.hostNetwork ? (spec.nodeName === "controlplane" ? NODE_IP : WORKER_IP) : this.allocateIp(onCp);
+    status.hostIP = spec.nodeName === "controlplane" ? NODE_IP : WORKER_IP;
+    status.startTime ??= pod.metadata.creationTimestamp;
+    const problems: { reason: string; message: string; phase: string }[] = [];
+    const podSc = (spec.securityContext ?? {}) as Spec;
+    for (const c of (spec.containers as Container[]) ?? []) {
+      const sc = (c.securityContext ?? {}) as Spec;
+      // AppArmor (field and legacy annotation)
+      const aaField = (sc.appArmorProfile ?? podSc.appArmorProfile) as { type?: string; localhostProfile?: string } | undefined;
+      const aaAnn = pod.metadata.annotations?.[`container.apparmor.security.beta.kubernetes.io/${c.name}`];
+      let aaProfile: string | undefined;
+      if (aaField?.type === "Localhost") aaProfile = aaField.localhostProfile;
+      else if (aaAnn?.startsWith("localhost/")) aaProfile = aaAnn.slice("localhost/".length);
+      if (aaProfile && !this.env.apparmorLoaded(aaProfile)) {
+        problems.push({ phase: "Pending", reason: "CreateContainerError", message: `failed to generate apparmor spec opts: apparmor profile not found ${aaProfile}` });
+      }
+      // Seccomp
+      const sp = (sc.seccompProfile ?? podSc.seccompProfile) as { type?: string; localhostProfile?: string } | undefined;
+      if (sp?.type === "Localhost") {
+        const path = `/var/lib/kubelet/seccomp/${sp.localhostProfile ?? ""}`;
+        if (!sp.localhostProfile || !this.env.fileExists(path)) {
+          problems.push({ phase: "Pending", reason: "CreateContainerError", message: `failed to generate seccomp spec opts: cannot load seccomp profile "${path}": open ${path}: no such file or directory` });
+        }
+      }
+      if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
+        problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}"` });
+      }
+      if (sc.readOnlyRootFilesystem === true && /nginx(?!.*unprivileged)/.test(c.image ?? "") && !((spec.volumes as Spec[]) ?? []).some((v) => v.emptyDir)) {
+        problems.push({ phase: "Running", reason: "CrashLoopBackOff", message: 'nginx: [emerg] mkdir() "/var/cache/nginx/client_temp" failed (30: Read-only file system)' });
+      }
+    }
+    const rc = spec.runtimeClassName as string | undefined;
+    if (rc) {
+      const rco = this.get("RuntimeClass", rc);
+      const handler = (rco as Record<string, unknown> | undefined)?.handler as string | undefined;
+      const toml = this.env.readFile("/etc/containerd/config.toml") ?? "";
+      if (rco && handler && !toml.includes(`runtimes.${handler}]`)) {
+        problems.push({ phase: "Pending", reason: "ContainerCreating", message: `Failed to create pod sandbox: rpc error: code = Unknown desc = failed to get sandbox runtime: no runtime for "${handler}" is configured` });
+      }
+    }
+    const p = problems[0];
+    const containers = ((spec.containers as Container[]) ?? []).map((c) => ({
+      name: c.name,
+      image: c.image,
+      ready: !p,
+      restartCount: p?.reason === "CrashLoopBackOff" ? 4 : 0,
+      state: p ? { waiting: { reason: p.reason, message: p.message } } : { running: { startedAt: pod.metadata.creationTimestamp } },
+      containerID: `containerd://${shortHash(pod.metadata.name + c.name, 12)}${shortHash(c.name, 12)}`,
+    }));
+    const prev = status.phase as string | undefined;
+    status.phase = p ? p.phase : "Running";
+    status.containerStatuses = containers;
+    status.conditions = [{ type: "Ready", status: p ? "False" : "True" }];
+    (pod as Record<string, unknown>).status = status;
+    if (p && prev !== status.phase) this.event(pod, "Warning", p.reason === "ContainerCreating" ? "FailedCreatePodSandBox" : "Failed", p.message);
+    if (!p && !this.eventsFor(pod).length) {
+      this.event(pod, "Normal", "Scheduled", `Successfully assigned ${ns}/${pod.metadata.name} to ${spec.nodeName}`);
+      this.event(pod, "Normal", "Started", `Started container ${((spec.containers as Container[]) ?? [])[0]?.name ?? ""}`);
+    }
+  }
+
+  /** Pods with labels matching a selector in a namespace. */
+  podsMatching(ns: string, selector: LabelSelector | Record<string, string> | undefined): K8sObject[] {
+    const sel: LabelSelector | undefined = selector && ("matchLabels" in selector || "matchExpressions" in selector) ? (selector as LabelSelector) : selector ? { matchLabels: selector as Record<string, string> } : undefined;
+    return this.list("Pod", ns).filter((p) => matchesSelector(p.metadata.labels, sel));
+  }
+
+  knownKinds(): string[] {
+    return KINDS.map((k) => k.kind);
+  }
+}

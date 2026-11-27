@@ -1,0 +1,671 @@
+/**
+ * A small bash-compatible interpreter: quoting, $VAR / $(...) expansion, globbing,
+ * pipes, &&/||/;, redirections (> >> < 2> 2>&1 &>), heredocs and aliases.
+ */
+import type { MockRuntime, EditorSession } from "./runtime";
+import { COMMANDS } from "./commands";
+import { normalizePath, dirname, basename } from "./vfs";
+import { completeKubectl } from "./commands/kubectl-complete";
+
+export interface ExecOutcome {
+  output: string;
+  code: number;
+  editor?: EditorSession;
+  clear?: boolean;
+}
+
+export interface CmdCtx {
+  rt: MockRuntime;
+  argv: string[];
+  stdin: string;
+  /** Run a nested command line (for xargs, sudo, watch, kubectl exec...). */
+  run: (line: string) => ExecOutcome;
+}
+
+export interface CmdResult {
+  stdout?: string;
+  stderr?: string;
+  code?: number;
+  editor?: EditorSession;
+  clear?: boolean;
+}
+
+export type Command = (ctx: CmdCtx) => CmdResult;
+
+type Token = { t: "word"; v: string; glob: boolean } | { t: "op"; v: string; body?: string };
+
+interface Redirect {
+  op: string;
+  target?: string;
+  body?: string;
+}
+
+interface SimpleCommand {
+  argv: string[];
+  globs: boolean[];
+  redirects: Redirect[];
+  assignments: [string, string][];
+}
+
+interface Unit {
+  line: string;
+  heredocs: string[];
+}
+
+class ShellSyntaxError extends Error {}
+
+const HEREDOC_RE = /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/g;
+
+export class Shell {
+  constructor(private rt: MockRuntime) {}
+
+  private lastCode = 0;
+
+  // -------------------------------------------------------------------------
+  // Input splitting
+  // -------------------------------------------------------------------------
+
+  private quoteState(line: string, start: { single: boolean; double: boolean } = { single: false, double: false }) {
+    let { single, double } = start;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === "\\" && !single) {
+        i++;
+        continue;
+      }
+      if (c === "'" && !double) single = !single;
+      else if (c === '"' && !single) double = !double;
+    }
+    return { single, double };
+  }
+
+  private heredocMarkers(line: string): { strip: boolean; delim: string }[] {
+    // Ignore markers inside quotes by masking quoted sections.
+    const masked = line.replace(/'[^']*'/g, (m) => " ".repeat(m.length)).replace(/"[^"]*"/g, (m) => " ".repeat(m.length));
+    const out: { strip: boolean; delim: string }[] = [];
+    HEREDOC_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = HEREDOC_RE.exec(masked))) {
+      if (masked[m.index + 2] === "<") continue; // here-string <<<
+      out.push({ strip: m[1] === "-", delim: line.slice(m.index, m.index + m[0].length).match(/([A-Za-z_][A-Za-z0-9_]*)['"]?$/)![1] });
+    }
+    return out;
+  }
+
+  private splitUnits(input: string): { units: Unit[]; incomplete: boolean } {
+    const lines = input.replace(/\r\n?/g, "\n").split("\n");
+    const units: Unit[] = [];
+    let i = 0;
+    let incomplete = false;
+    while (i < lines.length) {
+      let line = lines[i++];
+      // Backslash continuation and multi-line quotes
+      while (i <= lines.length) {
+        const q = this.quoteState(line);
+        if (q.single || q.double) {
+          if (i >= lines.length) {
+            incomplete = true;
+            break;
+          }
+          line += "\n" + lines[i++];
+          continue;
+        }
+        if (/(^|[^\\])\\$/.test(line)) {
+          if (i >= lines.length) {
+            incomplete = true;
+            line = line.slice(0, -1);
+            break;
+          }
+          line = line.slice(0, -1) + lines[i++];
+          continue;
+        }
+        if (/(\||&&|\|\|)\s*$/.test(line) && !/^\s*#/.test(line)) {
+          if (i >= lines.length) {
+            incomplete = true;
+            break;
+          }
+          line += " " + lines[i++];
+          continue;
+        }
+        break;
+      }
+      const markers = this.heredocMarkers(line);
+      const heredocs: string[] = [];
+      for (const mk of markers) {
+        const body: string[] = [];
+        let closed = false;
+        while (i < lines.length) {
+          const l = lines[i++];
+          const cmp = mk.strip ? l.replace(/^\t+/, "") : l;
+          if (cmp.trim() === mk.delim) {
+            closed = true;
+            break;
+          }
+          body.push(mk.strip ? l.replace(/^\t+/, "") : l);
+        }
+        if (!closed) incomplete = true;
+        heredocs.push(body.length ? body.join("\n") + "\n" : "");
+      }
+      units.push({ line, heredocs });
+    }
+    return { units, incomplete };
+  }
+
+  needsContinuation(input: string): boolean {
+    return this.splitUnits(input).incomplete;
+  }
+
+  // -------------------------------------------------------------------------
+  // Tokenizer with expansion
+  // -------------------------------------------------------------------------
+
+  private expandVar(name: string): string {
+    if (name === "?") return String(this.lastCode);
+    if (name === "$") return "4242";
+    if (name === "HOSTNAME") return this.rt.state.hostname;
+    if (name === "PWD") return this.rt.state.cwd;
+    return this.rt.state.env[name] ?? "";
+  }
+
+  private findClosingParen(s: string, start: number): number {
+    let depth = 1;
+    let single = false;
+    let double = false;
+    for (let i = start; i < s.length; i++) {
+      const c = s[i];
+      if (c === "\\" && !single) {
+        i++;
+        continue;
+      }
+      if (c === "'" && !double) single = !single;
+      else if (c === '"' && !single) double = !double;
+      else if (!single && !double) {
+        if (c === "(") depth++;
+        else if (c === ")") {
+          depth--;
+          if (depth === 0) return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  private tokenize(line: string, heredocs: string[]): Token[] {
+    const tokens: Token[] = [];
+    let word = "";
+    let inWord = false;
+    let glob = false;
+    let hd = 0;
+    const push = () => {
+      if (inWord) tokens.push({ t: "word", v: word, glob });
+      word = "";
+      inWord = false;
+      glob = false;
+    };
+    const addUnquoted = (s: string) => {
+      // word splitting
+      const parts = s.split(/[ \t\n]+/);
+      parts.forEach((p, idx) => {
+        if (idx > 0) push();
+        if (p) {
+          word += p;
+          inWord = true;
+          if (/[*?]/.test(p)) glob = true;
+        }
+      });
+    };
+    let i = 0;
+    while (i < line.length) {
+      const c = line[i];
+      if (c === " " || c === "\t" || c === "\n") {
+        push();
+        i++;
+        continue;
+      }
+      if (c === "#" && !inWord) break;
+      if (c === "\\") {
+        if (i + 1 < line.length) {
+          word += line[i + 1];
+          inWord = true;
+        }
+        i += 2;
+        continue;
+      }
+      if (c === "'") {
+        const end = line.indexOf("'", i + 1);
+        if (end < 0) throw new ShellSyntaxError("unexpected EOF while looking for matching `''");
+        word += line.slice(i + 1, end);
+        inWord = true;
+        i = end + 1;
+        continue;
+      }
+      if (c === '"') {
+        i++;
+        inWord = true;
+        while (i < line.length && line[i] !== '"') {
+          const d = line[i];
+          if (d === "\\" && i + 1 < line.length && '"\\$`'.includes(line[i + 1])) {
+            word += line[i + 1];
+            i += 2;
+            continue;
+          }
+          if (d === "$") {
+            const { value, next } = this.readDollar(line, i);
+            word += value;
+            i = next;
+            continue;
+          }
+          word += d;
+          i++;
+        }
+        if (i >= line.length) throw new ShellSyntaxError("unexpected EOF while looking for matching `\"'");
+        i++;
+        continue;
+      }
+      if (c === "$") {
+        const { value, next, literal } = this.readDollar(line, i);
+        if (literal) {
+          word += value;
+          inWord = true;
+        } else addUnquoted(value);
+        i = next;
+        continue;
+      }
+      if (c === "`") {
+        const end = line.indexOf("`", i + 1);
+        if (end < 0) throw new ShellSyntaxError("unexpected EOF while looking for matching ``'");
+        addUnquoted(this.substitute(line.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+      // Operators
+      const rest = line.slice(i);
+      const opMatch = rest.match(/^(2>&1|&>>|&>|2>>|2>|1>>|1>|>>|>\||>|<<<|<<-|<<|<|\|\||\||&&|;|&)/);
+      if (opMatch && !(opMatch[0].startsWith("2") && inWord) && !(opMatch[0].startsWith("1") && inWord)) {
+        push();
+        let op = opMatch[0];
+        if (op === "1>") op = ">";
+        if (op === "1>>") op = ">>";
+        if (op === ">|") op = ">";
+        i += opMatch[0].length;
+        if (op === "<<" || op === "<<-") {
+          // consume delimiter word
+          const m = line.slice(i).match(/^\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/);
+          if (m) i += m[0].length;
+          tokens.push({ t: "op", v: "<<", body: heredocs[hd++] ?? "" });
+          continue;
+        }
+        tokens.push({ t: "op", v: op });
+        continue;
+      }
+      if (c === "*" || c === "?") glob = true;
+      word += c;
+      inWord = true;
+      i++;
+    }
+    push();
+    return tokens;
+  }
+
+  private readDollar(line: string, i: number): { value: string; next: number; literal?: boolean } {
+    const n = line[i + 1];
+    if (n === "(") {
+      if (line[i + 2] === "(") {
+        const end = line.indexOf("))", i + 3);
+        const expr = line.slice(i + 3, end);
+        let val = "0";
+        if (/^[\d\s+\-*/()]+$/.test(expr)) {
+          try {
+            val = String(Math.trunc(Function(`"use strict";return (${expr})`)() as number));
+          } catch {
+            val = "0";
+          }
+        }
+        return { value: val, next: end + 2 };
+      }
+      const end = this.findClosingParen(line, i + 2);
+      if (end < 0) throw new ShellSyntaxError("unexpected EOF while looking for matching `)'");
+      return { value: this.substitute(line.slice(i + 2, end)), next: end + 1 };
+    }
+    if (n === "{") {
+      const end = line.indexOf("}", i + 2);
+      if (end < 0) throw new ShellSyntaxError("bad substitution");
+      const inner = line.slice(i + 2, end);
+      const def = inner.match(/^([A-Za-z_][A-Za-z0-9_]*):-(.*)$/);
+      if (def) return { value: this.expandVar(def[1]) || def[2], next: end + 1 };
+      if (inner.startsWith("#")) return { value: String(this.expandVar(inner.slice(1)).length), next: end + 1 };
+      return { value: this.expandVar(inner), next: end + 1 };
+    }
+    const m = line.slice(i + 1).match(/^([A-Za-z_][A-Za-z0-9_]*|\?|\$|[0-9])/);
+    if (!m) return { value: "$", next: i + 1, literal: true };
+    return { value: this.expandVar(m[1]), next: i + 1 + m[1].length };
+  }
+
+  private substitute(cmd: string): string {
+    const res = this.runInternal(cmd, true);
+    return res.output.replace(/\n+$/, "");
+  }
+
+  // -------------------------------------------------------------------------
+  // Parser
+  // -------------------------------------------------------------------------
+
+  private parse(tokens: Token[]): { pipeline: SimpleCommand[]; sep: string }[] {
+    const out: { pipeline: SimpleCommand[]; sep: string }[] = [];
+    let pipeline: SimpleCommand[] = [];
+    let cmd: SimpleCommand = { argv: [], globs: [], redirects: [], assignments: [] };
+    const endCmd = () => {
+      if (cmd.argv.length || cmd.redirects.length || cmd.assignments.length) pipeline.push(cmd);
+      cmd = { argv: [], globs: [], redirects: [], assignments: [] };
+    };
+    for (let i = 0; i < tokens.length; i++) {
+      const tk = tokens[i];
+      if (tk.t === "word") {
+        const m = tk.v.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s);
+        if (m && cmd.argv.length === 0) cmd.assignments.push([m[1], m[2]]);
+        else {
+          cmd.argv.push(tk.v);
+          cmd.globs.push(tk.glob);
+        }
+        continue;
+      }
+      switch (tk.v) {
+        case "|":
+          if (!cmd.argv.length) throw new ShellSyntaxError("syntax error near unexpected token `|'");
+          endCmd();
+          break;
+        case "&&":
+        case "||":
+        case ";":
+        case "&":
+          endCmd();
+          if (!pipeline.length && tk.v !== ";" && tk.v !== "&") throw new ShellSyntaxError(`syntax error near unexpected token \`${tk.v}'`);
+          if (pipeline.length) out.push({ pipeline, sep: tk.v === "&" ? ";" : tk.v });
+          pipeline = [];
+          break;
+        case "<<":
+          cmd.redirects.push({ op: "<<", body: tk.body });
+          break;
+        case "2>&1":
+          cmd.redirects.push({ op: "2>&1" });
+          break;
+        default: {
+          const next = tokens[i + 1];
+          if (!next || next.t !== "word") throw new ShellSyntaxError("syntax error near unexpected token `newline'");
+          if (tk.v === "<<<") cmd.redirects.push({ op: "<<", body: next.v + "\n" });
+          else cmd.redirects.push({ op: tk.v, target: next.v });
+          i++;
+        }
+      }
+    }
+    endCmd();
+    if (pipeline.length) out.push({ pipeline, sep: ";" });
+    return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // Execution
+  // -------------------------------------------------------------------------
+
+  run(input: string): ExecOutcome {
+    return this.runInternal(input, false);
+  }
+
+  private runInternal(input: string, captureOnly: boolean): ExecOutcome {
+    let output = "";
+    let code = 0;
+    let clear = false;
+    const { units } = this.splitUnits(input);
+    for (const unit of units) {
+      let parsed: { pipeline: SimpleCommand[]; sep: string }[];
+      try {
+        parsed = this.parse(this.tokenize(unit.line, unit.heredocs));
+      } catch (e) {
+        if (e instanceof ShellSyntaxError) {
+          output += `-bash: ${e.message}\n`;
+          code = 2;
+          this.lastCode = code;
+          continue;
+        }
+        throw e;
+      }
+      let prevSep = ";";
+      for (const { pipeline, sep } of parsed) {
+        if ((prevSep === "&&" && code !== 0) || (prevSep === "||" && code === 0)) {
+          prevSep = sep;
+          continue;
+        }
+        const res = this.runPipeline(pipeline, captureOnly);
+        output += res.output;
+        code = res.code;
+        this.lastCode = code;
+        if (res.clear) {
+          clear = true;
+          output = "";
+        }
+        if (res.editor) return { output, code, editor: res.editor };
+        prevSep = sep;
+      }
+    }
+    return { output, code, clear };
+  }
+
+  private expandGlobs(cmd: SimpleCommand): string[] {
+    const out: string[] = [];
+    cmd.argv.forEach((a, idx) => {
+      if (cmd.globs[idx] && idx > 0) out.push(...this.rt.vfs.glob(a, this.rt.state.cwd));
+      else out.push(a);
+    });
+    return out;
+  }
+
+  private writeRedirect(target: string, data: string, append: boolean): string | undefined {
+    if (target === "/dev/null") return undefined;
+    if (target === "/dev/stdout" || target === "/dev/stderr") return undefined;
+    const path = normalizePath(target, this.rt.state.cwd);
+    try {
+      if (this.rt.vfs.isDir(path)) return `-bash: ${target}: Is a directory\n`;
+      if (!this.rt.vfs.isDir(dirname(path))) return `-bash: ${target}: No such file or directory\n`;
+      this.rt.vfs.write(path, data, { append });
+    } catch (e) {
+      return `-bash: ${(e as Error).message}\n`;
+    }
+    return undefined;
+  }
+
+  private runPipeline(pipeline: SimpleCommand[], captureOnly: boolean): ExecOutcome {
+    let stdin = "";
+    let output = "";
+    let code = 0;
+    for (let idx = 0; idx < pipeline.length; idx++) {
+      const cmd = pipeline[idx];
+      const last = idx === pipeline.length - 1;
+      for (const r of cmd.redirects) {
+        if (r.op === "<<") stdin = r.body ?? "";
+        if (r.op === "<") {
+          const p = normalizePath(r.target!, this.rt.state.cwd);
+          if (!this.rt.vfs.isFile(p)) {
+            output += `-bash: ${r.target}: No such file or directory\n`;
+            return { output, code: 1 };
+          }
+          stdin = this.rt.vfs.read(p);
+        }
+      }
+      if (!cmd.argv.length) {
+        for (const [k, v] of cmd.assignments) this.rt.state.env[k] = v;
+        for (const r of cmd.redirects) if (r.op === ">" && r.target) this.writeRedirect(r.target, "", false);
+        stdin = "";
+        code = 0;
+        continue;
+      }
+      let argv = this.expandGlobs(cmd);
+      const alias = this.rt.state.aliases[argv[0]];
+      if (alias) argv = [...alias.split(/\s+/).filter(Boolean), ...argv.slice(1)];
+      const saved: Record<string, string | undefined> = {};
+      for (const [k, v] of cmd.assignments) {
+        saved[k] = this.rt.state.env[k];
+        this.rt.state.env[k] = v;
+      }
+      const res = this.invoke(argv, stdin);
+      for (const [k] of cmd.assignments) {
+        if (saved[k] === undefined) delete this.rt.state.env[k];
+        else this.rt.state.env[k] = saved[k]!;
+      }
+      if (res.editor) {
+        if (captureOnly) return { output: output + "Vim: Warning: Output is not to a terminal\n", code: 1 };
+        return { output, code: 0, editor: res.editor };
+      }
+      if (res.clear) return { output: "", code: 0, clear: true };
+      let stdout = res.stdout ?? "";
+      let stderr = res.stderr ?? "";
+      code = res.code ?? 0;
+      let stdoutRedirected = false;
+      for (const r of cmd.redirects) {
+        switch (r.op) {
+          case "2>&1":
+            stdout += stderr;
+            stderr = "";
+            break;
+          case ">":
+          case ">>": {
+            const err = this.writeRedirect(r.target!, stdout, r.op === ">>");
+            if (err) {
+              stderr += err;
+              code = 1;
+            }
+            stdout = "";
+            stdoutRedirected = true;
+            break;
+          }
+          case "&>":
+          case "&>>": {
+            const err = this.writeRedirect(r.target!, stdout + stderr, r.op === "&>>");
+            if (err) stderr = err;
+            else stderr = "";
+            stdout = "";
+            stdoutRedirected = true;
+            break;
+          }
+          case "2>":
+          case "2>>": {
+            const err = this.writeRedirect(r.target!, stderr, r.op === "2>>");
+            stderr = err ?? "";
+            break;
+          }
+        }
+      }
+      output += stderr;
+      if (last) output += stdout;
+      else stdin = stdoutRedirected ? "" : stdout;
+    }
+    return { output, code };
+  }
+
+  invoke(argv: string[], stdin: string): CmdResult {
+    const [name] = argv;
+    if (name === "cd") return this.cd(argv[1]);
+    if (name === "export") {
+      for (const a of argv.slice(1)) {
+        const m = a.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s);
+        if (m) this.rt.state.env[m[1]] = m[2];
+      }
+      if (argv.length === 1) return { stdout: Object.entries(this.rt.state.env).map(([k, v]) => `declare -x ${k}="${v}"`).join("\n") + "\n" };
+      return {};
+    }
+    if (name === "unset") {
+      for (const a of argv.slice(1)) delete this.rt.state.env[a];
+      return {};
+    }
+    if (name === "alias") {
+      if (argv.length === 1) return { stdout: Object.entries(this.rt.state.aliases).map(([k, v]) => `alias ${k}='${v}'`).join("\n") + "\n" };
+      for (const a of argv.slice(1)) {
+        const m = a.match(/^([^=]+)=(.*)$/s);
+        if (m) this.rt.state.aliases[m[1]] = m[2];
+      }
+      return {};
+    }
+    if (name === "source" || name === ".") return {};
+    if (name === "complete") return {};
+    if (name === "history") {
+      const h = this.rt.state.history;
+      return { stdout: h.map((l, i) => `${String(i + 1).padStart(5)}  ${l}`).join("\n") + "\n" };
+    }
+    const fn = COMMANDS[name] ?? (name.includes("/") ? COMMANDS[basename(name)] : undefined);
+    if (!fn) {
+      if (name.startsWith("./") || name.startsWith("/")) {
+        const p = normalizePath(name, this.rt.state.cwd);
+        if (!this.rt.vfs.exists(p)) return { stderr: `-bash: ${name}: No such file or directory\n`, code: 127 };
+        return { stderr: `-bash: ${name}: Permission denied\n`, code: 126 };
+      }
+      return { stderr: `${name}: command not found\n`, code: 127 };
+    }
+    try {
+      return fn({ rt: this.rt, argv, stdin, run: (line) => this.runInternal(line, true) });
+    } catch (e) {
+      return { stderr: `${name}: ${(e as Error).message}\n`, code: 1 };
+    }
+  }
+
+  private cd(target?: string): CmdResult {
+    const home = this.rt.state.env.HOME ?? "/root";
+    let t = target ?? home;
+    if (t === "-") t = this.rt.state.env.OLDPWD ?? this.rt.state.cwd;
+    if (t.startsWith("~")) t = home + t.slice(1);
+    const p = normalizePath(t, this.rt.state.cwd);
+    if (!this.rt.vfs.exists(p)) return { stderr: `-bash: cd: ${target}: No such file or directory\n`, code: 1 };
+    if (!this.rt.vfs.isDir(p)) return { stderr: `-bash: cd: ${target}: Not a directory\n`, code: 1 };
+    this.rt.state.env.OLDPWD = this.rt.state.cwd;
+    this.rt.state.cwd = p;
+    return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // Completion
+  // -------------------------------------------------------------------------
+
+  complete(line: string): { replacement: string; options: string[] } {
+    const m = line.match(/^(.*?)([^\s|;&]*)$/s);
+    const head = m?.[1] ?? "";
+    const partial = m?.[2] ?? "";
+    const segment = head.split(/\||&&|;|\|\|/).pop() ?? "";
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    let candidates: string[];
+    let isPath = false;
+    if (words.length === 0) {
+      candidates = [...Object.keys(COMMANDS), "cd", "export", "alias", "history", ...Object.keys(this.rt.state.aliases)];
+    } else {
+      const cmd = this.rt.state.aliases[words[0]]?.split(/\s+/)[0] ?? words[0];
+      const k = cmd === "kubectl" ? completeKubectl(this.rt, words.slice(1), partial) : null;
+      if (k) candidates = k;
+      else {
+        candidates = this.pathCandidates(partial);
+        isPath = true;
+      }
+    }
+    const matches = Array.from(new Set(candidates.filter((c) => c.startsWith(partial)))).sort();
+    if (matches.length === 0) return { replacement: line, options: [] };
+    if (matches.length === 1) {
+      const only = matches[0];
+      const suffix = isPath && only.endsWith("/") ? "" : " ";
+      return { replacement: head + only + suffix, options: [] };
+    }
+    let prefix = matches[0];
+    for (const mm of matches) while (!mm.startsWith(prefix)) prefix = prefix.slice(0, -1);
+    const display = isPath ? matches.map((x) => x.replace(/\/$/, "").split("/").pop()! + (x.endsWith("/") ? "/" : "")) : matches;
+    return { replacement: head + prefix, options: display };
+  }
+
+  private pathCandidates(partial: string): string[] {
+    const home = this.rt.state.env.HOME ?? "/root";
+    const expanded = partial.startsWith("~") ? home + partial.slice(1) : partial;
+    const slash = expanded.lastIndexOf("/");
+    const dirPart = slash >= 0 ? expanded.slice(0, slash + 1) : "";
+    const dirAbs = normalizePath(dirPart || ".", this.rt.state.cwd);
+    if (!this.rt.vfs.isDir(dirAbs)) return [];
+    const shownDir = partial.startsWith("~") ? "~" + dirPart.slice(home.length) : dirPart;
+    return this.rt.vfs.list(dirAbs).map((name) => {
+      const full = normalizePath(`${dirAbs}/${name}`);
+      return shownDir + name + (this.rt.vfs.isDir(full) ? "/" : "");
+    });
+  }
+}

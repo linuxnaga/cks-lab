@@ -1,0 +1,2390 @@
+[
+  {
+    "id": "lab-001",
+    "number": 1,
+    "title": "Default-Deny Ingress for the Payments Namespace",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "networkpolicy",
+      "default-deny"
+    ],
+    "summary": "Isolate every pod in a namespace from inbound traffic with a single NetworkPolicy.",
+    "scenario": "The security team found that any pod in the cluster can open connections to the workloads in namespace `payments`.\n\nCreate a NetworkPolicy named `default-deny-ingress` in namespace `payments` that:\n- selects **all** pods in the namespace\n- denies **all ingress** traffic to them\n- does **not** restrict egress traffic\n\nPods `payments/api` and `payments/worker` and `default/intruder` already exist for testing.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: payments\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: worker\n  namespace: payments\n  labels:\n    app: worker\nspec:\n  containers:\n  - name: worker\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: intruder\n  namespace: default\n  labels:\n    app: intruder\nspec:\n  containers:\n  - name: intruder\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "NetworkPolicy default-deny-ingress exists in payments and selects all pods",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-ingress",
+            "query": "spec.podSelector",
+            "namespace": "payments",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-ingress",
+            "query": "spec.policyTypes",
+            "namespace": "payments",
+            "includes": "Ingress"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The policy does not restrict egress",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-ingress",
+            "query": "spec.policyTypes[*]",
+            "namespace": "payments",
+            "notEquals": "Egress"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Traffic from other pods to payments/api is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "default",
+              "pod": "intruder"
+            },
+            "to": "payments/api",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "payments",
+              "pod": "worker"
+            },
+            "to": "payments/api",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "An empty podSelector `{}` selects every pod in the policy's namespace.",
+        "cost": 10
+      },
+      {
+        "text": "Set `policyTypes: [Ingress]` and leave the `ingress` list out entirely. No rules means nothing is allowed.",
+        "cost": 20
+      },
+      {
+        "text": "Test with `kubectl exec -n default intruder -- curl -s -m 2 <api-pod-ip>`; use `kubectl get pod -n payments -o wide` to get the IP.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/default-deny-ingress.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny-ingress\n  namespace: payments\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\nEOF",
+      "kubectl apply -f /root/default-deny-ingress.yaml"
+    ],
+    "explanation": "A pod becomes *isolated for ingress* as soon as any NetworkPolicy selects it with `policyTypes` containing `Ingress`. With no `ingress` rules, nothing is allowlisted, so every inbound connection is dropped. Egress is untouched because `Egress` is not listed in `policyTypes`. Default-deny policies are the baseline for every namespace in a zero-trust cluster; allow rules are then layered on top.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-deny-all-ingress-traffic"
+    ]
+  },
+  {
+    "id": "lab-002",
+    "number": 2,
+    "title": "Lock Down a Namespace but Keep DNS Working",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "networkpolicy",
+      "default-deny",
+      "dns",
+      "egress"
+    ],
+    "summary": "Deny all ingress and egress, then allowlist only cluster DNS.",
+    "scenario": "Namespace `secure-zone` hosts sensitive workloads and must be fully isolated.\n\n1. Create a NetworkPolicy `default-deny-all` in `secure-zone` that denies **all ingress and all egress** traffic for every pod in the namespace.\n2. Create a second NetworkPolicy `allow-dns` in `secure-zone` that allows every pod to send DNS queries (UDP and TCP port 53) **only** to the CoreDNS pods (`k8s-app=kube-dns`) in namespace `kube-system`.\n\nAfter your change, `kubectl exec -n secure-zone toolbox -- nslookup kubernetes.default` must still resolve, while all other traffic is blocked.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: secure-zone\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: secure-zone\n  labels:\n    app: app\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: toolbox\n  namespace: secure-zone\n  labels:\n    app: toolbox\nspec:\n  containers:\n  - name: toolbox\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: scanner\n  namespace: default\n  labels:\n    app: scanner\nspec:\n  containers:\n  - name: scanner\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "default-deny-all selects all pods and isolates both directions",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-all",
+            "query": "spec.podSelector",
+            "namespace": "secure-zone",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-all",
+            "query": "spec.policyTypes",
+            "namespace": "secure-zone",
+            "includes": "Ingress"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-all",
+            "query": "spec.policyTypes",
+            "namespace": "secure-zone",
+            "includes": "Egress"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-all",
+            "query": "spec.ingress",
+            "namespace": "secure-zone",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-all",
+            "query": "spec.egress",
+            "namespace": "secure-zone",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "allow-dns permits port 53 to kube-dns only",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "NetworkPolicy",
+            "name": "allow-dns",
+            "namespace": "secure-zone"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-dns",
+            "query": "spec.egress[*].to[*].podSelector.matchLabels.k8s-app",
+            "namespace": "secure-zone",
+            "equals": "kube-dns"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-dns",
+            "query": "spec.egress[*].ports[*].port",
+            "namespace": "secure-zone",
+            "equals": 53
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "DNS resolution still works from toolbox",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n secure-zone toolbox -- nslookup kubernetes.default",
+            "contains": "Name:"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "All other traffic is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "secure-zone",
+              "pod": "toolbox"
+            },
+            "to": "secure-zone/app",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "default",
+              "pod": "scanner"
+            },
+            "to": "secure-zone/app",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "secure-zone",
+              "pod": "toolbox"
+            },
+            "to": "93.184.215.14",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Isolate both directions: `policyTypes: [Ingress, Egress]` with no rules.",
+        "cost": 10
+      },
+      {
+        "text": "DNS uses UDP/53 and falls back to TCP/53. Add both ports in one egress rule.",
+        "cost": 15
+      },
+      {
+        "text": "Combine `namespaceSelector` (kubernetes.io/metadata.name: kube-system) **and** `podSelector` (k8s-app: kube-dns) in the *same* `to` element so both must match.",
+        "cost": 25
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/secure-zone-netpol.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny-all\n  namespace: secure-zone\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n  - Egress\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-dns\n  namespace: secure-zone\nspec:\n  podSelector: {}\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: kube-system\n      podSelector:\n        matchLabels:\n          k8s-app: kube-dns\n    ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl apply -f /root/secure-zone-netpol.yaml"
+    ],
+    "explanation": "Egress default-deny breaks name resolution, which is the most common way a \"secure\" namespace ends up broken in production (and in the exam). NetworkPolicies are additive: `default-deny-all` isolates the pods, and `allow-dns` punches exactly one hole. Putting `namespaceSelector` and `podSelector` in the **same** list item means *pods labelled k8s-app=kube-dns inside kube-system*; splitting them into two items would allow either condition.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-deny-all-ingress-and-all-egress-traffic"
+    ]
+  },
+  {
+    "id": "lab-003",
+    "number": 3,
+    "title": "Allow Frontend to Backend on a Single Port",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "networkpolicy",
+      "ingress",
+      "podselector"
+    ],
+    "summary": "Layer a precise allow rule on top of an existing default-deny policy.",
+    "scenario": "Namespace `shop` already has a `default-deny` NetworkPolicy that blocks all ingress.\n\nCreate a NetworkPolicy `backend-allow-frontend` in namespace `shop` so that:\n- pods labelled `tier=backend` accept connections **only** from pods labelled `tier=frontend` in the same namespace\n- only on **TCP port 8080**\n\nThe database pod (`tier=db`) must remain unreachable from everything, and no other pod may reach the backend.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: frontend\n  namespace: shop\n  labels:\n    tier: frontend\nspec:\n  containers:\n  - name: frontend\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: backend\n  namespace: shop\n  labels:\n    tier: backend\nspec:\n  containers:\n  - name: backend\n    image: registry.example.com/shop/backend:1.4\n    ports:\n    - containerPort: 8080\n      name: http-api\n    - containerPort: 9090\n      name: metrics\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: db\n  namespace: shop\n  labels:\n    tier: db\nspec:\n  containers:\n  - name: db\n    image: postgres:16-alpine\n    ports:\n    - containerPort: 5432\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: shop\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "backend-allow-frontend targets the backend pods",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "backend-allow-frontend",
+            "query": "spec.podSelector.matchLabels.tier",
+            "namespace": "shop",
+            "equals": "backend"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Frontend can reach backend on 8080",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop",
+              "pod": "frontend"
+            },
+            "to": "shop/backend",
+            "port": 8080,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "No other path is opened",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop",
+              "pod": "db"
+            },
+            "to": "shop/backend",
+            "port": 8080,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop",
+              "pod": "frontend"
+            },
+            "to": "shop/backend",
+            "port": 9090,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop",
+              "pod": "frontend"
+            },
+            "to": "shop/db",
+            "port": 5432,
+            "expect": "deny"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "NetworkPolicy",
+            "name": "default-deny",
+            "namespace": "shop"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Keep `default-deny`. Policies are additive; you only need to add an allow rule.",
+        "cost": 10
+      },
+      {
+        "text": "Use `ingress.from.podSelector.matchLabels.tier: frontend` and `ports: [{protocol: TCP, port: 8080}]`.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/backend-allow-frontend.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: backend-allow-frontend\n  namespace: shop\nspec:\n  podSelector:\n    matchLabels:\n      tier: backend\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - podSelector:\n        matchLabels:\n          tier: frontend\n    ports:\n    - protocol: TCP\n      port: 8080\nEOF",
+      "kubectl apply -f /root/backend-allow-frontend.yaml"
+    ],
+    "explanation": "Because NetworkPolicies are a union of allow lists, adding `backend-allow-frontend` opens exactly one path: frontend to backend:8080. The metrics port 9090 stays closed because the rule lists only 8080. A `podSelector` inside `from` without a `namespaceSelector` only matches pods in the policy's own namespace.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors"
+    ]
+  },
+  {
+    "id": "lab-004",
+    "number": 4,
+    "title": "Allow Scraping Only from the Monitoring Namespace",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "networkpolicy",
+      "namespaceselector",
+      "labels"
+    ],
+    "summary": "Use namespace labels to admit traffic from a trusted namespace.",
+    "scenario": "The metrics endpoint of `analytics/metrics-api` (TCP 9100) must only be reachable from the monitoring stack.\n\n1. Label namespace `monitoring` with `team=monitoring`.\n2. Create NetworkPolicy `allow-monitoring` in namespace `analytics` that selects all pods in `analytics` and allows ingress **only** from namespaces labelled `team=monitoring` on TCP port 9100.\n\nPods in namespace `dev` must not be able to reach the metrics endpoint.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: analytics\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: metrics-api\n  namespace: analytics\n  labels:\n    app: metrics-api\nspec:\n  containers:\n  - name: metrics\n    image: registry.example.com/analytics/metrics-api:2.1\n    ports:\n    - containerPort: 9100\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: monitoring\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: dev-shell\n  namespace: dev\n  labels:\n    app: dev-shell\nspec:\n  containers:\n  - name: dev\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Namespace monitoring carries team=monitoring",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "monitoring",
+            "query": "metadata.labels.team",
+            "equals": "monitoring"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "allow-monitoring uses a namespaceSelector on team=monitoring",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-monitoring",
+            "query": "spec.podSelector",
+            "namespace": "analytics",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-monitoring",
+            "query": "spec.ingress[*].from[*].namespaceSelector.matchLabels.team",
+            "namespace": "analytics",
+            "equals": "monitoring"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-monitoring",
+            "query": "spec.ingress[*].ports[*].port",
+            "namespace": "analytics",
+            "equals": 9100
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Only monitoring can reach the metrics port",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "prometheus"
+            },
+            "to": "analytics/metrics-api",
+            "port": 9100,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "dev",
+              "pod": "dev-shell"
+            },
+            "to": "analytics/metrics-api",
+            "port": 9100,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl label ns monitoring team=monitoring`",
+        "cost": 10
+      },
+      {
+        "text": "A `from` peer with only `namespaceSelector` matches every pod in the selected namespaces.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "kubectl label namespace monitoring team=monitoring",
+      "cat <<EOF > /root/allow-monitoring.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-monitoring\n  namespace: analytics\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          team: monitoring\n    ports:\n    - protocol: TCP\n      port: 9100\nEOF",
+      "kubectl apply -f /root/allow-monitoring.yaml"
+    ],
+    "explanation": "`namespaceSelector` matches namespaces by their labels, so the label must exist on the namespace object itself. Every namespace also carries the immutable `kubernetes.io/metadata.name` label, which is a reliable alternative when you cannot add custom labels.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#targeting-a-namespace-by-its-name"
+    ]
+  },
+  {
+    "id": "lab-005",
+    "number": 5,
+    "title": "Fix an Over-Permissive Selector (AND vs OR)",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "namespaceselector",
+      "podselector",
+      "troubleshooting"
+    ],
+    "summary": "Repair a policy whose peers were written as OR instead of AND.",
+    "scenario": "The ledger service in namespace `payments` should only be scraped by **Prometheus running in the monitoring namespace**.\n\nAn existing NetworkPolicy `allow-scrape` in `payments` was written incorrectly and lets in far more traffic than intended (for example the Grafana pod and a look-alike pod in `payments`).\n\nFix `allow-scrape` (keep the name) so that pod `payments/ledger` accepts TCP 8080 **only** from pods labelled `app=prometheus` that run in namespaces labelled `team=monitoring`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n  labels:\n    team: \"monitoring\"\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: ledger\n  namespace: payments\n  labels:\n    app: ledger\nspec:\n  containers:\n  - name: ledger\n    image: registry.example.com/payments/ledger:3.2\n    ports:\n    - containerPort: 8080\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: fake-prometheus\n  namespace: payments\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: fake\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: monitoring\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: grafana\n  namespace: monitoring\n  labels:\n    app: grafana\nspec:\n  containers:\n  - name: grafana\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-scrape\n  namespace: payments\nspec:\n  podSelector:\n    matchLabels:\n      app: ledger\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          team: monitoring\n    - podSelector:\n        matchLabels:\n          app: prometheus\n    ports:\n    - protocol: TCP\n      port: 8080\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Prometheus in monitoring can still scrape the ledger",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "prometheus"
+            },
+            "to": "payments/ledger",
+            "port": 8080,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Grafana and the look-alike pod are blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "grafana"
+            },
+            "to": "payments/ledger",
+            "port": 8080,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "payments",
+              "pod": "fake-prometheus"
+            },
+            "to": "payments/ledger",
+            "port": 8080,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The policy keeps its name and uses a single combined peer",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-scrape",
+            "query": "spec.ingress[0].from[1]",
+            "namespace": "payments",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-scrape",
+            "query": "spec.ingress[0].from[0].podSelector.matchLabels.app",
+            "namespace": "payments",
+            "equals": "prometheus"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Look at the `-` in front of `podSelector`. Each dash starts a new peer, and peers are ORed together.",
+        "cost": 15
+      },
+      {
+        "text": "Remove the dash so `namespaceSelector` and `podSelector` belong to the same peer object; that makes it an AND.",
+        "cost": 30
+      }
+    ],
+    "solution": [
+      "kubectl get netpol allow-scrape -n payments -o yaml > /root/allow-scrape.yaml",
+      "cat <<EOF > /root/allow-scrape.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-scrape\n  namespace: payments\nspec:\n  podSelector:\n    matchLabels:\n      app: ledger\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          team: monitoring\n      podSelector:\n        matchLabels:\n          app: prometheus\n    ports:\n    - protocol: TCP\n      port: 8080\nEOF",
+      "kubectl apply -f /root/allow-scrape.yaml"
+    ],
+    "explanation": "In a NetworkPolicy `from`/`to` list, **each list item is ORed** with the others, while selectors inside one item are ANDed. The broken policy allowed *any pod in a team=monitoring namespace* OR *any app=prometheus pod in payments*. A single YAML dash is the difference, and `kubectl describe netpol` makes it visible: an AND rule shows `NamespaceSelector` and `PodSelector` under the same `From:` block.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors"
+    ]
+  },
+  {
+    "id": "lab-006",
+    "number": 6,
+    "title": "Restrict Egress of the Orders API",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "egress",
+      "dns"
+    ],
+    "summary": "Allow an API to talk only to its database and DNS.",
+    "scenario": "A compromised API pod is a common pivot point. Limit what `orders-api` can connect to.\n\nCreate a NetworkPolicy `orders-api-egress` in namespace `orders` that applies only to pods labelled `app=orders-api` and:\n- allows egress to pods labelled `app=orders-db` on TCP 5432\n- allows DNS (UDP and TCP 53) to any namespace\n- blocks every other egress connection (for example the `cache` pod on 6379 and the internet)\n\nDo **not** restrict ingress to `orders-api`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: orders\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: orders-api\n  namespace: orders\n  labels:\n    app: orders-api\nspec:\n  containers:\n  - name: orders\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: orders-db\n  namespace: orders\n  labels:\n    app: orders-db\nspec:\n  containers:\n  - name: orders\n    image: postgres:16-alpine\n    ports:\n    - containerPort: 5432\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: cache\n  namespace: orders\n  labels:\n    app: cache\nspec:\n  containers:\n  - name: cache\n    image: redis:7.4-alpine\n    ports:\n    - containerPort: 6379\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: orders-db\n  namespace: orders\nspec:\n  clusterIP: 10.96.60.10\n  selector:\n    app: orders-db\n  ports:\n  - port: 5432\n    targetPort: 5432\n    protocol: TCP\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Policy only selects orders-api and isolates egress",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "orders-api-egress",
+            "query": "spec.podSelector.matchLabels.app",
+            "namespace": "orders",
+            "equals": "orders-api"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "orders-api-egress",
+            "query": "spec.policyTypes",
+            "namespace": "orders",
+            "includes": "Egress"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "orders-api-egress",
+            "query": "spec.policyTypes[*]",
+            "namespace": "orders",
+            "notEquals": "Ingress"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Database and DNS remain reachable",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "orders",
+              "pod": "orders-api"
+            },
+            "to": "orders/orders-db",
+            "port": 5432,
+            "expect": "allow"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n orders orders-api -- nslookup orders-db",
+            "contains": "Address"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Everything else is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "orders",
+              "pod": "orders-api"
+            },
+            "to": "orders/cache",
+            "port": 6379,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "orders",
+              "pod": "orders-api"
+            },
+            "to": "93.184.215.14",
+            "port": 443,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Ingress to orders-api is untouched",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "orders",
+              "pod": "cache"
+            },
+            "to": "orders/orders-api",
+            "port": 80,
+            "expect": "allow"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Use two egress rules: one for the database, one for DNS.",
+        "cost": 15
+      },
+      {
+        "text": "A DNS rule with only `ports` (no `to`) allows port 53 to any destination.",
+        "cost": 20
+      },
+      {
+        "text": "Set `policyTypes: [Egress]` only, so ingress is unaffected.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/orders-api-egress.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: orders-api-egress\n  namespace: orders\nspec:\n  podSelector:\n    matchLabels:\n      app: orders-api\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - podSelector:\n        matchLabels:\n          app: orders-db\n    ports:\n    - protocol: TCP\n      port: 5432\n  - ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl apply -f /root/orders-api-egress.yaml"
+    ],
+    "explanation": "Egress policies limit the blast radius of a compromised workload: even with remote code execution, the attacker cannot reach the cache, the internet, or other namespaces. An egress rule without a `to` field matches all destinations, so it is the usual way to allow DNS. Listing only `Egress` in `policyTypes` leaves ingress open, exactly as required.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-resource"
+    ]
+  },
+  {
+    "id": "lab-007",
+    "number": 7,
+    "title": "Block the Cloud Metadata Endpoint",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "networkpolicy",
+      "metadata",
+      "ipblock",
+      "egress"
+    ],
+    "summary": "Prevent pods from stealing node credentials via 169.254.169.254.",
+    "scenario": "Pods in namespace `web` can currently query the cloud instance metadata service at `169.254.169.254` and read the node's IAM credentials.\n\nCreate a NetworkPolicy `deny-metadata` in namespace `web` that applies to **all pods** and:\n- allows egress to any IPv4 destination (`0.0.0.0/0`)\n- **except** `169.254.169.254/32`\n\nVerify that `kubectl exec -n web crawler -- curl -s -m 2 http://169.254.169.254/latest/meta-data/` no longer returns data while normal internet access still works.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: frontend\n  namespace: web\n  labels:\n    app: frontend\nspec:\n  containers:\n  - name: frontend\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: crawler\n  namespace: web\n  labels:\n    app: crawler\nspec:\n  containers:\n  - name: crawler\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "deny-metadata uses an ipBlock with an except entry",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "deny-metadata",
+            "query": "spec.podSelector",
+            "namespace": "web",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "deny-metadata",
+            "query": "spec.egress[*].to[*].ipBlock.cidr",
+            "namespace": "web",
+            "equals": "0.0.0.0/0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "deny-metadata",
+            "query": "spec.egress[*].to[*].ipBlock.except",
+            "namespace": "web",
+            "includes": "169.254.169.254/32"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Metadata service is unreachable",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "crawler"
+            },
+            "to": "169.254.169.254",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n web crawler -- curl -s -m 2 http://169.254.169.254/latest/meta-data/iam/security-credentials/cks-node-role",
+            "notContains": "AccessKeyId"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other egress still works",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "crawler"
+            },
+            "to": "93.184.215.14",
+            "port": 80,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "crawler"
+            },
+            "to": "web/frontend",
+            "port": 80,
+            "expect": "allow"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "An `ipBlock` peer takes a `cidr` and an optional `except` list.",
+        "cost": 10
+      },
+      {
+        "text": "`0.0.0.0/0` also covers pod IPs, so DNS and in-cluster traffic keep working.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/deny-metadata.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: deny-metadata\n  namespace: web\nspec:\n  podSelector: {}\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - ipBlock:\n        cidr: 0.0.0.0/0\n        except:\n        - 169.254.169.254/32\nEOF",
+      "kubectl apply -f /root/deny-metadata.yaml"
+    ],
+    "explanation": "The instance metadata endpoint is link-local and reachable from every pod on most clouds. It can hand out the node's IAM credentials, which is a classic privilege escalation path (see the Capital One breach). Blocking it with an egress `ipBlock.except` is the CKS-standard mitigation; cloud-native options such as IMDSv2 hop limits or GKE Workload Identity add defence in depth.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/securing-a-cluster/#restricting-cloud-metadata-api-access"
+    ]
+  },
+  {
+    "id": "lab-008",
+    "number": 8,
+    "title": "Debug a NetworkPolicy That Blocks Legit Traffic",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "networkpolicy",
+      "troubleshooting",
+      "named-ports"
+    ],
+    "summary": "Find three mistakes in a policy that should allow UI to API traffic.",
+    "scenario": "After a refactor, the inventory UI can no longer talk to its API. Namespace `inventory` contains two policies: `default-deny` (keep it) and `api-allow-ui`.\n\nFix **`api-allow-ui`** so that `inventory/inventory-ui` can reach `inventory/inventory-api` on its HTTP port (8080). Do not create any additional NetworkPolicies and do not modify `default-deny`. Pods from other namespaces must still be blocked.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: inventory\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: inventory-api\n  namespace: inventory\n  labels:\n    app: inventory\n    tier: api\nspec:\n  containers:\n  - name: inventory\n    image: registry.example.com/inventory/api:5.0\n    ports:\n    - containerPort: 8080\n      name: http\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: inventory-ui\n  namespace: inventory\n  labels:\n    app: inventory\n    tier: ui\nspec:\n  containers:\n  - name: inventory\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: outsider\n  namespace: default\n  labels:\n    app: outsider\nspec:\n  containers:\n  - name: outsider\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: inventory\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: api-allow-ui\n  namespace: inventory\nspec:\n  podSelector:\n    matchLabels:\n      tier: backend\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - podSelector:\n        matchLabels:\n          tier: frontend\n    ports:\n    - protocol: TCP\n      port: web\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "UI can reach the API on 8080",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "inventory",
+              "pod": "inventory-ui"
+            },
+            "to": "inventory/inventory-api",
+            "port": 8080,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Other namespaces are still blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "default",
+              "pod": "outsider"
+            },
+            "to": "inventory/inventory-api",
+            "port": 8080,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Only the two original policies exist",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get netpol -n inventory --no-headers | wc -l",
+            "matches": "^2$"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "NetworkPolicy",
+            "name": "default-deny",
+            "namespace": "inventory"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Compare the policy's selectors with `kubectl get pods -n inventory --show-labels`.",
+        "cost": 10
+      },
+      {
+        "text": "Named ports must match a `containerPort` name on the destination pod. Check `kubectl get pod inventory-api -n inventory -o yaml`.",
+        "cost": 20
+      },
+      {
+        "text": "Three fixes: target `tier: api`, allow from `tier: ui`, and use port `http` (or 8080).",
+        "cost": 40
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n inventory --show-labels",
+      "kubectl get netpol api-allow-ui -n inventory -o yaml > /root/api-allow-ui.yaml",
+      "sed -i 's/tier: backend/tier: api/; s/tier: frontend/tier: ui/; s/port: web/port: http/' /root/api-allow-ui.yaml",
+      "kubectl apply -f /root/api-allow-ui.yaml"
+    ],
+    "explanation": "Most NetworkPolicy bugs are label or port mismatches; the API accepts any labels and port names without complaint. Always cross-check with `kubectl get pods --show-labels` and the pod's `containerPort` names. A named port in a policy is resolved per destination pod, which is handy when different versions listen on different numbers.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#targeting-a-range-of-ports"
+    ]
+  },
+  {
+    "id": "lab-009",
+    "number": 9,
+    "title": "Metadata Access Only for Approved Workloads",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "metadata",
+      "matchexpressions",
+      "egress"
+    ],
+    "summary": "Use matchExpressions so only explicitly approved pods may reach instance metadata.",
+    "scenario": "In namespace `ml`, only training jobs need the cloud metadata service (they are labelled `metadata-access=allowed`). Everything else must be denied access to `169.254.169.254`.\n\nCreate **one** NetworkPolicy named `metadata-deny` in namespace `ml` that:\n- selects every pod that does **not** carry `metadata-access=allowed` (use `matchExpressions`)\n- allows all egress except `169.254.169.254/32`\n\nPods labelled `metadata-access=allowed` must not be affected by the policy at all.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ml\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: trainer\n  namespace: ml\n  labels:\n    app: trainer\n    metadata-access: allowed\nspec:\n  containers:\n  - name: trainer\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: notebook\n  namespace: ml\n  labels:\n    app: notebook\nspec:\n  containers:\n  - name: notebook\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: scheduler\n  namespace: ml\n  labels:\n    app: scheduler\n    metadata-access: denied\nspec:\n  containers:\n  - name: scheduler\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "metadata-deny uses matchExpressions on metadata-access",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "metadata-deny",
+            "query": "spec.podSelector.matchExpressions[0].key",
+            "namespace": "ml",
+            "equals": "metadata-access"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "metadata-deny",
+            "query": "spec.egress[*].to[*].ipBlock.except",
+            "namespace": "ml",
+            "includes": "169.254.169.254/32"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Unapproved pods cannot reach metadata",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ml",
+              "pod": "notebook"
+            },
+            "to": "169.254.169.254",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ml",
+              "pod": "scheduler"
+            },
+            "to": "169.254.169.254",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Approved pods still can, and normal egress works",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ml",
+              "pod": "trainer"
+            },
+            "to": "169.254.169.254",
+            "port": 80,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ml",
+              "pod": "notebook"
+            },
+            "to": "93.184.215.14",
+            "port": 443,
+            "expect": "allow"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`matchExpressions` supports `In`, `NotIn`, `Exists` and `DoesNotExist`.",
+        "cost": 15
+      },
+      {
+        "text": "`{key: metadata-access, operator: NotIn, values: [allowed]}` matches pods without the label too.",
+        "cost": 25
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/metadata-deny.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: metadata-deny\n  namespace: ml\nspec:\n  podSelector:\n    matchExpressions:\n    - key: metadata-access\n      operator: NotIn\n      values:\n      - allowed\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - ipBlock:\n        cidr: 0.0.0.0/0\n        except:\n        - 169.254.169.254/32\nEOF",
+      "kubectl apply -f /root/metadata-deny.yaml"
+    ],
+    "explanation": "`NotIn` matches pods whose label has a different value **or** that lack the label entirely, so a single policy covers both `notebook` and `scheduler`. Pods that are not selected by any egress policy stay non-isolated, which keeps `trainer` working without an extra allow rule.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#resources-that-support-set-based-requirements"
+    ]
+  },
+  {
+    "id": "lab-010",
+    "number": 10,
+    "title": "CIS Benchmark: Harden API Server Authorization",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "kube-bench",
+      "cis",
+      "apiserver"
+    ],
+    "summary": "Use kube-bench findings to fix anonymous auth, authorization mode and profiling.",
+    "scenario": "A `kube-bench` run on the control plane reports several API server failures.\n\nRun `kube-bench run --targets master` and fix the following checks by editing `/etc/kubernetes/manifests/kube-apiserver.yaml`:\n- **1.2.1** `--anonymous-auth` must be `false`\n- **1.2.6 / 1.2.7 / 1.2.8** `--authorization-mode` must not be `AlwaysAllow` and must include `Node` and `RBAC` (use `Node,RBAC`)\n- **1.2.16** `--profiling` must be `false`\n\nThe API server must come back up healthy after your changes.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "authorization-mode": "AlwaysAllow",
+            "anonymous-auth": "true"
+          }
+        }
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Anonymous authentication is disabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "anonymous-auth",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Authorization mode is Node,RBAC",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "authorization-mode",
+            "includes": "Node"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "authorization-mode",
+            "includes": "RBAC"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "authorization-mode",
+            "excludes": "AlwaysAllow"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Profiling is disabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "profiling",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "kube-bench passes the checks and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.1,1.2.6,1.2.7,1.2.8,1.2.16",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "The flags live in the `command:` list of the static pod manifest. The kubelet restarts the API server automatically when the file changes.",
+        "cost": 10
+      },
+      {
+        "text": "Back up the manifest **outside** `/etc/kubernetes/manifests/`. A copy in that directory would be started as a second static pod.",
+        "cost": 15
+      },
+      {
+        "text": "If kubectl stops responding, check `crictl ps -a | grep apiserver` and `crictl logs <id>` for the error.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i 's/--authorization-mode=AlwaysAllow/--authorization-mode=Node,RBAC/; s/--anonymous-auth=true/--anonymous-auth=false/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kube-bench run --targets master --check 1.2.1,1.2.6,1.2.7,1.2.8,1.2.16"
+    ],
+    "explanation": "`AlwaysAllow` turns every authenticated (and, with anonymous auth on, unauthenticated) request into cluster-admin. `Node` authorization restricts kubelets to their own objects, and `RBAC` enforces Roles. Profiling exposes `/debug/pprof`, which leaks internals and can be abused for DoS. Static pod edits apply immediately, so always keep a backup outside the manifests directory.",
+    "references": [
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/",
+      "https://github.com/aquasecurity/kube-bench"
+    ]
+  },
+  {
+    "id": "lab-011",
+    "number": 11,
+    "title": "Harden the Kubelet Configuration",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "kubelet",
+      "cis",
+      "kube-bench",
+      "systemctl"
+    ],
+    "summary": "Disable anonymous access, AlwaysAllow authorization and the read-only port on the kubelet.",
+    "scenario": "A node audit found that the kubelet on `controlplane` accepts unauthenticated requests and serves an unauthenticated read-only API on port 10255.\n\nEdit the kubelet configuration file `/var/lib/kubelet/config.yaml` so that:\n- anonymous authentication is **disabled** (CIS 4.2.1)\n- the authorization mode is **Webhook** (CIS 4.2.2)\n- the read-only port is **disabled** (`readOnlyPort: 0`, CIS 4.2.4)\n\nThen restart the kubelet so the running process picks up the change. Nothing should listen on port 10255 afterwards.",
+    "setup": {
+      "kubeletConfig": {
+        "authentication": {
+          "anonymous": {
+            "enabled": true
+          }
+        },
+        "authorization": {
+          "mode": "AlwaysAllow"
+        },
+        "readOnlyPort": 10255
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The config file disables anonymous auth and uses Webhook authorization",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "authentication.anonymous.enabled",
+            "equals": false
+          },
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "authorization.mode",
+            "equals": "Webhook"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The read-only port is disabled in the config file",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "readOnlyPort",
+            "equals": 0
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The running kubelet uses the new settings",
+        "checks": [
+          {
+            "type": "kubeletLoaded",
+            "query": "authentication.anonymous.enabled",
+            "equals": false
+          },
+          {
+            "type": "kubeletLoaded",
+            "query": "authorization.mode",
+            "equals": "Webhook"
+          },
+          {
+            "type": "serviceRestarted",
+            "service": "kubelet"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":10255"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "kube-bench node checks pass",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets node --check 4.2.1,4.2.2",
+            "notContains": "[FAIL]"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cat /var/lib/kubelet/config.yaml` shows the `authentication`, `authorization` and `readOnlyPort` keys.",
+        "cost": 10
+      },
+      {
+        "text": "Several keys are named `enabled:`. Edit only the one under `anonymous:`, for example with a sed range `/anonymous:/,/enabled:/`.",
+        "cost": 15
+      },
+      {
+        "text": "The kubelet only reads its config at startup: `systemctl restart kubelet`, then `systemctl status kubelet`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "cp /var/lib/kubelet/config.yaml /root/kubelet-config.yaml.bak",
+      "sed -i '/anonymous:/,/enabled:/ s/enabled: true/enabled: false/' /var/lib/kubelet/config.yaml",
+      "sed -i 's/mode: AlwaysAllow/mode: Webhook/; s/readOnlyPort: 10255/readOnlyPort: 0/' /var/lib/kubelet/config.yaml",
+      "systemctl restart kubelet",
+      "systemctl status kubelet",
+      "kube-bench run --targets node --check 4.2.1,4.2.2,4.2.4"
+    ],
+    "explanation": "The kubelet API on 10250 can run commands in any pod on the node (`/exec`, `/run`). With anonymous auth enabled and `AlwaysAllow`, anyone who can reach the node can do that without credentials. `Webhook` authorization makes the kubelet ask the API server (SubjectAccessReview) whether the caller may access `nodes/proxy` and related subresources. The read-only port 10255 exposes pod specs and metrics without any authentication and should always be 0. Kubelet config changes only take effect after a restart, and a typo there stops the kubelet, so check `systemctl status kubelet` and `journalctl -u kubelet` afterwards.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/kubelet-authn-authz/",
+      "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
+    ]
+  },
+  {
+    "id": "lab-012",
+    "number": 12,
+    "title": "CIS File Permissions and Ownership",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "cis",
+      "kube-bench",
+      "permissions",
+      "etcd"
+    ],
+    "summary": "Fix control plane file permissions reported by kube-bench section 1.1.",
+    "scenario": "`kube-bench run --targets master` reports failures in section 1.1 (control plane configuration files).\n\nFix these checks:\n- **1.1.1** `/etc/kubernetes/manifests/kube-apiserver.yaml` must have permissions `600` or stricter\n- **1.1.11** the etcd data directory `/var/lib/etcd` must have permissions `700` or stricter\n- **1.1.12** the etcd data directory must be owned by `etcd:etcd`\n- **1.1.13** `/etc/kubernetes/admin.conf` must have permissions `600`\n\nThe API server must stay healthy.",
+    "setup": {
+      "chmod": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "mode": "644"
+        },
+        {
+          "path": "/var/lib/etcd",
+          "mode": "755",
+          "owner": "root:root"
+        },
+        {
+          "path": "/etc/kubernetes/admin.conf",
+          "mode": "644"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The API server manifest is mode 600 or stricter",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "mode": "600",
+            "atMost": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The etcd data directory is 700 and owned by etcd:etcd",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/var/lib/etcd",
+            "mode": "700",
+            "atMost": true
+          },
+          {
+            "type": "fileOwner",
+            "path": "/var/lib/etcd",
+            "owner": "etcd:etcd"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "admin.conf is mode 600",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/admin.conf",
+            "mode": "600",
+            "atMost": true
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "kube-bench section 1.1 checks pass and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.1.1,1.1.11,1.1.12,1.1.13",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`stat -c '%a %U:%G' <file>` shows the current mode and owner.",
+        "cost": 5
+      },
+      {
+        "text": "kube-bench prints the exact remediation command below each failure. Drop `--noremediations` if you used it.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kube-bench run --targets master --check 1.1.1,1.1.11,1.1.12,1.1.13",
+      "chmod 600 /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "chmod 700 /var/lib/etcd",
+      "chown etcd:etcd /var/lib/etcd",
+      "chmod 600 /etc/kubernetes/admin.conf",
+      "kube-bench run --targets master --check 1.1.1,1.1.11,1.1.12,1.1.13"
+    ],
+    "explanation": "Static pod manifests contain the full command line of the control plane, and `admin.conf` holds a cluster-admin client certificate. Anyone who can read it owns the cluster. The etcd data directory contains every Secret in plain text unless encryption at rest is configured. CIS section 1.1 makes sure only root (and the etcd user for its data) can read these files. kube-bench's remediation text is usually a copy-paste fix, which makes it fast in the exam.",
+    "references": [
+      "https://www.cisecurity.org/benchmark/kubernetes",
+      "https://github.com/aquasecurity/kube-bench"
+    ]
+  },
+  {
+    "id": "lab-013",
+    "number": 13,
+    "title": "Secure Controller Manager and Scheduler Flags",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "cis",
+      "kube-bench",
+      "controller-manager",
+      "scheduler"
+    ],
+    "summary": "Disable profiling, bind to localhost and enable per-controller service accounts.",
+    "scenario": "kube-bench reports failures for the controller manager and the scheduler.\n\nFix them by editing the static pod manifests in `/etc/kubernetes/manifests/`:\n- **1.3.2** kube-controller-manager `--profiling=false`\n- **1.3.3** kube-controller-manager `--use-service-account-credentials=true`\n- **1.4.1** kube-scheduler `--profiling=false`\n- **1.4.2** kube-scheduler `--bind-address=127.0.0.1`\n\nBoth components must be running again after your change.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-scheduler": {
+          "set": {
+            "bind-address": "0.0.0.0"
+          }
+        },
+        "kube-controller-manager": {
+          "remove": [
+            "use-service-account-credentials"
+          ]
+        }
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "kube-controller-manager is hardened",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-controller-manager",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-controller-manager",
+            "flag": "use-service-account-credentials",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "kube-scheduler is hardened",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-scheduler",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-scheduler",
+            "flag": "bind-address",
+            "value": "127.0.0.1"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench checks pass",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.3.2,1.3.3,1.4.1,1.4.2",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Both components are running",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pod -n kube-system kube-scheduler-controlplane",
+            "matches": "kube-scheduler-controlplane\\s+1/1\\s+Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pod -n kube-system kube-controller-manager-controlplane",
+            "matches": "kube-controller-manager-controlplane\\s+1/1\\s+Running"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "The manifests are `kube-controller-manager.yaml` and `kube-scheduler.yaml`. Add flags to the `command:` list.",
+        "cost": 10
+      },
+      {
+        "text": "Keep the indentation of the existing `- --flag=value` lines exactly, or the manifest stops parsing.",
+        "cost": 15
+      },
+      {
+        "text": "`ss -tlnp | grep 10259` shows which address the scheduler listens on.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "sed -i 's/--bind-address=0.0.0.0/--bind-address=127.0.0.1/' /etc/kubernetes/manifests/kube-scheduler.yaml",
+      "sed -i '/--bind-address=127.0.0.1/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-scheduler.yaml",
+      "sed -i '/--bind-address=127.0.0.1/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-controller-manager.yaml",
+      "sed -i '/--profiling=false/a\\    - --use-service-account-credentials=true' /etc/kubernetes/manifests/kube-controller-manager.yaml",
+      "kube-bench run --targets master --check 1.3.2,1.3.3,1.4.1,1.4.2"
+    ],
+    "explanation": "Binding the scheduler and controller manager to `0.0.0.0` exposes their HTTPS endpoints (10259 and 10257) on every interface even though nothing outside the node needs them. Profiling endpoints leak runtime internals. `--use-service-account-credentials=true` gives every controller its own service account (for example `system:serviceaccount:kube-system:replicaset-controller`) instead of the shared, highly privileged controller-manager identity, so RBAC can apply least privilege per controller.",
+    "references": [
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/",
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-scheduler/"
+    ]
+  },
+  {
+    "id": "lab-014",
+    "number": 14,
+    "title": "Enforce Client Certificate Auth on etcd",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "etcd",
+      "tls",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Turn off self-signed auto TLS and require client certificates for etcd.",
+    "scenario": "Somebody \"simplified\" the etcd configuration. kube-bench section 2 now reports failures.\n\nEdit `/etc/kubernetes/manifests/etcd.yaml` so that:\n- **2.2** `--client-cert-auth=true`\n- **2.3** `--auto-tls` is removed (or set to `false`)\n- **2.6** `--peer-auto-tls` is removed (or set to `false`)\n\nKeep using the kubeadm certificates in `/etc/kubernetes/pki/etcd/`. The API server must be healthy afterwards.",
+    "setup": {
+      "controlPlaneFlags": {
+        "etcd": {
+          "set": {
+            "client-cert-auth": "false",
+            "auto-tls": "true",
+            "peer-auto-tls": "true"
+          }
+        }
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Client certificate authentication is required",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "client-cert-auth",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Auto TLS is not enabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "auto-tls",
+            "absent": true
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "peer-auto-tls",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench etcd checks pass and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets etcd --check 2.2,2.3,2.6",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`grep -n tls /etc/kubernetes/manifests/etcd.yaml` lists the relevant flags.",
+        "cost": 5
+      },
+      {
+        "text": "`sed -i '/--auto-tls=/d'` deletes a whole line. Careful: the pattern `auto-tls` also matches `peer-auto-tls`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "sed -i 's/--client-cert-auth=false/--client-cert-auth=true/' /etc/kubernetes/manifests/etcd.yaml",
+      "sed -i '/- --auto-tls=/d; /- --peer-auto-tls=/d' /etc/kubernetes/manifests/etcd.yaml",
+      "kube-bench run --targets etcd --check 2.2,2.3,2.6",
+      "kubectl get nodes"
+    ],
+    "explanation": "etcd stores the entire cluster state, including Secrets. With `--client-cert-auth=false`, anyone who can reach port 2379 can read and write it. `--auto-tls` generates throw-away self-signed certificates, which encrypts traffic but authenticates nobody. kubeadm already issues proper certificates from the etcd CA, so the fix is simply to require them. The API server presents `apiserver-etcd-client.crt`, which is signed by that CA, so it keeps working.",
+    "references": [
+      "https://etcd.io/docs/v3.5/op-guide/security/",
+      "https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#securing-etcd-clusters"
+    ]
+  },
+  {
+    "id": "lab-015",
+    "number": 15,
+    "title": "Terminate TLS on an Ingress",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "ingress",
+      "tls",
+      "secrets"
+    ],
+    "summary": "Store a provided certificate as a TLS secret and enable HTTPS on an Ingress.",
+    "scenario": "The storefront in namespace `shop` is served over plain HTTP by Ingress `storefront` for host `shop.example.com`.\n\nThe certificate and key were delivered as `/root/certs/shop.crt` and `/root/certs/shop.key`.\n\n1. Create a TLS secret named `shop-tls` in namespace `shop` from these files.\n2. Update Ingress `storefront` so that `shop.example.com` is served over HTTPS with that secret.\n\nPlain HTTP requests must be redirected to HTTPS (the NGINX ingress controller does this automatically once TLS is configured).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\n  labels:\n    app: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  clusterIP: 10.96.70.10\n  selector:\n    app: storefront\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  ingressClassName: nginx\n  rules:\n  - host: shop.example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend:\n          service:\n            name: storefront\n            port:\n              number: 80\n"
+      ],
+      "files": [
+        {
+          "path": "/root/certs/shop.crt",
+          "content": "{{cert:CN=shop.example.com;days=365;key=shop;issuer=CN=Example Corp Issuing CA;san=shop.example.com}}\n"
+        },
+        {
+          "path": "/root/certs/shop.key",
+          "content": "{{key:shop}}\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Secret shop-tls is a kubernetes.io/tls secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "shop-tls",
+            "query": "type",
+            "namespace": "shop",
+            "equals": "kubernetes.io/tls"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "shop-tls",
+            "query": "data[\"tls.crt\"]",
+            "namespace": "shop",
+            "exists": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Ingress storefront references the secret for shop.example.com",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "storefront",
+            "query": "spec.tls[*].secretName",
+            "namespace": "shop",
+            "equals": "shop-tls"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "storefront",
+            "query": "spec.tls[*].hosts",
+            "namespace": "shop",
+            "includes": "shop.example.com"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "HTTPS serves the shop certificate and HTTP redirects",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -kv https://shop.example.com",
+            "contains": "CN = shop.example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -v http://shop.example.com",
+            "contains": "308"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create secret tls --help` shows the `--cert` and `--key` flags.",
+        "cost": 10
+      },
+      {
+        "text": "Add `spec.tls: [{hosts: [shop.example.com], secretName: shop-tls}]` with `kubectl edit` or `kubectl patch --type=merge`.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "kubectl create secret tls shop-tls -n shop --cert=/root/certs/shop.crt --key=/root/certs/shop.key",
+      "kubectl patch ingress storefront -n shop --type=merge -p '{\"spec\":{\"tls\":[{\"hosts\":[\"shop.example.com\"],\"secretName\":\"shop-tls\"}]}}'",
+      "curl -kv https://shop.example.com"
+    ],
+    "explanation": "The ingress controller terminates TLS with the certificate from the Secret listed in `spec.tls`. The hosts in `spec.tls[].hosts` must match the rule hosts, otherwise the controller serves its built-in \"Kubernetes Ingress Controller Fake Certificate\". `kubectl create secret tls` validates that the files are PEM encoded and stores them under the standard `tls.crt` and `tls.key` keys. `curl -kv` is the quickest way to see which certificate is actually served.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/ingress/#tls",
+      "https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets"
+    ]
+  },
+  {
+    "id": "lab-016",
+    "number": 16,
+    "title": "Generate a Certificate and Publish an HTTPS Ingress",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "ingress",
+      "tls",
+      "openssl",
+      "secrets"
+    ],
+    "summary": "Create a self-signed certificate with openssl and expose a service over HTTPS.",
+    "scenario": "The blog in namespace `blog` (Service `blog`, port 80) is not exposed yet.\n\n1. Generate a self-signed certificate and a 2048-bit RSA key with `openssl` for the common name `blog.example.com`, valid for 365 days. Save them as `/root/blog.crt` and `/root/blog.key`.\n2. Create a TLS secret `blog-tls` in namespace `blog` from those files.\n3. Create an Ingress named `blog` in namespace `blog` with ingress class `nginx` that routes `blog.example.com` (all paths) to Service `blog` on port 80 and terminates TLS with `blog-tls`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: blog\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: blog\n  namespace: blog\n  labels:\n    app: blog\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: blog\n  template:\n    metadata:\n      labels:\n        app: blog\n    spec:\n      containers:\n      - name: blog\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: blog\n  namespace: blog\nspec:\n  clusterIP: 10.96.71.10\n  selector:\n    app: blog\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Certificate and key exist with CN blog.example.com",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/root/blog.key"
+          },
+          {
+            "type": "commandOutput",
+            "command": "openssl x509 -in /root/blog.crt -noout -subject",
+            "contains": "blog.example.com"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Secret blog-tls is a TLS secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "blog-tls",
+            "query": "type",
+            "namespace": "blog",
+            "equals": "kubernetes.io/tls"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Ingress blog routes the host to the service with TLS",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "blog",
+            "query": "spec.ingressClassName",
+            "namespace": "blog",
+            "equals": "nginx"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "blog",
+            "query": "spec.rules[*].host",
+            "namespace": "blog",
+            "equals": "blog.example.com"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "blog",
+            "query": "spec.rules[*].http.paths[*].backend.service.name",
+            "namespace": "blog",
+            "equals": "blog"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "blog",
+            "query": "spec.tls[*].secretName",
+            "namespace": "blog",
+            "equals": "blog-tls"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The site answers over HTTPS with the new certificate",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -kv https://blog.example.com",
+            "contains": "CN = blog.example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -k https://blog.example.com",
+            "contains": "Welcome to nginx"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`openssl req -x509 -newkey rsa:2048 -nodes -keyout <key> -out <crt> -days 365 -subj '/CN=...'` does it in one command.",
+        "cost": 15
+      },
+      {
+        "text": "`kubectl create ingress` supports `--class` and `--rule=\"host/*=svc:port,tls=secret\"`.",
+        "cost": 25
+      }
+    ],
+    "solution": [
+      "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/blog.key -out /root/blog.crt -days 365 -subj \"/CN=blog.example.com\"",
+      "kubectl create secret tls blog-tls -n blog --cert=/root/blog.crt --key=/root/blog.key",
+      "kubectl create ingress blog -n blog --class=nginx --rule=\"blog.example.com/*=blog:80,tls=blog-tls\"",
+      "curl -kv https://blog.example.com"
+    ],
+    "explanation": "`openssl req -x509` skips the CSR step and self-signs directly; `-nodes` leaves the key unencrypted, which the ingress controller requires. The imperative `kubectl create ingress` with `/*` creates a `Prefix` path for `/`, and the `tls=` suffix fills in `spec.tls` for the rule's host. Self-signed certificates are fine for labs. In production use cert-manager with a real issuer so certificates are rotated automatically.",
+    "references": [
+      "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_ingress/",
+      "https://www.openssl.org/docs/man3.0/man1/openssl-req.html"
+    ]
+  },
+  {
+    "id": "lab-017",
+    "number": 17,
+    "title": "Find the Private Key That Matches a Certificate",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "tls",
+      "openssl",
+      "secrets",
+      "ingress"
+    ],
+    "summary": "Compare RSA moduli to pick the right key before building a TLS secret.",
+    "scenario": "The API gateway team sent a certificate and **two** private keys in `/opt/course/17/`: `api.crt`, `key-a.pem` and `key-b.pem`. Only one key belongs to the certificate.\n\n1. Determine which key matches `api.crt` by comparing RSA moduli with `openssl`.\n2. Write the file name of the matching key (for example `key-a.pem`) into `/opt/course/17/matching-key.txt`.\n3. Create a TLS secret `gateway-tls` in namespace `api-gw` using `api.crt` and the matching key.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: api-gw\n"
+      ],
+      "files": [
+        {
+          "path": "/opt/course/17/api.crt",
+          "content": "{{cert:CN=api.example.com;days=365;key=api-gw;issuer=CN=Example Corp Issuing CA;san=api.example.com}}\n"
+        },
+        {
+          "path": "/opt/course/17/key-a.pem",
+          "content": "{{key:api-gw-old}}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/opt/course/17/key-b.pem",
+          "content": "{{key:api-gw}}\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The matching key was identified with openssl",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/17/matching-key.txt",
+            "pattern": "^\\s*key-b\\.pem\\s*$"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "openssl .*-modulus"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Secret gateway-tls holds the certificate and the matching key",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "gateway-tls",
+            "query": "type",
+            "namespace": "api-gw",
+            "equals": "kubernetes.io/tls"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret gateway-tls -n api-gw -o jsonpath='{.data.tls\\.key}' | base64 -d > /tmp/gw.key; diff -q /tmp/gw.key /opt/course/17/key-b.pem && echo KEY-MATCH",
+            "contains": "KEY-MATCH"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`openssl x509 -noout -modulus -in api.crt` and `openssl rsa -noout -modulus -in key.pem` print the modulus.",
+        "cost": 15
+      },
+      {
+        "text": "Pipe both through `sha256sum` (or `md5sum`) to compare short hashes instead of long hex strings.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cd /opt/course/17",
+      "openssl x509 -noout -modulus -in api.crt | sha256sum",
+      "openssl rsa -noout -modulus -in key-a.pem | sha256sum",
+      "openssl rsa -noout -modulus -in key-b.pem | sha256sum",
+      "echo key-b.pem > /opt/course/17/matching-key.txt",
+      "kubectl create secret tls gateway-tls -n api-gw --cert=/opt/course/17/api.crt --key=/opt/course/17/key-b.pem"
+    ],
+    "explanation": "An RSA certificate contains the public key (modulus and exponent). The private key that belongs to it has the same modulus, so equal `-modulus` output proves the pair. Ingress controllers reject or silently ignore a Secret whose key does not match the certificate, and you then get the fake default certificate, which is a confusing failure in production. Checking the pair before creating the Secret saves a lot of debugging.",
+    "references": [
+      "https://www.openssl.org/docs/man3.0/man1/openssl-x509.html",
+      "https://www.openssl.org/docs/man3.0/man1/openssl-rsa.html"
+    ]
+  },
+  {
+    "id": "lab-018",
+    "number": 18,
+    "title": "Verify Kubernetes Binaries Against Release Checksums",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "binaries",
+      "sha512sum",
+      "supply-chain"
+    ],
+    "summary": "Use sha512sum to detect a tampered Kubernetes binary on the node.",
+    "scenario": "An attacker may have replaced one of the Kubernetes binaries on `controlplane`. The official SHA-512 checksums for v1.31.2 were downloaded to `/opt/course/18/release-checksums.txt`.\n\n1. Verify `/usr/bin/kubelet`, `/usr/bin/kubeadm` and `/usr/bin/kubectl` against that file.\n2. Write the name of every binary that does **not** match (just the name, for example `kubectl`) into `/opt/course/18/tampered.txt`, one per line.\n3. Delete the tampered binaries from `/usr/bin`. Do not touch the genuine ones.",
+    "setup": {
+      "files": [
+        {
+          "path": "/usr/bin/kubeadm",
+          "content": "{{binary:kubeadm v1.31.2 linux/amd64 go1.22.8 +backdoor}}",
+          "mode": "755"
+        },
+        {
+          "path": "/opt/course/18/release-checksums.txt",
+          "content": "{{sha512:kubelet v1.31.2 linux/amd64 go1.22.8}}  kubelet\n{{sha512:kubeadm v1.31.2 linux/amd64 go1.22.8}}  kubeadm\n{{sha512:kubectl v1.31.2 linux/amd64 go1.22.8}}  kubectl\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The tampered binary is identified",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/18/tampered.txt",
+            "pattern": "^kubeadm$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/opt/course/18/tampered.txt",
+            "pattern": "kubelet|kubectl",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The tampered binary is removed and the genuine ones are kept",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/usr/bin/kubeadm",
+            "negate": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/usr/bin/kubelet"
+          },
+          {
+            "type": "fileExists",
+            "path": "/usr/bin/kubectl"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`sha512sum /usr/bin/kubelet` prints a hash you can compare with the file.",
+        "cost": 5
+      },
+      {
+        "text": "The checksum file uses bare names. `cd /usr/bin && sha512sum -c /opt/course/18/release-checksums.txt` checks all three at once.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat /opt/course/18/release-checksums.txt",
+      "cd /usr/bin && sha512sum -c /opt/course/18/release-checksums.txt",
+      "echo kubeadm > /opt/course/18/tampered.txt",
+      "rm /usr/bin/kubeadm"
+    ],
+    "explanation": "Release binaries are published with SHA-512 checksums (`https://dl.k8s.io/v1.31.2/bin/linux/amd64/kubelet.sha512`). Comparing them is the CKS way to detect a replaced binary on a node. `sha512sum -c` reads `<hash>  <file>` lines and reports `OK` or `FAILED` for each file, relative to the current directory. In a real incident you would also reinstall the package from a trusted source and investigate how the file was replaced.",
+    "references": [
+      "https://kubernetes.io/releases/download/#binaries",
+      "https://www.gnu.org/software/coreutils/manual/html_node/sha2-utilities.html"
+    ]
+  },
+  {
+    "id": "lab-019",
+    "number": 19,
+    "title": "Harden an Exposed Kubernetes Dashboard",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 18,
+    "tags": [
+      "dashboard",
+      "rbac",
+      "service",
+      "gui"
+    ],
+    "summary": "Remove insecure login options, stop exposing the dashboard and reduce its RBAC to read-only.",
+    "scenario": "A Kubernetes Dashboard was installed in namespace `kubernetes-dashboard` with every shortcut enabled. It is reachable on NodePort 32443 and lets visitors skip login with **cluster-admin** rights.\n\n1. Remove the `--enable-skip-login` and `--enable-insecure-login` arguments from Deployment `kubernetes-dashboard`. Keep `--auto-generate-certificates` and `--namespace=kubernetes-dashboard`.\n2. Change Service `kubernetes-dashboard` to type `ClusterIP` so it is no longer exposed on the nodes.\n3. Delete ClusterRoleBinding `kubernetes-dashboard-admin` and create ClusterRoleBinding `kubernetes-dashboard-view` that binds the built-in ClusterRole `view` to ServiceAccount `kubernetes-dashboard/kubernetes-dashboard`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: kubernetes-dashboard\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: kubernetes-dashboard\n  namespace: kubernetes-dashboard\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: kubernetes-dashboard\n  namespace: kubernetes-dashboard\n  labels:\n    k8s-app: kubernetes-dashboard\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      k8s-app: kubernetes-dashboard\n  template:\n    metadata:\n      labels:\n        k8s-app: kubernetes-dashboard\n    spec:\n      serviceAccountName: kubernetes-dashboard\n      containers:\n      - name: kubernetes-dashboard\n        image: kubernetesui/dashboard:v2.7.0\n        args:\n        - --auto-generate-certificates\n        - --namespace=kubernetes-dashboard\n        - --enable-skip-login\n        - --enable-insecure-login\n        ports:\n        - containerPort: 8443\n          protocol: TCP\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: kubernetes-dashboard\n  namespace: kubernetes-dashboard\nspec:\n  type: NodePort\n  clusterIP: 10.96.80.10\n  selector:\n    k8s-app: kubernetes-dashboard\n  ports:\n  - port: 443\n    targetPort: 8443\n    protocol: TCP\n    nodePort: 32443\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: kubernetes-dashboard-admin\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\nsubjects:\n- kind: ServiceAccount\n  name: kubernetes-dashboard\n  namespace: kubernetes-dashboard\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Insecure login options are removed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "kubernetes-dashboard",
+            "query": "spec.template.spec.containers[0].args[*]",
+            "namespace": "kubernetes-dashboard",
+            "notEquals": "--enable-skip-login"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "kubernetes-dashboard",
+            "query": "spec.template.spec.containers[0].args[*]",
+            "namespace": "kubernetes-dashboard",
+            "notEquals": "--enable-insecure-login"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "kubernetes-dashboard",
+            "query": "spec.template.spec.containers[0].args",
+            "namespace": "kubernetes-dashboard",
+            "includes": "--auto-generate-certificates"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The dashboard is no longer exposed on a NodePort",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "kubernetes-dashboard",
+            "query": "spec.type",
+            "namespace": "kubernetes-dashboard",
+            "equals": "ClusterIP"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "kubernetes-dashboard",
+            "query": "spec.ports[*].nodePort",
+            "namespace": "kubernetes-dashboard",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The dashboard ServiceAccount is read-only",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "kubernetes-dashboard-admin",
+            "negate": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ClusterRoleBinding",
+            "name": "kubernetes-dashboard-view",
+            "query": "roleRef.name",
+            "equals": "view"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:kubernetes-dashboard:kubernetes-dashboard",
+            "verb": "list",
+            "resource": "pods",
+            "namespace": "default",
+            "expect": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:kubernetes-dashboard:kubernetes-dashboard",
+            "verb": "get",
+            "resource": "secrets",
+            "namespace": "kube-system",
+            "expect": false
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:kubernetes-dashboard:kubernetes-dashboard",
+            "verb": "delete",
+            "resource": "deployments",
+            "namespace": "default",
+            "expect": false
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl edit deploy kubernetes-dashboard -n kubernetes-dashboard` lets you delete the two lines from `args`.",
+        "cost": 10
+      },
+      {
+        "text": "Changing a NodePort service to ClusterIP also requires removing `nodePort` from the ports. A JSON patch can do both.",
+        "cost": 20
+      },
+      {
+        "text": "`kubectl create clusterrolebinding NAME --clusterrole=view --serviceaccount=NS:NAME`",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "kubectl patch deployment kubernetes-dashboard -n kubernetes-dashboard --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"--auto-generate-certificates\",\"--namespace=kubernetes-dashboard\"]}]'",
+      "kubectl patch service kubernetes-dashboard -n kubernetes-dashboard --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/type\",\"value\":\"ClusterIP\"},{\"op\":\"remove\",\"path\":\"/spec/ports/0/nodePort\"}]'",
+      "kubectl delete clusterrolebinding kubernetes-dashboard-admin",
+      "kubectl create clusterrolebinding kubernetes-dashboard-view --clusterrole=view --serviceaccount=kubernetes-dashboard:kubernetes-dashboard",
+      "kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:kubernetes-dashboard:kubernetes-dashboard"
+    ],
+    "explanation": "The Dashboard acts with the permissions of its ServiceAccount whenever a user clicks \"Skip\". With a cluster-admin binding that is a full cluster takeover from a browser (the Tesla cryptojacking incident started exactly like this). Remove skip-login and insecure HTTP login, keep the dashboard internal (use `kubectl proxy` or `kubectl port-forward` to reach it), and give its ServiceAccount at most read-only rights. The built-in `view` ClusterRole deliberately excludes Secrets.",
+    "references": [
+      "https://github.com/kubernetes/dashboard/blob/master/docs/common/arguments.md",
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles"
+    ]
+  },
+  {
+    "id": "lab-020",
+    "number": 20,
+    "title": "Capstone: Lock Down the Admin Portal",
+    "domain": 1,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "networkpolicy",
+      "ingress",
+      "tls",
+      "metadata",
+      "capstone"
+    ],
+    "summary": "Combine ingress-only access, metadata blocking and TLS for a sensitive web app.",
+    "scenario": "The internal admin portal (namespace `admin-portal`, pod `portal` labelled `app=portal`, Service `portal` on port 80) is published through Ingress `admin-portal` for host `admin.example.com`. Right now any pod can reach it directly, it can reach the cloud metadata service, and it is served over plain HTTP.\n\n1. Create NetworkPolicy `portal-ingress` in `admin-portal` that allows ingress to `app=portal` pods **only** from pods in namespace `ingress-nginx`, on TCP port 80.\n2. Create NetworkPolicy `portal-egress` in `admin-portal` that allows egress from `app=portal` pods to `0.0.0.0/0` **except** `169.254.169.254/32`.\n3. Create TLS secret `portal-tls` in `admin-portal` from `/root/admin/admin.crt` and `/root/admin/admin.key`, and configure Ingress `admin-portal` to serve `admin.example.com` over HTTPS with it.\n\nThe `debug` pod in the same namespace must no longer be able to reach the portal directly.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: admin-portal\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: portal\n  namespace: admin-portal\n  labels:\n    app: portal\nspec:\n  containers:\n  - name: portal\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: debug\n  namespace: admin-portal\n  labels:\n    app: debug\nspec:\n  containers:\n  - name: debug\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: ingress-canary\n  namespace: ingress-nginx\n  labels:\n    app.kubernetes.io/name: ingress-nginx\n    app: ingress-canary\nspec:\n  containers:\n  - name: ingress\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: portal\n  namespace: admin-portal\nspec:\n  clusterIP: 10.96.90.10\n  selector:\n    app: portal\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: admin-portal\n  namespace: admin-portal\nspec:\n  ingressClassName: nginx\n  rules:\n  - host: admin.example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend:\n          service:\n            name: portal\n            port:\n              number: 80\n"
+      ],
+      "files": [
+        {
+          "path": "/root/admin/admin.crt",
+          "content": "{{cert:CN=admin.example.com;days=365;key=admin-portal;issuer=CN=Example Corp Issuing CA;san=admin.example.com}}\n"
+        },
+        {
+          "path": "/root/admin/admin.key",
+          "content": "{{key:admin-portal}}\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Only the ingress controller namespace can reach the portal",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "portal-ingress",
+            "query": "spec.podSelector.matchLabels.app",
+            "namespace": "admin-portal",
+            "equals": "portal"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ingress-nginx",
+              "pod": "ingress-canary"
+            },
+            "to": "admin-portal/portal",
+            "port": 80,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "admin-portal",
+              "pod": "debug"
+            },
+            "to": "admin-portal/portal",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "ingress-nginx",
+              "pod": "ingress-canary"
+            },
+            "to": "admin-portal/portal",
+            "port": 8080,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The portal cannot reach the metadata service",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "portal-egress",
+            "query": "spec.egress[*].to[*].ipBlock.except",
+            "namespace": "admin-portal",
+            "includes": "169.254.169.254/32"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "admin-portal",
+              "pod": "portal"
+            },
+            "to": "169.254.169.254",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "admin-portal",
+              "pod": "portal"
+            },
+            "to": "93.184.215.14",
+            "port": 443,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The portal is served over HTTPS with its own certificate",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "portal-tls",
+            "query": "type",
+            "namespace": "admin-portal",
+            "equals": "kubernetes.io/tls"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "admin-portal",
+            "query": "spec.tls[*].secretName",
+            "namespace": "admin-portal",
+            "equals": "portal-tls"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -kv https://admin.example.com",
+            "contains": "CN = admin.example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -v http://admin.example.com",
+            "contains": "308"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Every namespace has the label `kubernetes.io/metadata.name=<name>`; use it in the `namespaceSelector`.",
+        "cost": 15
+      },
+      {
+        "text": "Use two separate policies, one with `policyTypes: [Ingress]` and one with `policyTypes: [Egress]`.",
+        "cost": 20
+      },
+      {
+        "text": "For TLS: `kubectl create secret tls` and then add `spec.tls` to the Ingress with `kubectl patch --type=merge`.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/portal-netpol.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: portal-ingress\n  namespace: admin-portal\nspec:\n  podSelector:\n    matchLabels:\n      app: portal\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: ingress-nginx\n    ports:\n    - protocol: TCP\n      port: 80\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: portal-egress\n  namespace: admin-portal\nspec:\n  podSelector:\n    matchLabels:\n      app: portal\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - ipBlock:\n        cidr: 0.0.0.0/0\n        except:\n        - 169.254.169.254/32\nEOF",
+      "kubectl apply -f /root/portal-netpol.yaml",
+      "kubectl create secret tls portal-tls -n admin-portal --cert=/root/admin/admin.crt --key=/root/admin/admin.key",
+      "kubectl patch ingress admin-portal -n admin-portal --type=merge -p '{\"spec\":{\"tls\":[{\"hosts\":[\"admin.example.com\"],\"secretName\":\"portal-tls\"}]}}'",
+      "curl -kv https://admin.example.com"
+    ],
+    "explanation": "Defence in depth for an internal web app means three independent layers. The ingress policy forces all traffic through the ingress controller, where TLS, authentication annotations and logging apply. The egress policy stops a compromised portal from harvesting node credentials from the metadata service. TLS on the Ingress protects credentials in transit. Each control covers a different attack path, which is exactly how CKS capstone questions are structured.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/",
+      "https://kubernetes.io/docs/concepts/services-networking/ingress/#tls"
+    ]
+  }
+]
