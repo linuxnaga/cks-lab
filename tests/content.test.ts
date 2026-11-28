@@ -20,9 +20,10 @@ describe("content registry", () => {
     for (const d of domainsFor("cks")) for (const l of labsByDomain("cks", d.id)) expect(l.number >= d.labRange![0] && l.number <= d.labRange![1], l.id).toBe(true);
   });
 
-  test("CKA and CKAD seed sizes", () => {
+  test("CKA and CKAD sizes", () => {
+    const labs = { cka: 40, ckad: 40 };
     for (const cert of ["cka", "ckad"] as const) {
-      expect(labsFor(cert)).toHaveLength(20);
+      expect(labsFor(cert)).toHaveLength(labs[cert]);
       expect(flashcardsFor(cert)).toHaveLength(30);
       expect(questionsFor(cert)).toHaveLength(20);
     }
@@ -70,7 +71,8 @@ describe("content registry", () => {
     expect(nextLab(labsFor("cks")[199].id)).toBeUndefined();
     expect(getLab("cka-001")?.cert).toBe("cka");
     expect(nextLab("cka-001")?.id).toBe("cka-002");
-    expect(nextLab("ckad-020")).toBeUndefined();
+    expect(nextLab("ckad-020")?.id).toBe("ckad-021");
+    expect(nextLab(labsFor("ckad").at(-1)!.id)).toBeUndefined();
   });
 
   test("manifests use current API versions", () => {

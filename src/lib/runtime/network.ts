@@ -154,6 +154,23 @@ export function resolveTarget(cluster: Cluster, host: string, port: number, from
     return { endpoints: [{ kind: "external", ip: host }], port, needsDns: false, display: host };
   }
   const parts = host.replace(/\.$/, "").split(".");
+  const answer = dnsLookup(cluster, host, fromNs);
+  const answeredSvc = answer && !answer.cname ? cluster.list("Service", null).find((s) => `${s.metadata.name}.${s.metadata.namespace}.svc.cluster.local` === answer.name) : undefined;
+  if (answer?.cname) {
+    const ip = answer.addresses[0];
+    return ip ? { endpoints: [{ kind: "external", ip }], port, needsDns: true, display: host } : { endpoints: [], port, needsDns: true, display: host, error: `Could not resolve host: ${host}` };
+  }
+  if (answer && !answeredSvc && answer.name.endsWith(".svc.cluster.local")) {
+    // A pod behind a headless Service, addressed by hostname.
+    const pod = pods.find((p) => podIpOf(p) === answer.addresses[0]);
+    if (pod) return { endpoints: [{ kind: "pod", ip: answer.addresses[0], pod }], port, needsDns: true, display: host };
+  }
+  if (answeredSvc && (answeredSvc.spec as Spec).clusterIP === "None") {
+    // Headless: the name resolves straight to pod IPs and clients connect on the port they asked for.
+    const backs = answer!.addresses.map((ip) => pods.find((p) => podIpOf(p) === ip)).filter((p): p is K8sObject => !!p);
+    if (!backs.length) return { endpoints: [], port, needsDns: true, display: host, service: answeredSvc, error: `Could not resolve host: ${host}` };
+    return { endpoints: backs.map((pod) => ({ kind: "pod" as const, ip: podIpOf(pod)!, pod })), port, needsDns: true, display: host, service: answeredSvc };
+  }
   // <svc>.<ns>.svc.cluster.local | <svc>.<ns>.svc | <svc>.<ns> | <svc>
   if (parts.length === 1 || (parts.length >= 2 && cluster.get("Namespace", parts[1]) && (parts.length === 2 || parts[2] === "svc"))) {
     const ns = parts.length === 1 ? fromNs : parts[1];
@@ -169,6 +186,69 @@ export function resolveTarget(cluster: Cluster, host: string, port: number, from
   const ext = EXTERNAL_HOSTS[host];
   if (ext) return { endpoints: [{ kind: "external", ip: ext }], port, needsDns: true, display: host };
   return { endpoints: [], port, needsDns: true, display: host, error: `Could not resolve host: ${host}` };
+}
+
+export interface DnsAnswer {
+  /** Fully qualified name that answered. */
+  name: string;
+  addresses: string[];
+  /** ExternalName services answer with a CNAME. */
+  cname?: string;
+}
+
+function podIpOf(p: K8sObject): string | undefined {
+  return (((p as Spec).status as Spec | undefined)?.podIP as string | undefined) ?? undefined;
+}
+
+/** Pods that a headless Service publishes under `<hostname>.<service>`. */
+function subdomainPod(cluster: Cluster, hostname: string, svc: K8sObject): K8sObject | undefined {
+  return cluster.list("Pod", svc.metadata.namespace!).find((p) => {
+    const spec = p.spec as Spec;
+    return (spec.hostname ?? p.metadata.name) === hostname && spec.subdomain === svc.metadata.name;
+  });
+}
+
+/** What CoreDNS answers for `host` when asked from a pod in `fromNs` (search path `<ns>.svc.cluster.local`). */
+export function dnsLookup(cluster: Cluster, host: string, fromNs: string): DnsAnswer | undefined {
+  const name = host.replace(/\.$/, "").replace(/\.cluster\.local$/, "");
+  const parts = name.split(".");
+  if (parts[parts.length - 1] === "svc") parts.pop();
+  const nsOk = (n: string | undefined) => !!n && !!cluster.get("Namespace", n);
+  const svcAnswer = (svc: K8sObject): DnsAnswer => {
+    const spec = svc.spec as Spec;
+    const fqdn = `${svc.metadata.name}.${svc.metadata.namespace}.svc.cluster.local`;
+    if (spec.type === "ExternalName") {
+      const target = String(spec.externalName ?? "");
+      const ext = EXTERNAL_HOSTS[target];
+      return { name: fqdn, cname: target, addresses: ext ? [ext] : [] };
+    }
+    if (spec.clusterIP === "None") {
+      const selector = spec.selector as Record<string, string> | undefined;
+      const backs = selector ? cluster.podsMatching(svc.metadata.namespace!, { matchLabels: selector }).filter(isReady) : [];
+      return { name: fqdn, addresses: backs.map(podIpOf).filter((x): x is string => !!x) };
+    }
+    return { name: fqdn, addresses: [String(spec.clusterIP)] };
+  };
+  // <svc> | <svc>.<ns>
+  if (parts.length === 1 || (parts.length === 2 && nsOk(parts[1]))) {
+    const svc = cluster.get("Service", parts[0], parts[1] ?? fromNs);
+    if (svc) return svcAnswer(svc);
+  }
+  // <pod-hostname>.<headless-svc>[.<ns>]
+  if (parts.length === 2 || (parts.length === 3 && nsOk(parts[2]))) {
+    const ns = parts[2] ?? fromNs;
+    const svc = cluster.get("Service", parts[1], ns);
+    if (svc && (svc.spec as Spec).clusterIP === "None") {
+      const pod = subdomainPod(cluster, parts[0], svc);
+      const ip = pod && podIpOf(pod);
+      if (ip) return { name: `${parts[0]}.${svc.metadata.name}.${ns}.svc.cluster.local`, addresses: [ip] };
+    }
+  }
+  // <a-b-c-d>.<ns>.pod
+  if (parts.length === 3 && parts[2] === "pod" && nsOk(parts[1])) return { name: `${name}.cluster.local`, addresses: [parts[0].replace(/-/g, ".")] };
+  const ext = EXTERNAL_HOSTS[host.replace(/\.$/, "")];
+  if (ext) return { name: host, addresses: [ext] };
+  return undefined;
 }
 
 /** A node address (IP or hostname) and a port allocated to a NodePort/LoadBalancer Service. */

@@ -92,6 +92,8 @@ export interface LabSetup {
   ufw?: { enabled?: boolean; incoming?: "allow" | "deny" | "reject"; outgoing?: "allow" | "deny" | "reject"; rules?: { action: "ALLOW" | "DENY" | "REJECT" | "LIMIT"; port: string; proto: "" | "tcp" | "udp"; from: string }[] };
   /** Extra kernel modules loaded when the lab starts. */
   modules?: string[];
+  /** Shell commands run once the cluster is up (e.g. `helm install`), before the learner starts; not recorded in history. */
+  commands?: string[];
   /** Simulated syscall events that the Falco engine evaluates rules against. */
   falcoEvents?: Record<string, string | number | boolean>[];
 }

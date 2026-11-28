@@ -161,7 +161,11 @@ export function parseQuery(q: string): Seg[] {
       if (inner === "*") segs.push({ all: true });
       else if (/^-?\d+$/.test(inner)) segs.push({ index: Number(inner) });
       else if (/^["'].*["']$/.test(inner)) segs.push({ key: inner.slice(1, -1) });
-      else if (inner.includes("=")) {
+      else if (/^\?\(@\.[\w.-]+\s*==\s*(["'][^"']*["']|[\w.-]+)\s*\)$/.test(inner)) {
+        // JSONPath filter: [?(@.name=='x')]
+        const m = inner.match(/^\?\(@\.([\w.-]+)\s*==\s*["']?([^"')]*)["']?\s*\)$/)!;
+        segs.push({ where: [m[1], m[2]] });
+      } else if (inner.includes("=")) {
         const [k, ...v] = inner.split("=");
         segs.push({ where: [k.trim(), v.join("=").trim().replace(/^["']|["']$/g, "")] });
       } else segs.push({ key: inner });

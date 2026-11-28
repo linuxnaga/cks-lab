@@ -10,7 +10,7 @@ import { kubeconfigPath, loadKubeconfig, resolveIdentity, saveKubeconfig } from 
 import { K8S_VERSION, NODE_IP } from "../control-plane";
 import { decodePem, fromBase64, makeCert, toBase64 } from "../crypto";
 import { curl, nc, wget } from "./net";
-import { canResolveDns, EXTERNAL_HOSTS } from "../network";
+import { canResolveDns, dnsLookup } from "../network";
 import { capHex, confinementOf } from "../confinement";
 import { KERNEL_RELEASE } from "../host";
 import { lookupImage } from "../images";
@@ -18,7 +18,7 @@ import { jobFromCronJob, revisions, validCron } from "../controllers";
 import { metricsAvailable, topNodes, topPods } from "../metrics";
 import { nodeAllocatable, nodeRequested, parseTaintArg, podRequests } from "../scheduler";
 import { KustomizeError, kustomizeBuild, kustomizeYaml, strategicMerge } from "../kustomize";
-import { containerScript, isSidecar, scriptOutput } from "../lifecycle";
+import { containerScript, isSidecar, podScriptFiles, scriptFollows, scriptOutput } from "../lifecycle";
 import { parseQuantity } from "../admission";
 
 /** The OCI runtime handler a pod runs with (runc unless its RuntimeClass names another). */
@@ -32,7 +32,7 @@ type Spec = Record<string, unknown>;
 
 const SPEC = {
   bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current", "containers", "sum", "show-capacity", "global-default", "all-containers"],
-  string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision", "min-available", "max-unavailable", "value", "description", "preemption-policy", "hard", "k", "kustomize", "schedule", "from", "min", "max", "cpu-percent", "requests", "limits", "revision", "record"],
+  string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision", "min-available", "max-unavailable", "value", "description", "preemption-policy", "hard", "k", "kustomize", "schedule", "from", "min", "max", "cpu-percent", "requests", "limits", "revision", "record", "external-name", "clusterip", "node-port"],
   alias: { "all-namespaces": "A", namespace: "n", output: "o", selector: "l", filename: "f", container: "c", stdin: "i", tty: "t", recursive: "R", "show-label": "show-labels" },
 };
 
@@ -1007,6 +1007,12 @@ function applyObjects(ctx: CmdCtx, a: ParsedArgs, mode: "apply" | "create" | "re
       }
     }
     try {
+      if (dry === "server") {
+        const res = serverDryRun(ctx, () => ctx.rt.cluster.apply(o, mode === "replace" ? "replace" : mode === "create" ? "create" : "apply"));
+        if (a.flags.o) out += printObjects(ctx, [res.object], a.flags.o as string, info, { single: true, dryRun: true });
+        else out += `${qualified(info!)}/${o.metadata.name} ${res.action === "unchanged" ? "unchanged" : mode === "replace" ? "replaced" : res.action === "configured" ? "configured" : "created"} (server dry run)\n`;
+        continue;
+      }
       if (dry) {
         ctx.rt.cluster.validate(o);
         if (a.flags.o) out += printObjects(ctx, [o], a.flags.o as string, info, { single: true, dryRun: true });
@@ -1087,15 +1093,31 @@ function deleteObjects(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 // Imperative generators
 // ---------------------------------------------------------------------------
 
+/** Runs a write against the live cluster and throws the result away (admission, defaulting and validation all apply). */
+function serverDryRun<T>(ctx: CmdCtx, fn: () => T): T {
+  const saved = clone(ctx.rt.cluster.state);
+  try {
+    return fn();
+  } finally {
+    ctx.rt.cluster.state = saved;
+  }
+}
+
 function emit(ctx: CmdCtx, a: ParsedArgs, obj: K8sObject): CmdResult {
   const info = resolveKind(obj.kind)!;
   const dry = a.flags["dry-run"] as string | undefined;
   if (dry !== undefined && dry !== "none") {
     if (dry !== "client" && dry !== "server") return fail(`error: Invalid dry-run value (${dry}). Must be "none", "server", or "client".`);
     try {
+      if (dry === "server") {
+        const res = serverDryRun(ctx, () => ctx.rt.cluster.apply(obj, "create"));
+        if (a.flags.o) return ok(printObjects(ctx, [res.object], a.flags.o as string, info, { single: true, dryRun: true }));
+        return { stdout: `${qualified(info)}/${obj.metadata.name} created (server dry run)\n`, stderr: res.warnings.map((w) => w + "\n").join("") };
+      }
       ctx.rt.cluster.validate(obj);
     } catch (e) {
-      return fail((e as Error).message);
+      const msg = (e as Error).message;
+      return fail(/^(Error from server|The )/.test(msg) ? msg : `Error from server (Forbidden): ${msg}`);
     }
     if (a.flags.o) return ok(printObjects(ctx, [obj], a.flags.o as string, info, { single: true, dryRun: true }));
     return ok(`${qualified(info)}/${obj.metadata.name} created (${dry} dry run)\n`);
@@ -1300,11 +1322,23 @@ function kCreate(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     case "service":
     case "svc": {
       const [type, name] = rest;
-      const tcp = String(a.flags.tcp ?? "");
-      const [port, target] = tcp.split(":");
       if (!name) return fail("error: exactly one NAME is required, got 0");
-      const typeMap: Record<string, string> = { clusterip: "ClusterIP", nodeport: "NodePort", loadbalancer: "LoadBalancer" };
-      return emit(ctx, a, { apiVersion: "v1", kind: "Service", metadata: { ...meta(name), labels: { app: name } }, spec: { type: typeMap[type] ?? "ClusterIP", selector: { app: name }, clusterIP: `10.96.${Math.floor(Math.random() * 200) + 10}.${Math.floor(Math.random() * 200) + 10}`, ports: [{ name: `${port}-${target ?? port}`, port: Number(port), protocol: "TCP", targetPort: Number(target ?? port) }] } });
+      const typeMap: Record<string, string> = { clusterip: "ClusterIP", nodeport: "NodePort", loadbalancer: "LoadBalancer", externalname: "ExternalName" };
+      if (!typeMap[type]) return fail(`error: unknown command "${type ?? ""}" for "kubectl create service"`);
+      if (type === "externalname") {
+        if (!a.flags["external-name"]) return fail("error: --external-name must be specified");
+        return emit(ctx, a, { apiVersion: "v1", kind: "Service", metadata: { ...meta(name), labels: { app: name } }, spec: { type: "ExternalName", externalName: String(a.flags["external-name"]) } });
+      }
+      const ports = (a.multi.tcp ?? []).flatMap((x) => x.split(",")).filter(Boolean).map((pt) => {
+        const [port, target] = pt.split(":");
+        const out: Spec = { name: `${port}-${target ?? port}`, port: Number(port), protocol: "TCP", targetPort: Number(target ?? port) };
+        if (type === "nodeport" && a.flags["node-port"]) out.nodePort = Number(a.flags["node-port"]);
+        return out;
+      });
+      const headless = String(a.flags.clusterip ?? "") === "None";
+      if (!ports.length && !headless) return fail("error: at least one tcp port specifier must be provided");
+      if (!ports.length) ports.push({ name: "headless", port: 5678, protocol: "TCP", targetPort: 5678 });
+      return emit(ctx, a, { apiVersion: "v1", kind: "Service", metadata: { ...meta(name), labels: { app: name } }, spec: { type: typeMap[type], selector: { app: name }, ...(a.flags.clusterip ? { clusterIP: String(a.flags.clusterip) } : {}), ports } });
     }
     case "job": {
       const name = rest[0];
@@ -1522,7 +1556,9 @@ function kPatch(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     const res = ctx.rt.cluster.update(next);
     return ok(`${qualified(info)}/${names[0]} ${res.action === "unchanged" ? "patched (no change)" : "patched"}\n`);
   } catch (e) {
-    return fail(`The request is invalid: ${(e as Error).message}`);
+    const msg = (e as Error).message;
+    if ((e as { code?: number }).code === 403 || / is forbidden: /.test(msg)) return fail(`Error from server (Forbidden): ${msg}`);
+    return fail(`The request is invalid: ${msg}`);
   }
 }
 
@@ -1721,9 +1757,10 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     }
   }
   const env: Record<string, string> = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOSTNAME: pod.metadata.name, KUBERNETES_SERVICE_HOST: "10.96.0.1", KUBERNETES_SERVICE_PORT: "443" };
+  const started = ctx.rt.cluster.containerRuntime(pod).envSources;
   const dataOf = (kind: "Secret" | "ConfigMap", name: unknown): Record<string, string> => {
     const o = ctx.rt.cluster.get(kind, String(name), pod.metadata.namespace) as Spec | undefined;
-    const data = (o?.data as Record<string, string> | undefined) ?? {};
+    const data = started?.[`${kind}/${String(name)}`] ?? (o?.data as Record<string, string> | undefined) ?? {};
     return kind === "Secret" ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, fromBase64(v)])) : data;
   };
   for (const f of (container.envFrom as Spec[]) ?? []) {
@@ -1744,7 +1781,7 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
   const src = { pod };
   ctx.rt.recordFalcoEvents(execEvents(ctx, pod, container, cmd, interactive, uid));
   const store = ctx.rt.cluster.containerRuntime(pod).files;
-  Object.assign(files, store);
+  Object.assign(files, podScriptFiles(pod, container), store);
   const sys = conf.syscall(bin.split("/").pop()!);
   if (sys === "kill") return { stderr: "command terminated with exit code 159\n", code: 159 };
   const target = args.filter((x) => !x.startsWith("-"))[0] ?? "";
@@ -1787,12 +1824,12 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     case "host": {
       const host = args.filter((x) => !x.startsWith("-"))[0] ?? "";
       if (!canResolveDns(ctx.rt.cluster, pod)) return fail(";; connection timed out; no servers could be reached");
-      const svc = host.split(".");
-      const s = ctx.rt.cluster.get("Service", svc[0], svc[1] && ctx.rt.cluster.get("Namespace", svc[1]) ? svc[1] : pod.metadata.namespace);
-      const ext = EXTERNAL_HOSTS[host.replace(/\.$/, "")];
-      if (!s && ext) return ok(`Server:\t\t10.96.0.10\nAddress:\t10.96.0.10#53\n\nNon-authoritative answer:\nName:\t${host}\nAddress: ${ext}\n`);
-      if (!s) return fail(`** server can't find ${host}: NXDOMAIN`);
-      return ok(`Server:\t\t10.96.0.10\nAddress:\t10.96.0.10#53\n\nName:\t${s.metadata.name}.${s.metadata.namespace}.svc.cluster.local\nAddress: ${(s.spec as Spec).clusterIP}\n`);
+      const answer = dnsLookup(ctx.rt.cluster, host, pod.metadata.namespace!);
+      if (!answer || (!answer.addresses.length && !answer.cname)) return fail(`** server can't find ${host}: NXDOMAIN`);
+      const head = "Server:\t\t10.96.0.10\nAddress:\t10.96.0.10#53\n\n";
+      if (answer.cname) return ok(`${head}${answer.name}\tcanonical name = ${answer.cname}.\n${answer.addresses.length ? `Name:\t${answer.cname}\n${answer.addresses.map((a) => `Address: ${a}`).join("\n")}\n` : `** server can't find ${answer.cname}: NXDOMAIN\n`}`);
+      const internal = answer.name.endsWith(".cluster.local");
+      return ok(`${head}${internal ? "" : "Non-authoritative answer:\n"}${answer.addresses.map((a) => `Name:\t${answer.name}\nAddress: ${a}`).join("\n")}\n`);
     }
     case "cat": {
       let out = "";
@@ -1994,7 +2031,8 @@ function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   for (const e of (container.env as Spec[]) ?? []) if (e.value !== undefined) env[String(e.name)] = String(e.value);
   const image = String(container.image ?? "");
   const scripted = containerScript(container);
-  const scriptLogs = scripted ? scriptOutput(container, env) : "";
+  const followed = scripted ? scriptFollows(container) : undefined;
+  const scriptLogs = (scripted ? scriptOutput(container, env) : "") + (followed ? (podScriptFiles(pod, container)[followed] ?? "") : "");
   const waiting = (state.waiting as Spec | undefined)?.reason as string | undefined;
   if (a.flags.previous || a.flags.p) {
     if (!last.terminated) return fail(`Error from server (BadRequest): previous terminated container "${container.name}" in pod "${pod.metadata.name}" not found`);

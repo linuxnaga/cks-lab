@@ -134,6 +134,53 @@ export function scriptOutput(c: Spec, env: Record<string, string> = {}): string 
   return out.length ? out.join("\n") + "\n" : "";
 }
 
+/** Files a container's script writes with `echo ... > /path` / `>> /path`, with what it writes. */
+export function scriptFiles(c: Spec, env: Record<string, string> = {}): Record<string, string> {
+  const script = containerScript(c);
+  if (!script) return {};
+  const out: Record<string, string> = {};
+  for (const st of statements(script)) {
+    const m = st.match(/^(?:do\s+|then\s+)?(?:echo|printf)\s+(?:-[ne]\s+)?(.*?)\s*(>>?)\s*(\/\S+)$/) ?? st.match(/^(?:do\s+|then\s+)?(date|hostname)\s*(>>?)\s*(\/\S+)$/);
+    if (!m) continue;
+    let text = m[1].trim();
+    if (text === "date") text = "Thu Jan 15 10:00:00 UTC 2026";
+    if (/^(["']).*\1$/.test(text)) text = text.slice(1, -1);
+    text = text.replace(/\\n$/, "").replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_, k: string) => env[k] ?? "");
+    text = text.replace(/\$\(date[^)]*\)/g, "Thu Jan 15 10:00:00 UTC 2026");
+    out[m[3]] = m[2] === ">>" && out[m[3]] !== undefined ? `${out[m[3]]}${text}\n` : `${text}\n`;
+  }
+  return out;
+}
+
+/** The file a container's script follows or prints (`tail -F /x`, `cat /x`): its logs show that file. */
+export function scriptFollows(c: Spec): string | undefined {
+  const script = containerScript(c) ?? "";
+  return script.match(/\btail\s+(?:-[fFn]+\s+(?:\d+\s+)?)*(\/\S+)/)?.[1] ?? script.match(/^\s*cat\s+(\/\S+)/)?.[1];
+}
+
+/** Files that the pod's containers write and that `container` can see: its own, and those written into volumes it also mounts. */
+export function podScriptFiles(pod: K8sObject, container: Spec): Record<string, string> {
+  const spec = (pod.spec ?? {}) as Spec;
+  const all = [...((spec.initContainers as Spec[]) ?? []), ...((spec.containers as Spec[]) ?? [])];
+  const mine = ((container.volumeMounts as Spec[] | undefined) ?? []);
+  const under = (path: string, dir: string) => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/");
+  const out: Record<string, string> = {};
+  for (const c of all) {
+    const env = Object.fromEntries(((c.env as Spec[] | undefined) ?? []).filter((e) => e.value !== undefined).map((e) => [String(e.name), String(e.value)]));
+    for (const [path, content] of Object.entries(scriptFiles(c, env))) {
+      if (c === container) {
+        out[path] = content;
+        continue;
+      }
+      const mount = ((c.volumeMounts as Spec[] | undefined) ?? []).find((m) => under(path, String(m.mountPath)));
+      if (!mount) continue;
+      const shared = mine.find((m) => m.name === mount.name);
+      if (shared) out[`${String(shared.mountPath).replace(/\/$/, "")}${path.slice(String(mount.mountPath).replace(/\/$/, "").length)}`] = content;
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Config references
 // ---------------------------------------------------------------------------

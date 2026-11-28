@@ -199,6 +199,11 @@ export function reconcileStorage(cluster: Cluster): void {
     // Retroactive default class assignment for unbound claims without a class (1.28+).
     if (spec.storageClassName === undefined && !spec.volumeName && def) spec.storageClassName = def.metadata.name;
     if (!spec.volumeName) tryBind(cluster, pvc);
+    else {
+      // A claim pre-bound with spec.volumeName binds to that volume once it is Available.
+      const target = cluster.get("PersistentVolume", String(spec.volumeName));
+      if (target && !(target.spec as Spec).claimRef && pvMatches(cluster, target, pvc)) bind(cluster, target, pvc);
+    }
   }
   // PVC protection: a deleted claim stays Terminating while a pod uses it.
   for (const pvc of cluster.list("PersistentVolumeClaim", null)) {

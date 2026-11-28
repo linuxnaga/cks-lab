@@ -7,6 +7,8 @@ import { kubeBench } from "./kube-bench";
 import { PACKAGE_COMMANDS } from "./packages";
 import { HOST_COMMANDS } from "./host";
 import { SUPPLY_CHAIN_COMMANDS } from "./supply-chain";
+import { helm } from "./helm";
+import { containerTool } from "./containers";
 
 export const COMMANDS: Record<string, Command> = {
   ...CORE_COMMANDS,
@@ -16,5 +18,8 @@ export const COMMANDS: Record<string, Command> = {
   ...HOST_COMMANDS,
   ...SUPPLY_CHAIN_COMMANDS,
   kubectl,
+  helm,
+  docker: containerTool("docker"),
+  podman: containerTool("podman"),
   "kube-bench": kubeBench,
 };

@@ -171,6 +171,11 @@ export class MockRuntime {
     // Likewise a kubelet config the kubelet cannot load leaves it crash-looping (node NotReady).
     const kcfg = rt.readKubeletConfigFile();
     if (!kcfg.ok && !(rt.vfs.isFile("/var/lib/kubelet/config.yaml") && rt.vfs.read("/var/lib/kubelet/config.yaml").includes("protectKernelDefaults")) && rt.state.services.kubelet.active) Object.assign(rt.state.services.kubelet, { active: false, error: kcfg.error });
+    for (const line of setup.commands ?? []) {
+      const res = rt.exec(line, { recordHistory: false });
+      if (res.code !== 0) throw new Error(`lab setup command failed: ${line}\n${res.output}`);
+    }
+    rt.state.cwd = setup.cwd ?? "/root";
     return rt;
   }
 
@@ -281,6 +286,15 @@ export class MockRuntime {
       }
       if (parsed.flags.has("audit-log-path") && !parsed.flags.has("audit-policy-file")) {
         // Real apiserver starts but logs nothing; keep it running.
+      }
+      const etcdServers = parsed.flags.get("etcd-servers");
+      if (etcdServers !== undefined) {
+        const listening = /^https:\/\/(127\.0\.0\.1|localhost|172\.30\.1\.2):2379$/;
+        const bad = etcdServers.split(",").find((u) => !listening.test(u.trim()));
+        if (bad || !etcdServers) {
+          const addr = (bad ?? "").replace(/^\w+:\/\//, "");
+          return { component, running: false, error: `W0115 09:00:00.000000       1 logging.go:59] [core] [Channel #1 SubChannel #2]grpc: addrConn.createTransport failed to connect to {Addr: "${addr}", ServerName: "${addr}", }. Err: connection error: desc = "transport: Error while dialing: dial tcp ${addr}: connect: connection refused"\nE0115 09:00:00.000000       1 run.go:72] "command failed" err="context deadline exceeded"` };
+        }
       }
       const authz = parsed.flags.get("authorization-mode");
       if (authz !== undefined) {

@@ -11,12 +11,13 @@ import { parseSeccompProfile, seccompAction } from "./seccomp";
 import { imageRegistry, imageRepoDigest, imageUser, lookupImage, PRIVATE_REGISTRIES } from "./images";
 import { fromBase64 } from "./crypto";
 import { injectSidecar, meshInstalled, wantsSidecar, validateAuthorizationPolicy } from "./mesh";
-import { AdmissionDenied, applyLimitRanges, checkCountQuota, checkLimitRanges, checkQuota, formatQuantity, quotaUsage, runAdmissionPolicies, validateBinding, validatePolicy } from "./admission";
-import { evictNoExecute, schedulePod } from "./scheduler";
+import { AdmissionDenied, parseQuantity, applyLimitRanges, checkCountQuota, checkLimitRanges, checkQuota, formatQuantity, quotaUsage, runAdmissionPolicies, validateBinding, validatePolicy } from "./admission";
+import { evictNoExecute, matchesNodeSelection, nodeTaints, schedulePod, tolerates, type Toleration } from "./scheduler";
 import { admitClaim, checkStorageClassUpdate, deleteClaim, reconcileStorage, StorageError, validateStorageClass, validateVolume } from "./storage";
 import { ControllerError, defaultJob, jobLabels, reconcileCronJob, reconcileEndpoints, reconcileHpa, reconcileJob, recordRevision, type Revision, validateCronJob, validateHpa, validateJob } from "./controllers";
 import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, undefinedMount, volumeProblem } from "./lifecycle";
 import { workloadUtilization } from "./metrics";
+import { LOCAL_REGISTRY, registryHas, registryImage } from "./commands/containers";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
   return obj?.[key] === true || obj?.[key] === "true";
@@ -124,6 +125,8 @@ export interface ContainerRuntime {
   /** kubelet seccompDefault at the time the containers were created. */
   seccompDefault: boolean;
   files: Record<string, string>;
+  /** ConfigMap/Secret data referenced by env and envFrom, as it was when the containers started (keyed "ConfigMap/name"). */
+  envSources?: Record<string, Record<string, string>>;
 }
 
 export interface ApplyResult {
@@ -671,7 +674,7 @@ export class Cluster {
     }
     const st = (existing as Spec).status;
     if (st !== undefined && (o as Spec).status === undefined) (o as Spec).status = clone(st);
-    if (o.kind === "PersistentVolume" && !(o.spec as Spec | undefined)?.claimRef && (existing.spec as Spec | undefined)?.claimRef) ((o.spec ??= {}) as Spec).claimRef = clone((existing.spec as Spec).claimRef);
+    if (o.kind === "PersistentVolume" && !this.fullUpdate && !(o.spec as Spec | undefined)?.claimRef && (existing.spec as Spec | undefined)?.claimRef) ((o.spec ??= {}) as Spec).claimRef = clone((existing.spec as Spec).claimRef);
     if (o.kind === "Job") {
       const spec = ((o.spec ??= {}) as Spec);
       const old = existing.spec as Spec;
@@ -751,9 +754,17 @@ export class Cluster {
   }
 
   /** Replace an object in-place (used by kubectl label/annotate/patch/edit). */
+  /** A full-object write (patch, edit): fields the client removed are removed, unlike a re-applied manifest. */
   update(o: K8sObject): ApplyResult {
-    return this.apply(o, "apply");
+    this.fullUpdate = true;
+    try {
+      return this.apply(o, "apply");
+    } finally {
+      this.fullUpdate = false;
+    }
   }
+
+  private fullUpdate = false;
 
   // -------------------------------------------------------------------------
   // Controllers
@@ -776,7 +787,29 @@ export class Cluster {
   containerRuntime(pod: K8sObject): ContainerRuntime {
     const map = (this.state.containers ??= {});
     const uid = String(pod.metadata.uid ?? `${pod.metadata.namespace}/${pod.metadata.name}`);
-    return (map[uid] ??= { seccompDefault: queryBool(this.env.kubeletConfig?.(), "seccompDefault"), files: {} });
+    return (map[uid] ??= { seccompDefault: queryBool(this.env.kubeletConfig?.(), "seccompDefault"), files: {}, envSources: this.envSources(pod) });
+  }
+
+  /** Environment variables are resolved once, when a container starts: later ConfigMap/Secret edits need a new pod. */
+  private envSources(pod: K8sObject): Record<string, Record<string, string>> {
+    const out: Record<string, Record<string, string>> = {};
+    const spec = (pod.spec ?? {}) as Spec;
+    const add = (kind: "ConfigMap" | "Secret", name: unknown) => {
+      const o = this.get(kind, String(name), pod.metadata.namespace) as Spec | undefined;
+      if (o) out[`${kind}/${String(name)}`] = { ...((o.data as Record<string, string> | undefined) ?? {}) };
+    };
+    for (const c of [...((spec.initContainers as Spec[]) ?? []), ...((spec.containers as Spec[]) ?? [])]) {
+      for (const f of (c.envFrom as Spec[]) ?? []) {
+        if (f.configMapRef) add("ConfigMap", (f.configMapRef as Spec).name);
+        if (f.secretRef) add("Secret", (f.secretRef as Spec).name);
+      }
+      for (const e of (c.env as Spec[]) ?? []) {
+        const vf = e.valueFrom as Spec | undefined;
+        if (vf?.configMapKeyRef) add("ConfigMap", (vf.configMapKeyRef as Spec).name);
+        if (vf?.secretKeyRef) add("Secret", (vf.secretKeyRef as Spec).name);
+      }
+    }
+    return out;
   }
 
   /** Every container is recreated (node reboot): settings fixed at creation are picked up again. */
@@ -839,7 +872,9 @@ export class Cluster {
     const tmpl = clone(spec.template as { metadata?: K8sObject["metadata"]; spec: Spec });
     const ns = w.metadata.namespace!;
     const hash = shortHash(JSON.stringify(tmpl), 10);
-    const replicas = w.kind === "DaemonSet" ? (w.metadata.namespace === "kube-system" ? 2 : 1) : Number(spec.replicas ?? 1);
+    // A DaemonSet runs one pod on every node whose taints it tolerates and whose labels match its node selection.
+    const dsNodes = w.kind === "DaemonSet" ? this.daemonSetNodes(tmpl.spec) : [];
+    const replicas = w.kind === "DaemonSet" ? dsNodes.length : Number(spec.replicas ?? 1);
     const owned = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
     const current = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
     let stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
@@ -907,8 +942,15 @@ export class Cluster {
       return before !== sig();
     }
     if (!holdOld) this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
+    if (w.kind === "DaemonSet") {
+      const off = current.filter((p) => !dsNodes.includes(String((p.spec as Spec).nodeName)));
+      if (off.length) {
+        this.state.objects = this.state.objects.filter((p) => !off.includes(p));
+        current.splice(0, current.length, ...current.filter((p) => !off.includes(p)));
+      }
+    }
     for (let i = 0, made = current.length; made < target && i < target + 50; i++) {
-      const suffixFor = (n: number) => (w.kind === "StatefulSet" ? String(n) : w.kind === "DaemonSet" ? shortHash(`${w.metadata.name}-${n}`, 5) : `${hash}-${shortHash(`${w.metadata.name}-${hash}-${n}`, 5)}`);
+      const suffixFor = (n: number) => (w.kind === "StatefulSet" ? String(n) : w.kind === "DaemonSet" ? shortHash(`${w.metadata.name}-${dsNodes[n] ?? n}`, 5) : `${hash}-${shortHash(`${w.metadata.name}-${hash}-${n}`, 5)}`);
       if (current.some((p) => p.metadata.name === `${w.metadata.name}-${suffixFor(i)}`)) continue;
       made++;
       const suffix = suffixFor(i);
@@ -940,7 +982,8 @@ export class Cluster {
         if (!this.eventsFor(w).some((ev) => ev.reason === "FailedCreate" && ev.message === message)) this.event(w, "Warning", "FailedCreate", message);
         break;
       }
-      if (w.kind === "DaemonSet") (pod.spec as Spec).nodeName = i === 0 ? "controlplane" : "node01";
+      if (w.kind === "DaemonSet") (pod.spec as Spec).nodeName = dsNodes[i];
+      if (w.kind === "StatefulSet") this.statefulSetIdentity(w, pod);
       this.normalize(pod);
       this.state.objects.push(pod);
     }
@@ -953,6 +996,36 @@ export class Cluster {
     }
     setStatus();
     return before !== sig();
+  }
+
+  /** Nodes a DaemonSet pod may run on: DaemonSet pods tolerate unschedulable (cordoned) nodes but not other NoSchedule/NoExecute taints. */
+  private daemonSetNodes(podSpec: Spec): string[] {
+    const tolerations = (podSpec.tolerations as Toleration[] | undefined) ?? [];
+    return this.list("Node")
+      .filter((n) => matchesNodeSelection(podSpec, n))
+      .filter((n) => nodeTaints(n).every((t) => t.effect === "PreferNoSchedule" || t.key === "node.kubernetes.io/unschedulable" || tolerates(tolerations, t)))
+      .map((n) => n.metadata.name);
+  }
+
+  /** StatefulSet pods get a stable hostname under the governing Service and their own PVCs from the claim templates. */
+  private statefulSetIdentity(sts: K8sObject, pod: K8sObject): void {
+    const spec = sts.spec as Spec;
+    const ps = pod.spec as Spec;
+    ps.hostname = pod.metadata.name;
+    if (spec.serviceName) ps.subdomain = String(spec.serviceName);
+    pod.metadata.labels = { ...(pod.metadata.labels ?? {}), "statefulset.kubernetes.io/pod-name": pod.metadata.name, "apps.kubernetes.io/pod-index": pod.metadata.name.slice(sts.metadata.name.length + 1) };
+    const ns = pod.metadata.namespace!;
+    for (const t of (spec.volumeClaimTemplates as K8sObject[] | undefined) ?? []) {
+      const claim = `${t.metadata.name}-${pod.metadata.name}`;
+      if (!this.get("PersistentVolumeClaim", claim, ns)) {
+        const pvc: K8sObject = { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: claim, namespace: ns, labels: { ...((sts.spec as Spec).selector as LabelSelector | undefined)?.matchLabels } }, spec: clone((t.spec ?? {}) as Spec) };
+        admitClaim(this, pvc, undefined);
+        this.normalize(pvc);
+        this.state.objects.push(pvc);
+      }
+      const vols = ((ps.volumes ??= []) as Spec[]);
+      if (!vols.some((v) => v.name === t.metadata.name)) vols.push({ name: t.metadata.name, persistentVolumeClaim: { claimName: claim } });
+    }
   }
 
   private intOrPercent(v: unknown, replicas: number, round: "up" | "down", fallback: string): number {
@@ -1048,7 +1121,7 @@ export class Cluster {
         const podRef = `pod: "${pod.metadata.name}_${ns}(${pod.metadata.uid ?? ""})", container: ${c.name}`;
         if (explicit === 0) problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container's runAsUser breaks non-root policy (${podRef})` });
         else if (explicit === undefined) {
-          const u = imageUser(c.image ?? "");
+          const u = registryImage((p) => this.env.readFile(p), c.image ?? "")?.user || imageUser(c.image ?? "");
           if (u === "0" || u === "root") problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container has runAsNonRoot and image will run as root (${podRef})` });
           else if (!/^\d+$/.test(u)) problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container has runAsNonRoot and image has non-numeric user (${u}), cannot verify user is non-root (${podRef})` });
         }
@@ -1085,6 +1158,9 @@ export class Cluster {
       if (c.image && c.image.includes("@sha256:") && !lookupImage(c.image)) {
         const digest = c.image.split("@")[1];
         problems.push({ phase: "Pending", reason: "ErrImagePull", message: `Failed to pull image "${c.image}": rpc error: code = NotFound desc = failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${c.image}: not found${/^sha256:[0-9a-f]{64}$/.test(digest) ? "" : ` (invalid digest "${digest}")`}` });
+      }
+      if (c.image && imageRegistry(c.image) === LOCAL_REGISTRY && !registryHas((p) => this.env.readFile(p), c.image)) {
+        problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}": ErrImagePull: rpc error: code = NotFound desc = failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${c.image}: not found` });
       }
       const missingTag = c.image ? unknownOfficialTag(c.image) : undefined;
       if (missingTag) {
@@ -1138,6 +1214,14 @@ export class Cluster {
       const base = { name: c.name, image: c.image, containerID: containerId(c), imageID: imageId(c) };
       const out = containerOutcome(c as Spec);
       const backoff = `back-off 5m0s restarting failed container=${c.name} pod=${pod.metadata.name}_${ns}(${pod.metadata.uid ?? ""})`;
+      // The kernel OOM-kills a container whose working set (cks.lab/memory-usage on the first container) exceeds its memory limit.
+      const memLimit = (((c as Spec).resources as Spec | undefined)?.limits as Spec | undefined)?.memory;
+      const usage = pod.metadata.annotations?.["cks.lab/memory-usage"];
+      if (out.kind === "running" && !sidecar && memLimit !== undefined && usage !== undefined && c === ((spec.containers as Container[]) ?? [])[0] && parseQuantity(usage) > parseQuantity(String(memLimit))) {
+        const terminated = { exitCode: 137, reason: "OOMKilled", startedAt, finishedAt: startedAt };
+        if (restartPolicy === "Never") return { ...base, ready: false, started: false, restartCount: 0, state: { terminated } };
+        return { ...base, ready: false, started: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated } };
+      }
       if (out.kind === "exit") {
         const terminated = { exitCode: out.code, reason: out.code === 128 ? "StartError" : out.reason, ...(out.message ? { message: out.message } : {}), startedAt, finishedAt: startedAt };
         const restarts = sidecar || restartPolicy === "Always" || (restartPolicy === "OnFailure" && out.code !== 0);
@@ -1146,6 +1230,18 @@ export class Cluster {
       }
       const live = (c as Spec).livenessProbe as Spec | undefined;
       const startup = (c as Spec).startupProbe as Spec | undefined;
+      // Slow starters (cks.lab/startup-seconds): a probe that gives up before the app listens kills it in a loop.
+      const startSecs = Number(pod.metadata.annotations?.["cks.lab/startup-seconds"] ?? 0);
+      const window = (pr: Spec) => Number(pr.initialDelaySeconds ?? 0) + Number(pr.failureThreshold ?? 3) * Number(pr.periodSeconds ?? 10);
+      const gate = startup ?? live;
+      if (startSecs > 0 && !sidecar && gate && window(gate) < startSecs) {
+        const kind = startup ? "Startup" : "Liveness";
+        const ip = String((status.podIP as string | undefined) ?? "");
+        const port = ((gate.tcpSocket ?? gate.httpGet) as Spec | undefined)?.port ?? "";
+        unhealthy.push({ reason: "Unhealthy", message: `${kind} probe failed: dial tcp ${ip}:${port}: connect: connection refused` });
+        unhealthy.push({ reason: "Killing", message: `Container ${c.name} failed ${kind.toLowerCase()} probe, will be restarted` });
+        return { ...base, ready: false, started: false, restartCount: 6, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated: { exitCode: 137, reason: "Error", startedAt, finishedAt: startedAt } } };
+      }
       for (const [probe, kind] of [[startup, "Startup"], [live, "Liveness"]] as const) {
         if (!probe) continue;
         const res = runProbe(pod, c as Spec, probe, kind);

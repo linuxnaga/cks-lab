@@ -327,6 +327,11 @@ export function recordRevision(cluster: Cluster, d: K8sObject, existing: K8sObje
   if (existing && !list.length) list.push({ revision: Number(existing.metadata.annotations?.[REVISION] ?? 1), template: normTemplate((existing.spec as Spec).template), changeCause: existing.metadata.annotations?.[CHANGE_CAUSE] });
   const current = list[list.length - 1];
   const cause = d.metadata.annotations?.[CHANGE_CAUSE];
+  // A paused Deployment creates no new ReplicaSet: template edits become one revision on resume.
+  if ((d.spec as Spec).paused === true && existing && current) {
+    d.metadata.annotations = { ...(d.metadata.annotations ?? {}), [REVISION]: String(current.revision) };
+    return;
+  }
   if (current && deepEqual(current.template, tmpl)) {
     // Same template: keep the revision; annotating change-cause updates the current one.
     if (cause !== undefined) current.changeCause = cause;

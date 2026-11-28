@@ -18,16 +18,18 @@ import labs181 from "@/data/labs/labs-181-200.json";
 import flashcardData from "@/data/flashcards/flashcards.json";
 import questionData from "@/data/questions/questions.json";
 import ckaLabs001 from "@/data/cka/labs/labs-001-020.json";
+import ckaLabs021 from "@/data/cka/labs/labs-021-040.json";
 import ckaFlashcards from "@/data/cka/flashcards.json";
 import ckaQuestions from "@/data/cka/questions.json";
 import ckadLabs001 from "@/data/ckad/labs/labs-001-020.json";
+import ckadLabs021 from "@/data/ckad/labs/labs-021-040.json";
 import ckadFlashcards from "@/data/ckad/flashcards.json";
 import ckadQuestions from "@/data/ckad/questions.json";
 
 const LAB_BATCHES: Record<CertId, unknown[][]> = {
   cks: [labs001, labs021, labs041, labs061, labs081, labs101, labs121, labs141, labs161, labs181],
-  cka: [ckaLabs001],
-  ckad: [ckadLabs001],
+  cka: [ckaLabs001, ckaLabs021],
+  ckad: [ckadLabs001, ckadLabs021],
 };
 const FLASHCARD_DATA: Record<CertId, unknown[]> = { cks: flashcardData, cka: ckaFlashcards, ckad: ckadFlashcards };
 const QUESTION_DATA: Record<CertId, unknown[]> = { cks: questionData, cka: ckaQuestions, ckad: ckadQuestions };
