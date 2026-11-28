@@ -641,7 +641,7 @@ function kGet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     if (!collected.length && !single && !err) return { stderr: "", stdout: output === "yaml" || output === "json" ? printObjects(ctx, [], output, undefined, {}) : "" };
     if (!collected.length) return { stderr: err, code: err ? 1 : 0 };
     try {
-      out = printObjects(ctx, collected, output, targets[0].info, { single, withNs: allNs });
+      out = printObjects(ctx, collected, output, targets[0].info, { single, withNs: allNs, noHeaders: !!a.flags["no-headers"] });
     } catch (e) {
       return fail((e as Error).message);
     }
