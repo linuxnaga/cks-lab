@@ -36,13 +36,14 @@ import ckadLabs081 from "@/data/ckad/labs/labs-081-100.json";
 import ckadLabs101 from "@/data/ckad/labs/labs-101-120.json";
 import ckadLabs121 from "@/data/ckad/labs/labs-121-140.json";
 import ckadLabs141 from "@/data/ckad/labs/labs-141-160.json";
+import ckadLabs161 from "@/data/ckad/labs/labs-161-180.json";
 import ckadFlashcards from "@/data/ckad/flashcards.json";
 import ckadQuestions from "@/data/ckad/questions.json";
 
 const LAB_BATCHES: Record<CertId, unknown[][]> = {
   cks: [labs001, labs021, labs041, labs061, labs081, labs101, labs121, labs141, labs161, labs181],
   cka: [ckaLabs001, ckaLabs021, ckaLabs041, ckaLabs061, ckaLabs081, ckaLabs101, ckaLabs121, ckaLabs141, ckaLabs161],
-  ckad: [ckadLabs001, ckadLabs021, ckadLabs041, ckadLabs061, ckadLabs081, ckadLabs101, ckadLabs121, ckadLabs141],
+  ckad: [ckadLabs001, ckadLabs021, ckadLabs041, ckadLabs061, ckadLabs081, ckadLabs101, ckadLabs121, ckadLabs141, ckadLabs161],
 };
 const FLASHCARD_DATA: Record<CertId, unknown[]> = { cks: flashcardData, cka: ckaFlashcards, ckad: ckadFlashcards };
 const QUESTION_DATA: Record<CertId, unknown[]> = { cks: questionData, cka: ckaQuestions, ckad: ckadQuestions };

@@ -76,7 +76,7 @@ function knownBase(ref: string, local: BuiltImage[]): boolean {
   const r = normalizeImage(ref);
   if (local.some((i) => i.names.includes(r))) return true;
   if (lookupImage(r)) return true;
-  return /^(nginx|busybox|alpine|redis|httpd|python|node|golang|ubuntu|debian|gcr\.io\/distroless\/[a-z-]+|registry\.k8s\.io\/[a-z-]+|nginxinc\/nginx-unprivileged|eclipse-temurin|postgres|mysql)(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$/.test(r);
+  return /^(nginx|busybox|alpine|redis|httpd|python|node|golang|ubuntu|debian|gcr\.io\/distroless\/[a-z0-9-]+|registry\.k8s\.io\/[a-z-]+|nginxinc\/nginx-unprivileged|eclipse-temurin|postgres|mysql)(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$/.test(r);
 }
 
 function build(ctx: CmdCtx, args: string[], tool: string): CmdResult {
@@ -97,6 +97,9 @@ function build(ctx: CmdCtx, args: string[], tool: string): CmdResult {
   const steps = lines.filter((l) => !/^ARG\s/i.test(l) || img.base).length;
   let step = 0;
   const vars: Record<string, string> = { ...buildArgs };
+  const stages = new Map<string, string[]>();
+  const stageNames = new Map<string, number>();
+  let currentStage = "0";
   const subst = (s: string) => s.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (m, k: string) => vars[k] ?? img.env[k] ?? m);
   for (const raw of lines) {
     const m = raw.match(/^([A-Za-z]+)\s+([\s\S]*)$/);
@@ -112,11 +115,17 @@ function build(ctx: CmdCtx, args: string[], tool: string): CmdResult {
         break;
       }
       case "FROM": {
-        const ref = rest.split(/\s+/)[0];
+        const [ref, asKw, stageName] = rest.split(/\s+/);
+        if (img.base) {
+          stages.set(String(stages.size), [...img.files]);
+          Object.assign(img, { user: undefined, workdir: undefined, env: {}, cmd: undefined, entrypoint: undefined, exposed: [], files: [], labels: {} });
+        }
+        currentStage = asKw && /^as$/i.test(asKw) && stageName ? stageName : String(stages.size);
         if (!knownBase(ref, store)) return fail(`${out.join("")}Error: creating build container: initializing source docker://${normalizeImage(ref)}: reading manifest ${normalizeImage(ref).split(":")[1] ?? "latest"} in docker.io/library/${normalizeImage(ref).split(":")[0]}: manifest unknown`);
         img.base = normalizeImage(ref);
         const parent = store.find((i) => i.names.includes(img.base));
         if (parent) Object.assign(img, { user: parent.user, workdir: parent.workdir, env: { ...parent.env }, cmd: parent.cmd, entrypoint: parent.entrypoint, exposed: [...parent.exposed], files: [...parent.files] });
+        stageNames.set(currentStage, stages.size);
         break;
       }
       case "RUN":
@@ -128,8 +137,14 @@ function build(ctx: CmdCtx, args: string[], tool: string): CmdResult {
       case "COPY":
       case "ADD": {
         if (!img.base) return fail(`${out.join("")}Error: no FROM statement found`);
+        const fromStage = rest.match(/--from=(\S+)/)?.[1];
         const parts = rest.split(/\s+/).filter((x) => !x.startsWith("--"));
         const dest = parts.pop() ?? "/";
+        if (fromStage !== undefined) {
+          if (!stageNames.has(fromStage) && !knownBase(fromStage, store)) return fail(`${out.join("")}Error: building at STEP "${instr} ${rest}": no stage or image found with name ${fromStage}`);
+          for (const src of parts) img.files.push(dest.endsWith("/") ? `${dest}${src.split("/").filter(Boolean).pop() ?? src}` : dest);
+          break;
+        }
         for (const src of parts) {
           if (/^https?:/.test(src)) continue;
           const p = `${root}/${src.replace(/^\.\//, "")}`.replace(/\/\.?$/, "");

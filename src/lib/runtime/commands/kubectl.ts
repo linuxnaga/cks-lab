@@ -33,7 +33,7 @@ function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
 type Spec = Record<string, unknown>;
 
 const SPEC = {
-  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current", "containers", "sum", "show-capacity", "global-default", "all-containers"],
+  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current", "containers", "sum", "show-capacity", "global-default", "all-containers", "prefix"],
   string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision", "min-available", "max-unavailable", "value", "description", "preemption-policy", "hard", "k", "kustomize", "schedule", "from", "min", "max", "cpu-percent", "requests", "limits", "revision", "record", "external-name", "clusterip", "node-port"],
   alias: { "all-namespaces": "A", namespace: "n", output: "o", selector: "l", filename: "f", container: "c", stdin: "i", tty: "t", recursive: "R", "show-label": "show-labels" },
 };
@@ -2133,7 +2133,13 @@ function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   } else if (a.flags.l) {
     const pods = ctx.rt.cluster.list("Pod", ns).filter((p) => matchesSelector(p.metadata.labels, parseSelectorString(String(a.flags.l))));
     if (!pods.length) return { stderr: `No resources found in ${ns} namespace.\n` };
-    return ok(pods.map((p) => kLogs(ctx, { ...a, flags: { ...a.flags, l: false }, positional: [p.metadata.name] }).stdout ?? "").join(""));
+    return ok(pods.map((p) => {
+      const text = kLogs(ctx, { ...a, flags: { ...a.flags, l: false }, positional: [p.metadata.name] }).stdout ?? "";
+      if (!a.flags.prefix) return text;
+      const cs = ((p.spec as Spec).containers as Spec[]) ?? [];
+      const cn = (a.flags.c as string | undefined) ?? String(cs.find((c) => c.name === p.metadata.annotations?.["kubectl.kubernetes.io/default-container"])?.name ?? cs[0]?.name ?? "");
+      return text.split("\n").filter((l, i, all) => l || i < all.length - 1).map((l) => `[pod/${p.metadata.name}/${cn}] ${l}\n`).join("");
+    }).join(""));
   } else pod = findPod(ctx, token, ns);
   if (!pod) return fail(`error: pods "${token}" not found`);
   const custom = pod.metadata.annotations?.["cks.lab/logs"];
