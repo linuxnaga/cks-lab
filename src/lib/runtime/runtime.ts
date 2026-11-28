@@ -113,6 +113,8 @@ export class MockRuntime {
         imagePolicy: () => this.imagePolicy(),
         admissionPlugins: () => (this.componentHealth("kube-apiserver").running ? (this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").filter(Boolean) : []),
         containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
+        schedulerRunning: () => this.componentHealth("kube-scheduler").running && this.apiServerHealth().running,
+        controllerManagerRunning: () => this.componentHealth("kube-controller-manager").running && this.apiServerHealth().running,
       },
       state.cluster,
     );
@@ -166,6 +168,9 @@ export class MockRuntime {
     rt.state.falcoLoadedRules = falco.rules;
     // A broken rule file left in place means Falco failed at its last start.
     if (falco.error) Object.assign(rt.state.services.falco, { active: false, error: falco.error });
+    // Likewise a kubelet config the kubelet cannot load leaves it crash-looping (node NotReady).
+    const kcfg = rt.readKubeletConfigFile();
+    if (!kcfg.ok && !(rt.vfs.isFile("/var/lib/kubelet/config.yaml") && rt.vfs.read("/var/lib/kubelet/config.yaml").includes("protectKernelDefaults")) && rt.state.services.kubelet.active) Object.assign(rt.state.services.kubelet, { active: false, error: kcfg.error });
     return rt;
   }
 

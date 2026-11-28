@@ -26,6 +26,8 @@ export interface KindInfo {
   short: string[];
   namespaced: boolean;
   apiVersion: string;
+  /** Other API versions the server still serves for this kind. */
+  altVersions?: string[];
 }
 
 export const KINDS: KindInfo[] = [
@@ -55,6 +57,15 @@ export const KINDS: KindInfo[] = [
   { kind: "RuntimeClass", plural: "runtimeclasses", singular: "runtimeclass", short: [], namespaced: false, apiVersion: "node.k8s.io/v1" },
   { kind: "ValidatingWebhookConfiguration", plural: "validatingwebhookconfigurations", singular: "validatingwebhookconfiguration", short: [], namespaced: false, apiVersion: "admissionregistration.k8s.io/v1" },
   { kind: "CertificateSigningRequest", plural: "certificatesigningrequests", singular: "certificatesigningrequest", short: ["csr"], namespaced: false, apiVersion: "certificates.k8s.io/v1" },
+  { kind: "Job", plural: "jobs", singular: "job", short: [], namespaced: true, apiVersion: "batch/v1" },
+  { kind: "CronJob", plural: "cronjobs", singular: "cronjob", short: ["cj"], namespaced: true, apiVersion: "batch/v1" },
+  { kind: "PersistentVolume", plural: "persistentvolumes", singular: "persistentvolume", short: ["pv"], namespaced: false, apiVersion: "v1" },
+  { kind: "PersistentVolumeClaim", plural: "persistentvolumeclaims", singular: "persistentvolumeclaim", short: ["pvc"], namespaced: true, apiVersion: "v1" },
+  { kind: "StorageClass", plural: "storageclasses", singular: "storageclass", short: ["sc"], namespaced: false, apiVersion: "storage.k8s.io/v1" },
+  { kind: "HorizontalPodAutoscaler", plural: "horizontalpodautoscalers", singular: "horizontalpodautoscaler", short: ["hpa"], namespaced: true, apiVersion: "autoscaling/v2", altVersions: ["autoscaling/v1"] },
+  { kind: "Endpoints", plural: "endpoints", singular: "endpoints", short: ["ep"], namespaced: true, apiVersion: "v1" },
+  { kind: "PriorityClass", plural: "priorityclasses", singular: "priorityclass", short: ["pc"], namespaced: false, apiVersion: "scheduling.k8s.io/v1" },
+  { kind: "PodDisruptionBudget", plural: "poddisruptionbudgets", singular: "poddisruptionbudget", short: ["pdb"], namespaced: true, apiVersion: "policy/v1" },
 ];
 
 export function resolveKind(token: string): KindInfo | undefined {

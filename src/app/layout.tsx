@@ -4,8 +4,8 @@ import { ProgressProvider } from "@/lib/store/progress-context";
 import { AppShell } from "@/components/layout/app-shell";
 
 export const metadata: Metadata = {
-  title: { default: "CKS Lab", template: "%s · CKS Lab" },
-  description: "Gamified Certified Kubernetes Security Specialist training: hands-on terminal labs, spaced-repetition flashcards and a timed exam simulator.",
+  title: { default: "Kube Cert Lab", template: "%s · Kube Cert Lab" },
+  description: "Gamified CKA, CKAD and CKS training: hands-on terminal labs, spaced-repetition flashcards and timed exam simulators.",
 };
 
 export const viewport: Viewport = { themeColor: "#0f111a", colorScheme: "dark" };

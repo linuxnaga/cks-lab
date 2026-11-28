@@ -144,6 +144,8 @@ export const EXTERNAL_HOSTS: Record<string, string> = {
  */
 export function resolveTarget(cluster: Cluster, host: string, port: number, fromNs: string): ResolvedTarget {
   const pods = cluster.list("Pod", null);
+  const nodePort = nodePortTarget(cluster, host, port);
+  if (nodePort) return nodePort;
   if (ipToInt(host) !== null) {
     const pod = pods.find((p) => ((p as Spec).status as Spec | undefined)?.podIP === host && !(p.spec as Spec).hostNetwork);
     if (pod) return { endpoints: [{ kind: "pod", ip: host, pod }], port, needsDns: false, display: host };
@@ -169,13 +171,35 @@ export function resolveTarget(cluster: Cluster, host: string, port: number, from
   return { endpoints: [], port, needsDns: true, display: host, error: `Could not resolve host: ${host}` };
 }
 
+/** A node address (IP or hostname) and a port allocated to a NodePort/LoadBalancer Service. */
+function nodePortTarget(cluster: Cluster, host: string, port: number): ResolvedTarget | undefined {
+  const nodes = cluster.list("Node");
+  const isNode = host === "localhost" || host === "127.0.0.1" || nodes.some((n) => n.metadata.name === host || (((n as Spec).status as Spec | undefined)?.addresses as Spec[] | undefined)?.some((a) => a.address === host));
+  if (!isNode || port < 30000 || port > 32767) return undefined;
+  for (const svc of cluster.list("Service", null)) {
+    const spec = svc.spec as Spec;
+    if (spec.type !== "NodePort" && spec.type !== "LoadBalancer") continue;
+    const sp = ((spec.ports as Spec[]) ?? []).find((p) => Number(p.nodePort) === port);
+    if (sp) return { ...serviceTarget(cluster, svc, Number(sp.port), false, host), display: host };
+  }
+  return { endpoints: [], port, needsDns: false, display: host, error: `Failed to connect to ${host} port ${port}: Connection refused` };
+}
+
+function isReady(p: K8sObject): boolean {
+  const st = (p as Spec).status as Spec | undefined;
+  if (st?.phase !== "Running") return false;
+  const conds = st.conditions as Spec[] | undefined;
+  // Pods without conditions (seeded fixtures) count as ready.
+  return !conds || conds.some((c) => c.type === "Ready" && c.status === "True");
+}
+
 function serviceTarget(cluster: Cluster, svc: K8sObject, port: number, needsDns: boolean, display: string): ResolvedTarget {
   const spec = svc.spec as Spec;
   const ports = (spec.ports as Spec[]) ?? [];
   const sp = ports.find((p) => Number(p.port) === port);
   if (!sp) return { endpoints: [], port, needsDns, display, service: svc, error: `Failed to connect to ${display} port ${port}: Connection refused` };
   const selector = spec.selector as Record<string, string> | undefined;
-  const backends = selector ? cluster.podsMatching(svc.metadata.namespace!, { matchLabels: selector }).filter((p) => ((p as Spec).status as Spec | undefined)?.phase === "Running") : [];
+  const backends = selector ? cluster.podsMatching(svc.metadata.namespace!, { matchLabels: selector }).filter(isReady) : [];
   let target = sp.targetPort ?? sp.port;
   let targetPort = Number(target);
   if (Number.isNaN(targetPort) && backends[0]) {

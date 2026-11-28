@@ -1,7 +1,9 @@
 /**
- * Content registry. Each lab batch is a JSON file of 20 labs; add new batches to LAB_BATCHES.
+ * Content registry for every certification track. Labs come in JSON batches of 20; add new
+ * batches to the track's list below. CKS content predates tracks and has no `cert` field,
+ * so it is tagged on load.
  */
-import type { DomainId, Flashcard, Lab, Question } from "../types";
+import type { CertId, DomainId, Flashcard, Lab, Question } from "../types";
 import { validateFlashcard, validateLab, validateQuestion } from "./validate";
 import labs001 from "@/data/labs/labs-001-020.json";
 import labs021 from "@/data/labs/labs-021-040.json";
@@ -15,22 +17,62 @@ import labs161 from "@/data/labs/labs-161-180.json";
 import labs181 from "@/data/labs/labs-181-200.json";
 import flashcardData from "@/data/flashcards/flashcards.json";
 import questionData from "@/data/questions/questions.json";
+import ckaLabs001 from "@/data/cka/labs/labs-001-020.json";
+import ckaFlashcards from "@/data/cka/flashcards.json";
+import ckaQuestions from "@/data/cka/questions.json";
+import ckadLabs001 from "@/data/ckad/labs/labs-001-020.json";
+import ckadFlashcards from "@/data/ckad/flashcards.json";
+import ckadQuestions from "@/data/ckad/questions.json";
 
-const LAB_BATCHES: unknown[][] = [labs001 as unknown[], labs021 as unknown[], labs041 as unknown[], labs061 as unknown[], labs081 as unknown[], labs101 as unknown[], labs121 as unknown[], labs141 as unknown[], labs161 as unknown[], labs181 as unknown[]];
+const LAB_BATCHES: Record<CertId, unknown[][]> = {
+  cks: [labs001, labs021, labs041, labs061, labs081, labs101, labs121, labs141, labs161, labs181],
+  cka: [ckaLabs001],
+  ckad: [ckadLabs001],
+};
+const FLASHCARD_DATA: Record<CertId, unknown[]> = { cks: flashcardData, cka: ckaFlashcards, ckad: ckadFlashcards };
+const QUESTION_DATA: Record<CertId, unknown[]> = { cks: questionData, cka: ckaQuestions, ckad: ckadQuestions };
 
-export const LABS: Lab[] = LAB_BATCHES.flat().map((l) => validateLab(l as Lab)).sort((a, b) => a.number - b.number);
-export const FLASHCARDS: Flashcard[] = (flashcardData as unknown[]).map((c) => validateFlashcard(c as Flashcard));
-export const QUESTIONS: Question[] = (questionData as unknown[]).map((q) => validateQuestion(q as Question));
+const TRACKS: CertId[] = ["cks", "cka", "ckad"];
+
+function tag<T>(cert: CertId, raw: unknown): T {
+  return { cert, ...(raw as object) } as T;
+}
+
+const LABS_BY_CERT = Object.fromEntries(
+  TRACKS.map((cert) => [cert, LAB_BATCHES[cert].flat().map((l) => validateLab(tag<Lab>(cert, l))).sort((a, b) => a.number - b.number)]),
+) as Record<CertId, Lab[]>;
+const FLASHCARDS_BY_CERT = Object.fromEntries(TRACKS.map((cert) => [cert, FLASHCARD_DATA[cert].map((c) => validateFlashcard(tag<Flashcard>(cert, c)))])) as Record<CertId, Flashcard[]>;
+const QUESTIONS_BY_CERT = Object.fromEntries(TRACKS.map((cert) => [cert, QUESTION_DATA[cert].map((q) => validateQuestion(tag<Question>(cert, q)))])) as Record<CertId, Question[]>;
+
+/** Every lab of every track. */
+export const LABS: Lab[] = TRACKS.flatMap((c) => LABS_BY_CERT[c]);
+export const FLASHCARDS: Flashcard[] = TRACKS.flatMap((c) => FLASHCARDS_BY_CERT[c]);
+export const QUESTIONS: Question[] = TRACKS.flatMap((c) => QUESTIONS_BY_CERT[c]);
+
+export function labsFor(cert: CertId): Lab[] {
+  return LABS_BY_CERT[cert];
+}
+
+export function flashcardsFor(cert: CertId): Flashcard[] {
+  return FLASHCARDS_BY_CERT[cert];
+}
+
+export function questionsFor(cert: CertId): Question[] {
+  return QUESTIONS_BY_CERT[cert];
+}
 
 export function getLab(id: string): Lab | undefined {
   return LABS.find((l) => l.id === id);
 }
 
-export function labsByDomain(domain: DomainId): Lab[] {
-  return LABS.filter((l) => l.domain === domain);
+export function labsByDomain(cert: CertId, domain: DomainId): Lab[] {
+  return LABS_BY_CERT[cert].filter((l) => l.domain === domain);
 }
 
+/** The next lab in the same track. */
 export function nextLab(id: string): Lab | undefined {
-  const idx = LABS.findIndex((l) => l.id === id);
-  return idx >= 0 ? LABS[idx + 1] : undefined;
+  const lab = getLab(id);
+  if (!lab) return undefined;
+  const list = LABS_BY_CERT[lab.cert];
+  return list[list.indexOf(lab) + 1];
 }

@@ -14,6 +14,12 @@ import { canResolveDns, EXTERNAL_HOSTS } from "../network";
 import { capHex, confinementOf } from "../confinement";
 import { KERNEL_RELEASE } from "../host";
 import { lookupImage } from "../images";
+import { jobFromCronJob, revisions, validCron } from "../controllers";
+import { metricsAvailable, topNodes, topPods } from "../metrics";
+import { nodeAllocatable, nodeRequested, parseTaintArg, podRequests } from "../scheduler";
+import { KustomizeError, kustomizeBuild, kustomizeYaml, strategicMerge } from "../kustomize";
+import { containerScript, isSidecar, scriptOutput } from "../lifecycle";
+import { parseQuantity } from "../admission";
 
 /** The OCI runtime handler a pod runs with (runc unless its RuntimeClass names another). */
 function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
@@ -25,8 +31,8 @@ function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
 type Spec = Record<string, unknown>;
 
 const SPEC = {
-  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current"],
-  string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision"],
+  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current", "containers", "sum", "show-capacity", "global-default", "all-containers"],
+  string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision", "min-available", "max-unavailable", "value", "description", "preemption-policy", "hard", "k", "kustomize", "schedule", "from", "min", "max", "cpu-percent", "requests", "limits", "revision", "record"],
   alias: { "all-namespaces": "A", namespace: "n", output: "o", selector: "l", filename: "f", container: "c", stdin: "i", tty: "t", recursive: "R", "show-label": "show-labels" },
 };
 
@@ -84,17 +90,47 @@ function checkAs(ctx: CmdCtx, a: ParsedArgs, verb: string, info: KindInfo, ns: s
 // ---------------------------------------------------------------------------
 
 function podReady(p: K8sObject): string {
-  const cs = (((p as Spec).status as Spec | undefined)?.containerStatuses as Spec[]) ?? [];
-  const total = (((p.spec as Spec).containers as Spec[]) ?? []).length;
-  return `${cs.filter((c) => c.ready).length}/${total}`;
+  const st = ((p as Spec).status as Spec | undefined) ?? {};
+  const cs = (st.containerStatuses as Spec[]) ?? [];
+  const spec = (p.spec ?? {}) as Spec;
+  // Native sidecars (restartPolicy: Always init containers) count in READY, as kubectl shows them.
+  const sidecars = ((spec.initContainers as Spec[]) ?? []).filter(isSidecar);
+  const sidecarReady = ((st.initContainerStatuses as Spec[]) ?? []).filter((c) => sidecars.some((x) => x.name === c.name) && c.ready).length;
+  const total = ((spec.containers as Spec[]) ?? []).length + sidecars.length;
+  return `${cs.filter((c) => c.ready).length + sidecarReady}/${total}`;
 }
 
 function podStatus(p: K8sObject): string {
   const st = (p as Spec).status as Spec | undefined;
   const cs = (st?.containerStatuses as Spec[]) ?? [];
   if (st?.phase === "Failed" && st.reason) return String(st.reason);
-  const waiting = cs.map((c) => ((c.state as Spec | undefined)?.waiting as Spec | undefined)?.reason).find(Boolean);
-  return String(waiting ?? st?.phase ?? "Pending");
+  const inits = ((p.spec as Spec | undefined)?.initContainers as Spec[] | undefined) ?? [];
+  const ics = (st?.initContainerStatuses as Spec[]) ?? [];
+  const initialized = ((st?.conditions as Spec[] | undefined) ?? []).find((c) => c.type === "Initialized");
+  if (inits.length && initialized?.status === "False") {
+    let done = 0;
+    for (const c of inits) {
+      const s = ics.find((x) => x.name === c.name);
+      const state = (s?.state ?? {}) as Spec;
+      if ((state.terminated as Spec | undefined)?.exitCode === 0 || (isSidecar(c) && state.running)) {
+        done++;
+        continue;
+      }
+      const w = (state.waiting as Spec | undefined)?.reason;
+      if (w && w !== "PodInitializing") return `Init:${w}`;
+      if (state.terminated) return `Init:${(state.terminated as Spec).reason ?? "Error"}`;
+      break;
+    }
+    return `Init:${done}/${inits.length}`;
+  }
+  const waiting = cs.map((c) => ((c.state as Spec | undefined)?.waiting as Spec | undefined)?.reason).find((r) => r && r !== "PodInitializing");
+  if (waiting) return String(waiting);
+  if (cs.some((c) => ((c.state as Spec | undefined)?.waiting as Spec | undefined)?.reason === "PodInitializing")) return "PodInitializing";
+  if (st?.phase === "Succeeded" || st?.phase === "Failed") {
+    const term = cs.map((c) => (c.state as Spec | undefined)?.terminated as Spec | undefined).find((t) => t && t.exitCode !== 0) ?? ((cs[0]?.state as Spec | undefined)?.terminated as Spec | undefined);
+    return String(term?.reason ?? (st.phase === "Succeeded" ? "Completed" : "Error"));
+  }
+  return String(st?.phase ?? "Pending");
 }
 
 function restarts(p: K8sObject): string {
@@ -130,6 +166,25 @@ function durationOf(seconds: number): string {
 function nodeStatus(ctx: CmdCtx, n: K8sObject): string {
   const base = n.metadata.name === "controlplane" && !ctx.rt.state.services.kubelet?.active ? "NotReady" : "Ready";
   return (n.spec as Spec | undefined)?.unschedulable ? `${base},SchedulingDisabled` : base;
+}
+
+function accessModes(m: unknown): string {
+  const short: Record<string, string> = { ReadWriteOnce: "RWO", ReadOnlyMany: "ROX", ReadWriteMany: "RWX", ReadWriteOncePod: "RWOP" };
+  return ((m as string[] | undefined) ?? []).map((x) => short[x] ?? x).join(",");
+}
+
+function hpaTargetsText(o: K8sObject): string {
+  const metrics = (((o.spec as Spec).metrics as Spec[]) ?? []);
+  const cur = ((((o as Spec).status as Spec | undefined)?.currentMetrics as Spec[]) ?? []);
+  if (!metrics.length) return `cpu: ${cur.length ? "" : "<unknown>"}/${(o.spec as Spec).targetCPUUtilizationPercentage ?? 80}%`;
+  return metrics
+    .map((m, i) => {
+      const r = (m.resource ?? {}) as Spec;
+      const t = (r.target ?? {}) as Spec;
+      const c = ((cur[i]?.resource as Spec | undefined)?.current as Spec | undefined)?.averageUtilization;
+      return `${r.name}: ${c !== undefined ? `${c}%` : "<unknown>"}/${t.averageUtilization !== undefined ? `${t.averageUtilization}%` : t.averageValue ?? ""}`;
+    })
+    .join(", ");
 }
 
 function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, withNs: boolean, showLabels: boolean): string[][] {
@@ -262,6 +317,75 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
         return [o.metadata.name, a(o), String((o.spec as Spec).signerName ?? ""), "kubernetes-admin", (o.spec as Spec).expirationSeconds ? durationOf(Number((o.spec as Spec).expirationSeconds)) : "<none>", conds.length ? conds.join(",") + (conds.includes("Approved") ? ",Issued" : "") : "Pending"];
       });
       break;
+    case "Job":
+      header = ["NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", ...(wide ? ["CONTAINERS", "IMAGES", "SELECTOR"] : [])];
+      body = objs.map((o) => {
+        const st = ((o as Spec).status ?? {}) as Spec;
+        const conds = (st.conditions as Spec[] | undefined) ?? [];
+        const has = (t: string) => conds.some((c) => c.type === t && c.status === "True");
+        const status = has("Complete") ? "Complete" : has("Failed") ? "Failed" : (o.spec as Spec).suspend ? "Suspended" : "Running";
+        const comps = Number((o.spec as Spec).completions ?? 1);
+        const tmpl = ((((o.spec as Spec).template as Spec | undefined)?.spec as Spec | undefined)?.containers as Spec[] | undefined) ?? [];
+        return [o.metadata.name, status, `${st.succeeded ?? 0}/${comps}`, status === "Complete" ? "5s" : a(o), a(o), ...(wide ? [tmpl.map((c) => c.name).join(","), tmpl.map((c) => c.image).join(","), selectorStr((o.spec as Spec).selector as Spec)] : [])];
+      });
+      break;
+    case "CronJob":
+      header = ["NAME", "SCHEDULE", "TIMEZONE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"];
+      body = objs.map((o) => {
+        const st = ((o as Spec).status ?? {}) as Spec;
+        return [o.metadata.name, String((o.spec as Spec).schedule), String((o.spec as Spec).timeZone ?? "<none>"), (o.spec as Spec).suspend ? "True" : "False", String(((st.active as Spec[]) ?? []).length), st.lastScheduleTime ? age(String(st.lastScheduleTime), now) : "<none>", a(o)];
+      });
+      break;
+    case "PersistentVolume":
+      header = ["NAME", "CAPACITY", "ACCESS MODES", "RECLAIM POLICY", "STATUS", "CLAIM", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "REASON", "AGE"];
+      body = objs.map((o) => {
+        const sp = (o.spec ?? {}) as Spec;
+        const ref = sp.claimRef as Spec | undefined;
+        return [o.metadata.name, String((sp.capacity as Spec | undefined)?.storage ?? ""), accessModes(sp.accessModes), String(sp.persistentVolumeReclaimPolicy ?? "Retain"), String((((o as Spec).status as Spec | undefined)?.phase) ?? "Available"), ref ? `${ref.namespace}/${ref.name}` : "", String(sp.storageClassName ?? ""), "<unset>", "", a(o)];
+      });
+      break;
+    case "PersistentVolumeClaim":
+      header = ["NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "AGE"];
+      body = objs.map((o) => {
+        const sp = (o.spec ?? {}) as Spec;
+        const st = ((o as Spec).status ?? {}) as Spec;
+        const bound = st.phase === "Bound";
+        return [o.metadata.name, String(st.phase ?? "Pending"), String(sp.volumeName ?? ""), bound ? String((st.capacity as Spec | undefined)?.storage ?? "") : "", bound ? accessModes(st.accessModes ?? sp.accessModes) : "", String(sp.storageClassName ?? "<unset>"), "<unset>", a(o)];
+      });
+      break;
+    case "StorageClass":
+      header = ["NAME", "PROVISIONER", "RECLAIMPOLICY", "VOLUMEBINDINGMODE", "ALLOWVOLUMEEXPANSION", "AGE"];
+      body = objs.map((o) => [o.metadata.name + (o.metadata.annotations?.["storageclass.kubernetes.io/is-default-class"] === "true" ? " (default)" : ""), String((o as Spec).provisioner), String((o as Spec).reclaimPolicy ?? "Delete"), String((o as Spec).volumeBindingMode ?? "Immediate"), String(!!(o as Spec).allowVolumeExpansion), a(o)]);
+      break;
+    case "HorizontalPodAutoscaler":
+      header = ["NAME", "REFERENCE", "TARGETS", "MINPODS", "MAXPODS", "REPLICAS", "AGE"];
+      body = objs.map((o) => {
+        const sp = (o.spec ?? {}) as Spec;
+        const ref = (sp.scaleTargetRef ?? {}) as Spec;
+        const st = ((o as Spec).status ?? {}) as Spec;
+        return [o.metadata.name, `${ref.kind}/${ref.name}`, String(st.targets ?? hpaTargetsText(o)), String(sp.minReplicas ?? 1), String(sp.maxReplicas), String(st.currentReplicas ?? 0), a(o)];
+      });
+      break;
+    case "Endpoints":
+      header = ["NAME", "ENDPOINTS", "AGE"];
+      body = objs.map((o) => {
+        const eps = (((o as Spec).subsets as Spec[]) ?? []).flatMap((ss) => ((ss.addresses as Spec[]) ?? []).flatMap((ad) => ((ss.ports as Spec[]) ?? [{ port: "" }]).map((pt) => `${ad.ip}:${pt.port}`)));
+        return [o.metadata.name, eps.length ? (eps.length > 3 ? eps.slice(0, 3).join(",") + ` + ${eps.length - 3} more...` : eps.join(",")) : "<none>", a(o)];
+      });
+      break;
+    case "PriorityClass":
+      header = ["NAME", "VALUE", "GLOBAL-DEFAULT", "AGE", "PREEMPTIONPOLICY"];
+      body = objs.map((o) => [o.metadata.name, String((o as Spec).value ?? 0), String(!!(o as Spec).globalDefault), a(o), String((o as Spec).preemptionPolicy ?? "PreemptLowerPriority")]);
+      break;
+    case "PodDisruptionBudget":
+      header = ["NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"];
+      body = objs.map((o) => {
+        const sp = (o.spec ?? {}) as Spec;
+        const pods = ctx.rt.cluster.podsMatching(o.metadata.namespace!, sp.selector as Spec as never).filter((p) => ((p as Spec).status as Spec | undefined)?.phase === "Running").length;
+        const allowed = sp.minAvailable !== undefined ? Math.max(0, pods - Number(sp.minAvailable)) : sp.maxUnavailable !== undefined ? Number(sp.maxUnavailable) : 0;
+        return [o.metadata.name, String(sp.minAvailable ?? "N/A"), String(sp.maxUnavailable ?? "N/A"), String(allowed), a(o)];
+      });
+      break;
     default:
       header = ["NAME", "AGE"];
       body = objs.map((o) => [o.metadata.name, a(o)]);
@@ -351,13 +475,71 @@ function parseTargets(positional: string[]): { info: KindInfo; names: string[] }
   return out;
 }
 
+function sortObjects(objs: K8sObject[], path: string): K8sObject[] {
+  const expr = path.startsWith("{") ? path : `{${path.startsWith(".") ? path : "." + path}}`;
+  const key = (o: K8sObject) => jsonpath(o, expr);
+  const num = (v: string) => (/^-?\d+(\.\d+)?([munkKMGTPE]i?)?$/.test(v) ? parseQuantity(v) : NaN);
+  return [...objs].sort((x, y) => {
+    const a = key(x);
+    const b = key(y);
+    const na = num(a);
+    const nb = num(b);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return a.localeCompare(b);
+  });
+}
+
+function eventSource(reason: string, kind: string): string {
+  if (reason === "FailedScheduling" || reason === "Scheduled") return "default-scheduler";
+  if (kind === "Pod") return "kubelet";
+  if (kind === "Deployment") return "deployment-controller";
+  if (kind === "Job") return "job-controller";
+  if (kind === "CronJob") return "cronjob-controller";
+  if (kind === "PersistentVolumeClaim") return "persistentvolume-controller";
+  return `${kind.toLowerCase()}-controller`;
+}
+
+/** `kubectl get events`: the cluster's event log, optionally filtered by reason/type/involved object. */
+function kGetEvents(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const allNs = !!a.flags.A;
+  const ns = nsOf(a);
+  const now = ctx.rt.clock();
+  let events = ctx.rt.cluster.state.events.map((e) => {
+    const [kind, ...rest] = e.object.split("/");
+    const name = rest.pop() ?? "";
+    const evNs = rest[0] ?? "default";
+    const at = new Date(e.at).toISOString();
+    return { apiVersion: "v1", kind: "Event", metadata: { name: `${name}.${shortHash(e.reason + e.message, 16)}`, namespace: evNs, creationTimestamp: at }, type: e.type, reason: e.reason, message: e.message, count: 1, firstTimestamp: at, lastTimestamp: at, involvedObject: { kind, name, namespace: evNs }, source: { component: eventSource(e.reason, kind) } } as unknown as K8sObject;
+  });
+  if (!allNs) events = events.filter((e) => e.metadata.namespace === ns);
+  const fieldSel = a.flags["field-selector"] as string | undefined;
+  if (fieldSel) {
+    for (const part of fieldSel.split(",")) {
+      const [k, v] = part.split(/!?=/);
+      const neg = part.includes("!=");
+      events = events.filter((o) => (String(jsonpath(o, `{.${k}}`)) === v) !== neg);
+    }
+  }
+  if (a.flags["sort-by"]) events = sortObjects(events, String(a.flags["sort-by"]));
+  const output = a.flags.o as string | undefined;
+  if (output && output !== "wide") return ok(printObjects(ctx, events, output, undefined, { withNs: allNs }));
+  if (!events.length) return { stderr: allNs ? "No resources found\n" : `No resources found in ${ns} namespace.\n` };
+  const rowsOut = [[...(allNs ? ["NAMESPACE"] : []), "LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], ...events.map((e) => {
+    const ev = e as unknown as Spec;
+    const io = ev.involvedObject as Spec;
+    return [...(allNs ? [String(e.metadata.namespace)] : []), age(String(ev.lastTimestamp), now), String(ev.type), String(ev.reason), `${String(io.kind).toLowerCase()}/${io.name}`, String(ev.message)];
+  })];
+  return ok(table(a.flags["no-headers"] ? rowsOut.slice(1) : rowsOut));
+}
+
 function kGet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
-  if (a.flags.f) {
+  if (a.flags.f || a.flags.k) {
     const objs = loadFiles(ctx, a);
     if (typeof objs === "string") return fail(objs);
     const found = objs.map((o) => getObject(ctx, o.kind, o.metadata.name, o.metadata.namespace ?? nsOf(a))).filter(Boolean) as K8sObject[];
     return ok(printObjects(ctx, found, a.flags.o as string | undefined, found[0] ? kindInfoFor(found[0]) : undefined, { single: true }));
   }
+  if (/^(events?|ev)$/.test(a.positional[0] ?? "")) return kGetEvents(ctx, a);
   const targets = parseTargets(a.positional);
   if (typeof targets === "string") return fail(targets);
   const allNs = !!a.flags.A;
@@ -395,6 +577,7 @@ function kGet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
         objs = objs.filter((o) => (String(jsonpath(o, `{.${k}}`)) === v) !== neg);
       }
     }
+    if (a.flags["sort-by"]) objs = sortObjects(objs, String(a.flags["sort-by"]));
     if (output && output !== "wide") {
       collected.push(...objs);
       continue;
@@ -447,9 +630,55 @@ function describePorts(ports: Spec[] | undefined): string {
   return ports.map((p) => `${p.port ?? "<any>"}${p.endPort ? `-${p.endPort}` : ""}/${p.protocol ?? "TCP"}`).join(", ");
 }
 
+function describeState(label: string, state: Spec): string[] {
+  const pad = `    ${(label + ":").padEnd(16)}`;
+  if (state.waiting) {
+    const w = state.waiting as Spec;
+    return [`${pad}Waiting`, `      Reason:       ${w.reason}`, ...(w.message ? [`      Message:      ${w.message}`] : [])];
+  }
+  if (state.terminated) {
+    const t = state.terminated as Spec;
+    return [`${pad}Terminated`, `      Reason:       ${t.reason}`, ...(t.message ? [`      Message:      ${t.message}`] : []), `      Exit Code:    ${t.exitCode}`];
+  }
+  if (state.running) return [`${pad}Running`, `      Started:      ${(state.running as Spec).startedAt ?? ""}`];
+  return [`${pad}Waiting`];
+}
+
+function describeProbe(p: Spec): string {
+  const opts = `delay=${p.initialDelaySeconds ?? 0}s timeout=${p.timeoutSeconds ?? 1}s period=${p.periodSeconds ?? 10}s #success=${p.successThreshold ?? 1} #failure=${p.failureThreshold ?? 3}`;
+  if (p.httpGet) {
+    const h = p.httpGet as Spec;
+    return `http-get ${String(h.scheme ?? "HTTP").toLowerCase()}://:${h.port}${h.path ?? "/"} ${opts}`;
+  }
+  if (p.tcpSocket) return `tcp-socket :${(p.tcpSocket as Spec).port} ${opts}`;
+  if (p.grpc) return `grpc <pod>:${(p.grpc as Spec).port} ${opts}`;
+  if (p.exec) return `exec [${(((p.exec as Spec).command as string[]) ?? []).join(" ")}] ${opts}`;
+  return opts;
+}
+
+function describeEnvSource(v: Spec | undefined): string {
+  if (!v) return "";
+  const ref = (v.configMapKeyRef ?? v.secretKeyRef) as Spec | undefined;
+  if (ref) return `<set to the key '${ref.key}' ${v.secretKeyRef ? "in secret" : "of config map"} '${ref.name}'>${ref.optional ? "  Optional: true" : "  Optional: false"}`;
+  if (v.fieldRef) return ` (${(v.fieldRef as Spec).apiVersion ?? "v1"}:${(v.fieldRef as Spec).fieldPath})`;
+  return "";
+}
+
+function qosClass(spec: Spec): string {
+  const cs = [...(((spec.containers as Spec[]) ?? [])), ...(((spec.initContainers as Spec[]) ?? []))];
+  const res = cs.map((c) => (c.resources ?? {}) as Spec);
+  if (res.every((r) => !Object.keys((r.requests as Spec | undefined) ?? {}).length && !Object.keys((r.limits as Spec | undefined) ?? {}).length)) return "BestEffort";
+  const guaranteed = res.every((r) => {
+    const l = (r.limits ?? {}) as Record<string, string>;
+    const q = { ...l, ...((r.requests ?? {}) as Record<string, string>) };
+    return ["cpu", "memory"].every((k) => l[k] !== undefined && parseQuantity(l[k]) === parseQuantity(q[k]));
+  });
+  return guaranteed ? "Guaranteed" : "Burstable";
+}
+
 function describe(ctx: CmdCtx, o: K8sObject): string {
   const lines: string[] = [];
-  const kv = (k: string, v: unknown) => lines.push(`${(k + ":").padEnd(18)}${v === undefined || v === "" ? "<none>" : v}`);
+  const kv = (k: string, v: unknown) => lines.push(`${(k + ": ").padEnd(18)}${v === undefined || v === "" ? "<none>" : v}`);
   const mapLines = (k: string, m: Record<string, string> | undefined) => {
     const entries = Object.entries(m ?? {});
     if (!entries.length) return kv(k, "<none>");
@@ -470,19 +699,68 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
       kv("Status", st.phase);
       kv("IP", st.podIP);
       if (spec.runtimeClassName) kv("Runtime Class Name", spec.runtimeClassName);
+      const inits = (spec.initContainers as Spec[] | undefined) ?? [];
+      if (inits.length) {
+        lines.push("Init Containers:");
+        for (const c of inits) {
+          const cst = ((st.initContainerStatuses as Spec[]) ?? []).find((x) => x.name === c.name) ?? {};
+          lines.push(`  ${c.name}:`, `    Image:          ${c.image}`);
+          if (c.restartPolicy) lines.push(`    Restart Policy: ${c.restartPolicy}`);
+          if (c.command) lines.push(`    Command:`, ...((c.command as string[]).map((x) => `      ${x}`)));
+          lines.push(...describeState("State", (cst.state ?? {}) as Spec), `    Ready:          ${cst.ready ? "True" : "False"}`, `    Restart Count:  ${cst.restartCount ?? 0}`);
+        }
+      }
       lines.push("Containers:");
       for (const c of (spec.containers as Spec[]) ?? []) {
         const cst = ((st.containerStatuses as Spec[]) ?? []).find((x) => x.name === c.name) ?? {};
         const state = (cst.state ?? {}) as Spec;
         lines.push(`  ${c.name}:`, `    Image:          ${c.image}`, `    Port:           ${((c.ports as Spec[]) ?? []).map((p) => `${p.containerPort}/${p.protocol ?? "TCP"}`).join(", ") || "<none>"}`);
-        if (state.waiting) lines.push(`    State:          Waiting`, `      Reason:       ${(state.waiting as Spec).reason}`, `      Message:      ${(state.waiting as Spec).message ?? ""}`);
-        else lines.push(`    State:          Running`);
+        if (c.command) lines.push(`    Command:`, ...((c.command as string[]).map((x) => `      ${x}`)));
+        if (c.args) lines.push(`    Args:`, ...((c.args as string[]).map((x) => `      ${x}`)));
+        lines.push(...describeState("State", state));
+        if (cst.lastState && Object.keys(cst.lastState as Spec).length) lines.push(...describeState("Last State", cst.lastState as Spec));
         lines.push(`    Ready:          ${cst.ready ? "True" : "False"}`, `    Restart Count:  ${cst.restartCount ?? 0}`);
+        const res = (c.resources ?? {}) as Spec;
+        for (const [label, key] of [["Limits", "limits"], ["Requests", "requests"]] as const) {
+          const m = res[key] as Record<string, string> | undefined;
+          if (m && Object.keys(m).length) lines.push(`    ${label}:`, ...Object.entries(m).map(([k, v]) => `      ${k}:  ${v}`));
+        }
+        for (const [label, key] of [["Liveness", "livenessProbe"], ["Readiness", "readinessProbe"], ["Startup", "startupProbe"]] as const) {
+          const pr = c[key] as Spec | undefined;
+          if (pr) lines.push(`    ${(label + ":").padEnd(16)}${describeProbe(pr)}`);
+        }
+        const env = (c.env as Spec[] | undefined) ?? [];
+        lines.push(`    Environment:${env.length ? "" : "    <none>"}`, ...env.map((e) => `      ${e.name}:  ${e.value ?? describeEnvSource(e.valueFrom as Spec | undefined)}`));
         if (c.securityContext) lines.push(`    Security Context:`, ...toYaml(c.securityContext).trimEnd().split("\n").map((l) => `      ${l}`));
         lines.push(`    Mounts:`, ...(((c.volumeMounts as Spec[]) ?? []).map((m) => `      ${m.mountPath} from ${m.name} (${m.readOnly ? "ro" : "rw"})`)), ...(spec.automountServiceAccountToken === false ? [] : ["      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access (ro)"]));
       }
-      lines.push("Volumes:", ...(((spec.volumes as Spec[]) ?? []).map((v) => `  ${v.name}:  ${Object.keys(v).filter((k) => k !== "name").join(",")}`)));
-      kv("QoS Class", "BestEffort");
+      const conds = (st.conditions as Spec[] | undefined) ?? [];
+      if (conds.length) lines.push("Conditions:", "  Type                        Status", ...conds.map((c) => `  ${String(c.type).padEnd(28)}${c.status}`));
+      lines.push("Volumes:", ...(((spec.volumes as Spec[]) ?? []).map((v) => `  ${v.name}:  ${Object.keys(v).filter((k) => k !== "name").map((k) => (k === "persistentVolumeClaim" ? `persistentVolumeClaim (ClaimName: ${(v[k] as Spec).claimName})` : k)).join(",")}`)));
+      kv("QoS Class", qosClass(spec));
+      mapLines("Node-Selectors", spec.nodeSelector as Record<string, string> | undefined);
+      const tol = ((spec.tolerations as Spec[]) ?? []).map((t) => `${t.key ?? ""}${t.operator === "Exists" ? "" : t.value !== undefined ? "=" + t.value : ""}${t.effect ? ":" + t.effect : ""}${t.operator === "Exists" && !t.key ? " op=Exists" : t.operator === "Exists" ? " op=Exists" : ""}`);
+      lines.push(`${"Tolerations:".padEnd(18)}${tol.length ? tol.join("\n" + " ".repeat(18)) : "<none>"}`);
+      break;
+    }
+    case "Deployment": {
+      const st = ((o as Spec).status ?? {}) as Spec;
+      kv("CreationTimestamp", o.metadata.creationTimestamp);
+      mapLines("Labels", o.metadata.labels);
+      mapLines("Annotations", o.metadata.annotations);
+      kv("Selector", selectorStr(spec.selector as Spec));
+      kv("Replicas", `${spec.replicas ?? 1} desired | ${st.updatedReplicas ?? 0} updated | ${st.replicas ?? 0} total | ${st.availableReplicas ?? 0} available | ${st.unavailableReplicas ?? 0} unavailable`);
+      const strat = (spec.strategy ?? {}) as Spec;
+      kv("StrategyType", strat.type ?? "RollingUpdate");
+      kv("MinReadySeconds", spec.minReadySeconds ?? 0);
+      if ((strat.type ?? "RollingUpdate") === "RollingUpdate") {
+        const ru = (strat.rollingUpdate ?? {}) as Spec;
+        kv("RollingUpdateStrategy", `${ru.maxUnavailable ?? "25%"} max unavailable, ${ru.maxSurge ?? "25%"} max surge`);
+      }
+      const tmpl = (spec.template ?? {}) as Spec;
+      lines.push("Pod Template:", `  Labels:  ${Object.entries((((tmpl.metadata as Spec | undefined)?.labels) as Record<string, string> | undefined) ?? {}).map(([k, v]) => `${k}=${v}`).join(",")}`, "  Containers:");
+      for (const c of (((tmpl.spec as Spec | undefined)?.containers as Spec[]) ?? [])) lines.push(`   ${c.name}:`, `    Image:      ${c.image}`, `    Port:       ${((c.ports as Spec[]) ?? []).map((p) => `${p.containerPort}/${p.protocol ?? "TCP"}`).join(", ") || "<none>"}`);
+      lines.push("Conditions:", "  Type           Status  Reason", "  ----           ------  ------", ...(((st.conditions as Spec[]) ?? []).map((c) => `  ${String(c.type).padEnd(15)}${String(c.status).padEnd(8)}${c.reason ?? ""}`)));
       break;
     }
     case "NetworkPolicy": {
@@ -600,7 +878,18 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
       kv("Taints", taints || "<none>");
       kv("Ready", nodeStatus(ctx, o) === "Ready" ? "True" : "False (KubeletNotReady)");
       const ni = ((((o as Spec).status as Spec) ?? {}).nodeInfo ?? {}) as Spec;
+      const alloc = nodeAllocatable(o);
+      const used = nodeRequested(ctx.rt.cluster, o.metadata.name);
+      lines.push("Allocatable:", `  cpu:                ${alloc.cpu}`, `  memory:             ${Math.round(alloc.memory / 1024 ** 2)}Mi`, `  pods:               ${alloc.pods}`);
       lines.push("System Info:", `  Kernel Version:             ${ni.kernelVersion}`, `  OS Image:                   ${ni.osImage}`, `  Container Runtime Version:  ${ni.containerRuntimeVersion}`, `  Kubelet Version:            ${ni.kubeletVersion}`);
+      const podsHere = ctx.rt.cluster.list("Pod", null).filter((p) => (p.spec as Spec | undefined)?.nodeName === o.metadata.name);
+      lines.push(`Non-terminated Pods:          (${podsHere.length} in total)`, "  Namespace                   Name                                CPU Requests  Memory Requests", "  ---------                   ----                                ------------  ---------------");
+      for (const p of podsHere) {
+        const r = podRequests((p.spec ?? {}) as Spec);
+        lines.push(`  ${String(p.metadata.namespace).padEnd(28)}${p.metadata.name.padEnd(36)}${(r.cpu ? Math.round(r.cpu * 1000) + "m" : "0").padEnd(14)}${r.memory ? Math.round(r.memory / 1024 ** 2) + "Mi" : "0"}`);
+      }
+      const pct = (x: number, y: number) => (y ? Math.round((x / y) * 100) : 0);
+      lines.push("Allocated resources:", "  Resource           Requests", "  --------           --------", `  cpu                ${Math.round(used.cpu * 1000)}m (${pct(used.cpu, alloc.cpu)}%)`, `  memory             ${Math.round(used.memory / 1024 ** 2)}Mi (${pct(used.memory, alloc.memory)}%)`);
       break;
     }
     default: {
@@ -619,7 +908,7 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
   else {
     const w = Math.max(11, ...events.map((e) => e.reason.length + 2));
     lines.push(`  Type     ${"Reason".padEnd(w)}Age   From               Message`, `  ----     ${"------".padEnd(w)}----  ----               -------`);
-    for (const e of events) lines.push(`  ${e.type.padEnd(9)}${e.reason.padEnd(w)}${age(new Date(e.at).toISOString(), ctx.rt.clock()).padEnd(6)}${(o.kind === "Pod" ? "kubelet" : "controller").padEnd(19)}${e.message}`);
+    for (const e of events) lines.push(`  ${e.type.padEnd(9)}${e.reason.padEnd(w)}${age(new Date(e.at).toISOString(), ctx.rt.clock()).padEnd(6)}${eventSource(e.reason, o.kind).padEnd(19)}${e.message}`);
   }
   return lines.join("\n") + "\n";
 }
@@ -656,6 +945,15 @@ function kDescribe(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 function loadFiles(ctx: CmdCtx, a: ParsedArgs): K8sObject[] | string {
   const files = a.multi.f ?? [];
   const objs: K8sObject[] = [];
+  if (a.flags.k) {
+    if (files.length) return "error: only one of -f or -k can be specified";
+    try {
+      return kustomizeBuild(ctx.rt.vfs, abs(ctx, String(a.flags.k)));
+    } catch (e) {
+      if (e instanceof KustomizeError) return `error: ${e.message}`;
+      throw e;
+    }
+  }
   for (const f of files) {
     let text: string;
     if (f === "-") text = ctx.stdin;
@@ -753,7 +1051,7 @@ function deleteObjects(ctx: CmdCtx, a: ParsedArgs): CmdResult {
       if (!a.flags["ignore-not-found"]) err += (e as Error).message + "\n";
     }
   };
-  if (a.flags.f) {
+  if (a.flags.f || a.flags.k) {
     const objs = loadFiles(ctx, a);
     if (typeof objs === "string") return fail(objs);
     for (const o of objs) {
@@ -887,7 +1185,7 @@ function roleRules(a: ParsedArgs): Spec[] | string {
 }
 
 function kCreate(ctx: CmdCtx, a: ParsedArgs): CmdResult {
-  if (a.flags.f) return applyObjects(ctx, a, "create");
+  if (a.flags.f || a.flags.k) return applyObjects(ctx, a, "create");
   const [what, ...rest] = a.positional;
   const ns = nsOf(a);
   const meta = (name: string, namespaced = true) => (namespaced ? { name, namespace: ns } : { name });
@@ -1007,6 +1305,62 @@ function kCreate(ctx: CmdCtx, a: ParsedArgs): CmdResult {
       if (!name) return fail("error: exactly one NAME is required, got 0");
       const typeMap: Record<string, string> = { clusterip: "ClusterIP", nodeport: "NodePort", loadbalancer: "LoadBalancer" };
       return emit(ctx, a, { apiVersion: "v1", kind: "Service", metadata: { ...meta(name), labels: { app: name } }, spec: { type: typeMap[type] ?? "ClusterIP", selector: { app: name }, clusterIP: `10.96.${Math.floor(Math.random() * 200) + 10}.${Math.floor(Math.random() * 200) + 10}`, ports: [{ name: `${port}-${target ?? port}`, port: Number(port), protocol: "TCP", targetPort: Number(target ?? port) }] } });
+    }
+    case "job": {
+      const name = rest[0];
+      if (!name) return fail("error: exactly one NAME is required, got 0");
+      const from = a.flags.from as string | undefined;
+      if (from) {
+        const [t, n] = from.split("/");
+        if (!/^(cronjob|cronjobs|cj)$/.test(t ?? "") || !n) return fail(`error: from must be an existing cronjob: ${from}`);
+        const cj = ctx.rt.cluster.get("CronJob", n, ns);
+        if (!cj) return fail(`error: failed to retrieve cronjob: cronjobs.batch "${n}" not found`);
+        return emit(ctx, a, jobFromCronJob(cj, name, true));
+      }
+      const image = a.flags.image as string | undefined;
+      if (!image) return fail("error: required flag(s) \"image\" not set");
+      const container: Spec = { image, name, resources: {}, ...(a.rest.length ? { command: a.rest } : {}) };
+      return emit(ctx, a, { apiVersion: "batch/v1", kind: "Job", metadata: meta(name), spec: { template: { metadata: {}, spec: { containers: [container], restartPolicy: "Never" } } } });
+    }
+    case "cronjob":
+    case "cj": {
+      const name = rest[0];
+      if (!name) return fail("error: exactly one NAME is required, got 0");
+      const image = a.flags.image as string | undefined;
+      const schedule = a.flags.schedule as string | undefined;
+      if (!image) return fail("error: required flag(s) \"image\" not set");
+      if (!schedule) return fail("error: required flag(s) \"schedule\" not set");
+      if (!validCron(schedule)) return fail(`The CronJob "${name}" is invalid: spec.schedule: Invalid value: "${schedule}": unparseable cron expression`);
+      const container: Spec = { image, name, resources: {}, ...(a.rest.length ? { command: a.rest } : {}) };
+      return emit(ctx, a, { apiVersion: "batch/v1", kind: "CronJob", metadata: meta(name), spec: { schedule, jobTemplate: { metadata: { name }, spec: { template: { metadata: {}, spec: { containers: [container], restartPolicy: (a.flags.restart as string) || "OnFailure" } } } } } });
+    }
+    case "poddisruptionbudget":
+    case "pdb": {
+      const name = rest[0];
+      if (!name) return fail("error: exactly one NAME is required, got 0");
+      const sel = a.flags.l as string | undefined;
+      if (!sel) return fail("error: a selector must be specified");
+      const min = (a.flags["min-available"] as string | undefined);
+      const max = (a.flags["max-unavailable"] as string | undefined);
+      const num = (v: string) => (/^\d+$/.test(v) ? Number(v) : v);
+      return emit(ctx, a, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: meta(name), spec: { selector: { matchLabels: parseLabels(sel) }, ...(min !== undefined ? { minAvailable: num(min) } : {}), ...(max !== undefined ? { maxUnavailable: num(max) } : {}) } });
+    }
+    case "priorityclass":
+    case "pc": {
+      const name = rest[0];
+      if (!name) return fail("error: exactly one NAME is required, got 0");
+      return emit(ctx, a, { apiVersion: "scheduling.k8s.io/v1", kind: "PriorityClass", metadata: { name }, value: Number(a.flags.value ?? 0), globalDefault: !!a.flags["global-default"], description: String(a.flags.description ?? ""), preemptionPolicy: String(a.flags["preemption-policy"] ?? "PreemptLowerPriority") });
+    }
+    case "quota":
+    case "resourcequota": {
+      const name = rest[0];
+      if (!name) return fail("error: exactly one NAME is required, got 0");
+      const hard: Record<string, string> = {};
+      for (const kv of String(a.flags.hard ?? "").split(",").filter(Boolean)) {
+        const [k, v] = kv.split("=");
+        hard[k] = v;
+      }
+      return emit(ctx, a, { apiVersion: "v1", kind: "ResourceQuota", metadata: meta(name), spec: { hard } });
     }
     case "token": {
       const sa = rest[0];
@@ -1161,7 +1515,9 @@ function kPatch(ctx: CmdCtx, a: ParsedArgs): CmdResult {
         else cur.splice(Number(last), 0, op.value);
       } else (cur as Record<string, unknown>)[last] = op.value;
     }
-  } else next = deepMerge(o, patch);
+  } else if (a.flags.type === "merge") next = deepMerge(o, patch);
+  // The default `strategic` type merges named lists (containers, env, volumes...) by name.
+  else next = strategicMerge(o, patch) as K8sObject;
   try {
     const res = ctx.rt.cluster.update(next);
     return ok(`${qualified(info)}/${names[0]} ${res.action === "unchanged" ? "patched (no change)" : "patched"}\n`);
@@ -1605,20 +1961,70 @@ const C_NOTE = "\x1b[33mnote:\x1b[0m ";
 
 function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const ns = nsOf(a);
-  const pod = findPod(ctx, a.positional[0] ?? "", ns);
-  if (!pod) return fail(`error: pods "${a.positional[0] ?? ""}" not found`);
+  let token = a.positional[0] ?? "";
+  let pod: K8sObject | undefined;
+  const slash = token.match(/^(deployment|deploy|deployments|job|jobs|daemonset|ds|statefulset|sts)\/(.+)$/);
+  if (slash) {
+    const info = resolveKind(slash[1])!;
+    const owner = ctx.rt.cluster.get(info.kind, slash[2], ns);
+    if (!owner) return fail(notFound(info, slash[2]));
+    pod = ctx.rt.cluster.list("Pod", ns).find((p) => p.metadata.ownerReferences?.some((r) => r.kind === info.kind && r.name === slash[2]));
+    if (!pod) return fail(`error: timed out waiting for the condition`);
+    token = pod.metadata.name;
+  } else if (a.flags.l) {
+    const pods = ctx.rt.cluster.list("Pod", ns).filter((p) => matchesSelector(p.metadata.labels, parseSelectorString(String(a.flags.l))));
+    if (!pods.length) return { stderr: `No resources found in ${ns} namespace.\n` };
+    return ok(pods.map((p) => kLogs(ctx, { ...a, flags: { ...a.flags, l: false }, positional: [p.metadata.name] }).stdout ?? "").join(""));
+  } else pod = findPod(ctx, token, ns);
+  if (!pod) return fail(`error: pods "${token}" not found`);
   const custom = pod.metadata.annotations?.["cks.lab/logs"];
   if (custom) return ok(custom.endsWith("\n") ? custom : custom + "\n");
-  const image = String((((pod.spec as Spec).containers as Spec[])?.[0]?.image) ?? "");
-  if (podStatus(pod) === "CrashLoopBackOff") {
-    const w = ((((pod as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined)?.[0]?.state as Spec | undefined)?.waiting as Spec | undefined;
-    const msg = String(w?.message ?? "");
-    if (msg.startsWith("nginx:")) return ok(`/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 ${msg.replace(/^nginx: \[emerg\] /, "[emerg] 1#1: ")}\n${msg}\n`);
+  const spec = pod.spec as Spec;
+  const containers = (spec.containers as Spec[]) ?? [];
+  const inits = (spec.initContainers as Spec[]) ?? [];
+  const cname = a.flags.c as string | undefined;
+  const container = cname ? [...containers, ...inits].find((c) => c.name === cname) : containers.find((c) => c.name === pod!.metadata.annotations?.["kubectl.kubernetes.io/default-container"]) ?? containers[0];
+  if (!container) return fail(`error: container ${cname} is not valid for pod ${pod.metadata.name}`);
+  const st = ((pod as Spec).status ?? {}) as Spec;
+  const statuses = [...(((st.containerStatuses as Spec[]) ?? [])), ...(((st.initContainerStatuses as Spec[]) ?? []))];
+  const cs = statuses.find((x) => x.name === container.name) ?? {};
+  const state = (cs.state ?? {}) as Spec;
+  const last = (cs.lastState ?? {}) as Spec;
+  const env: Record<string, string> = {};
+  for (const e of (container.env as Spec[]) ?? []) if (e.value !== undefined) env[String(e.name)] = String(e.value);
+  const image = String(container.image ?? "");
+  const scripted = containerScript(container);
+  const scriptLogs = scripted ? scriptOutput(container, env) : "";
+  const waiting = (state.waiting as Spec | undefined)?.reason as string | undefined;
+  if (a.flags.previous || a.flags.p) {
+    if (!last.terminated) return fail(`Error from server (BadRequest): previous terminated container "${container.name}" in pod "${pod.metadata.name}" not found`);
+    return ok(scriptLogs + (((last.terminated as Spec).message as string | undefined) ? `${(last.terminated as Spec).message}\n` : ""));
   }
-  if (podStatus(pod) !== "Running") return fail(`Error from server (BadRequest): container "${(((pod.spec as Spec).containers as Spec[])?.[0]?.name) ?? ""}" in pod "${pod.metadata.name}" is waiting to start: ${podStatus(pod)}`);
-  if (/nginx/.test(image)) return ok("/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 [notice] 1#1: nginx/1.27.2\n2026/01/15 09:00:01 [notice] 1#1: start worker processes\n");
-  if (/coredns/.test(image)) return ok(".:53\n[INFO] plugin/reload: Running configuration SHA512 = 591cf328cccc12bc490481273e738df59329c62c0b729d94e8b61db9961c2fa5\nCoreDNS-1.11.3\nlinux/amd64, go1.21.11, a6338e9\n");
-  return ok(`Started ${pod.metadata.name}\n`);
+  if (waiting === "CrashLoopBackOff") {
+    const msg = String(((state.waiting as Spec).message as string | undefined) ?? "");
+    if (msg.startsWith("nginx:")) return ok(`/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 ${msg.replace(/^nginx: \[emerg\] /, "[emerg] 1#1: ")}\n${msg}\n`);
+    const lt = last.terminated as Spec | undefined;
+    if (lt?.reason === "StartError") return ok("");
+    return ok(scriptLogs + (lt?.message ? `${lt.message}\n` : ""));
+  }
+  if (state.terminated) {
+    const t = state.terminated as Spec;
+    if (t.reason === "StartError") return ok("");
+    return ok(scriptLogs + (t.message ? `${t.message}\n` : ""));
+  }
+  if (waiting) return fail(`Error from server (BadRequest): container "${container.name}" in pod "${pod.metadata.name}" is waiting to start: ${waiting === "PodInitializing" ? "PodInitializing" : waiting === "ContainerCreating" ? "ContainerCreating" : `trying and failing to pull image`}`);
+  if (!state.running && podStatus(pod) !== "Running") return fail(`Error from server (BadRequest): container "${container.name}" in pod "${pod.metadata.name}" is waiting to start: ${podStatus(pod)}`);
+  let out: string;
+  if (scripted) out = scriptLogs;
+  else if (/nginx/.test(image)) out = "/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 [notice] 1#1: nginx/1.27.2\n2026/01/15 09:00:01 [notice] 1#1: start worker processes\n";
+  else if (/coredns/.test(image)) out = ".:53\n[INFO] plugin/reload: Running configuration SHA512 = 591cf328cccc12bc490481273e738df59329c62c0b729d94e8b61db9961c2fa5\nCoreDNS-1.11.3\nlinux/amd64, go1.21.11, a6338e9\n";
+  else out = `Started ${pod.metadata.name}\n`;
+  const tail = a.flags.tail !== undefined ? Number(a.flags.tail) : -1;
+  if (tail >= 0) {
+    const ls = out.split("\n").filter((l, i, arr) => !(i === arr.length - 1 && l === ""));
+    out = ls.slice(Math.max(0, ls.length - tail)).join("\n") + (tail > 0 && ls.length ? "\n" : "");
+  }
+  return ok(out);
 }
 
 function kEdit(ctx: CmdCtx, a: ParsedArgs): CmdResult {
@@ -1653,6 +2059,7 @@ function kScale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const [what, target, ...pairs] = a.positional;
   if (what === "serviceaccount" || what === "sa") return kSetServiceAccount(ctx, a);
+  if (what === "resources" || what === "env") return kSetContainers(ctx, a, what);
   if (what !== "image") return fail(`error: unknown command "${what}" for "kubectl set"`);
   const [t, n] = (target ?? "").split("/");
   const info = resolveKind(t);
@@ -1669,6 +2076,70 @@ function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   }
   ctx.rt.cluster.update(c);
   return ok(`${qualified(info)}/${n} image updated\n`);
+}
+
+function podTemplateContainers(o: K8sObject): Spec[] | undefined {
+  if (o.kind === "Pod") return (o.spec as Spec).containers as Spec[];
+  if (o.kind === "CronJob") return ((((((o.spec as Spec).jobTemplate as Spec)?.spec as Spec)?.template as Spec)?.spec as Spec)?.containers as Spec[]);
+  return ((((o.spec as Spec)?.template as Spec | undefined)?.spec as Spec | undefined)?.containers as Spec[] | undefined);
+}
+
+/** `kubectl set resources` and `kubectl set env` on a workload's containers. */
+function kSetContainers(ctx: CmdCtx, a: ParsedArgs, what: "resources" | "env"): CmdResult {
+  const args = a.positional.slice(1);
+  let kindTok: string;
+  let name: string;
+  let pairs: string[];
+  if (args[0]?.includes("/")) [kindTok, name] = args[0].split("/"), (pairs = args.slice(1));
+  else [kindTok, name] = args, (pairs = args.slice(2));
+  const info = resolveKind(kindTok ?? "");
+  if (!info || !name) return fail(`error: you must specify the type of resource to update and a name, e.g. kubectl set ${what} deployment/web`);
+  const o = ctx.rt.cluster.get(info.kind, name, nsOf(a));
+  if (!o) return fail(notFound(info, name));
+  const c = clone(o);
+  const containers = podTemplateContainers(c);
+  if (!containers) return fail(`error: ${info.plural} "${name}" has no pod template`);
+  const which = (a.flags.c as string | undefined) ?? "*";
+  const targets = containers.filter((x) => which === "*" || x.name === which);
+  if (!targets.length) return fail(`error: unable to find container named ${which}`);
+  const parse = (v: string | undefined) => Object.fromEntries((v ?? "").split(",").filter(Boolean).map((kv) => kv.split("=") as [string, string]));
+  if (what === "resources") {
+    const limits = parse(a.flags.limits as string | undefined);
+    const requests = parse(a.flags.requests as string | undefined);
+    if (!Object.keys(limits).length && !Object.keys(requests).length) return fail("error: you must specify an update to requests or limits (in the form of --requests/--limits)");
+    for (const t of targets) {
+      const r = ((t.resources ??= {}) as Spec);
+      if (Object.keys(limits).length) r.limits = { ...((r.limits as Spec | undefined) ?? {}), ...limits };
+      if (Object.keys(requests).length) r.requests = { ...((r.requests as Spec | undefined) ?? {}), ...requests };
+    }
+  } else {
+    const fromRef = a.flags.from as string | undefined;
+    const sets: Spec[] = [];
+    const removes: string[] = [];
+    for (const p of [...pairs, ...(a.multi.env ?? [])]) {
+      if (p.endsWith("-") && !p.includes("=")) removes.push(p.slice(0, -1));
+      else if (p.includes("=")) sets.push({ name: p.split("=")[0], value: p.split("=").slice(1).join("=") });
+    }
+    let envFrom: Spec | undefined;
+    if (fromRef) {
+      const [t, n] = fromRef.split("/");
+      const kind = /^(secret|secrets)$/.test(t) ? "Secret" : /^(configmap|configmaps|cm)$/.test(t) ? "ConfigMap" : undefined;
+      if (!kind || !n) return fail(`error: from must be a configmap or secret: ${fromRef}`);
+      if (!ctx.rt.cluster.get(kind, n, nsOf(a))) return fail(`Error from server (NotFound): ${kind === "Secret" ? "secrets" : "configmaps"} "${n}" not found`);
+      envFrom = kind === "Secret" ? { secretRef: { name: n } } : { configMapRef: { name: n } };
+    }
+    if (!sets.length && !removes.length && !envFrom) return fail("error: at least one environment variable must be provided");
+    for (const t of targets) {
+      let env = ((t.env as Spec[] | undefined) ?? []).filter((e) => !removes.includes(String(e.name)));
+      for (const e of sets) env = [...env.filter((x) => x.name !== e.name), e];
+      if (env.length) t.env = env;
+      else delete t.env;
+      if (envFrom) t.envFrom = [...((t.envFrom as Spec[] | undefined) ?? []), envFrom];
+    }
+  }
+  if (info.kind === "Pod" && what === "env") return fail(`The Pod "${name}" is invalid: spec: Forbidden: pod updates may not change fields other than \`spec.containers[*].image\``);
+  ctx.rt.cluster.update(c);
+  return ok(`${qualified(info)}/${name} ${what === "resources" ? "resource requirements updated" : "env updated"}\n`);
 }
 
 function kSetServiceAccount(ctx: CmdCtx, a: ParsedArgs): CmdResult {
@@ -1708,9 +2179,201 @@ function kRollout(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     ctx.rt.cluster.update(c);
     return ok(`${qualified(info)}/${n} restarted\n`);
   }
-  if (sub === "status") return ok(`${info.singular} "${n}" successfully rolled out\n`);
-  if (sub === "history") return ok(`${qualified(info)}/${n} \nREVISION  CHANGE-CAUSE\n1         <none>\n`);
+  if (sub === "status") {
+    if (info.kind !== "Deployment") return ok(`${info.kind === "DaemonSet" ? "daemon set" : "partitioned roll out complete"} "${n}" successfully rolled out\n`);
+    const spec = o.spec as Spec;
+    const st = ((o as Spec).status ?? {}) as Spec;
+    const want = Number(spec.replicas ?? 1);
+    if (spec.paused) return fail(`Waiting for deployment "${n}" rollout to finish: 0 out of ${want} new replicas have been updated...\nerror: deployment "${n}" is paused; resume it to continue the rollout`);
+    const stuck = ((st.conditions as Spec[]) ?? []).some((c) => c.reason === "ProgressDeadlineExceeded");
+    const updated = Number(st.updatedReplicas ?? 0);
+    const avail = Number(st.availableReplicas ?? 0);
+    if (updated >= want && avail >= want && Number(st.replicas ?? 0) <= want) return ok(`deployment "${n}" successfully rolled out\n`);
+    const wait = updated < want ? `Waiting for deployment "${n}" rollout to finish: ${updated} out of ${want} new replicas have been updated...` : Number(st.replicas ?? 0) > want ? `Waiting for deployment "${n}" rollout to finish: ${Number(st.replicas) - updated} old replicas are pending termination...` : `Waiting for deployment "${n}" rollout to finish: ${avail} of ${want} updated replicas are available...`;
+    return fail(`${wait}\n${stuck ? `error: deployment "${n}" exceeded its progress deadline` : `error: timed out waiting for the condition`}`);
+  }
+  if (info.kind !== "Deployment") {
+    if (sub === "history") return ok(`${qualified(info)}/${n} \nREVISION  CHANGE-CAUSE\n1         <none>\n`);
+    return fail(`error: ${sub} is not supported for ${info.plural} in the simulator`);
+  }
+  const revs = revisions(ctx.rt.cluster, o);
+  if (!revs.length) revs.push({ revision: Number(o.metadata.annotations?.["deployment.kubernetes.io/revision"] ?? 1), template: clone((o.spec as Spec).template as Spec), changeCause: o.metadata.annotations?.["kubernetes.io/change-cause"] });
+  if (sub === "history") {
+    const want = a.flags.revision as string | undefined;
+    if (want) {
+      const r = revs.find((x) => String(x.revision) === want);
+      if (!r) return fail(`error: unable to find the specified revision`);
+      return ok(`${qualified(info)}/${n} with revision #${want}\nPod Template:\n${toYaml(r.template).trimEnd().split("\n").map((l) => "  " + l).join("\n")}\n`);
+    }
+    return ok(`${qualified(info)}/${n} \n${table([["REVISION", "CHANGE-CAUSE"], ...[...revs].sort((x, y) => x.revision - y.revision).map((r) => [String(r.revision), r.changeCause ?? "<none>"])])}\n`);
+  }
+  if (sub === "undo") {
+    const to = a.flags["to-revision"] as string | undefined;
+    const current = revs[revs.length - 1];
+    let target;
+    if (to && to !== "0") {
+      target = revs.find((r) => String(r.revision) === to);
+      if (!target) return fail(`error: unable to find specified revision ${to} in history`);
+    } else {
+      const sorted = [...revs].sort((x, y) => y.revision - x.revision);
+      target = sorted.find((r) => r !== current);
+      if (!target) return fail(`error: no rollout history found for deployment "${n}"`);
+    }
+    if (target === current) return ok(`${qualified(info)}/${n} skipped rollback (current template already matches revision ${target.revision})\n`);
+    const c = clone(o);
+    (c.spec as Spec).template = clone(target.template);
+    const ann = { ...(c.metadata.annotations ?? {}) };
+    if (target.changeCause !== undefined) ann["kubernetes.io/change-cause"] = target.changeCause;
+    else delete ann["kubernetes.io/change-cause"];
+    c.metadata.annotations = ann;
+    ctx.rt.cluster.update(c);
+    return ok(`${qualified(info)}/${n} rolled back\n`);
+  }
+  if (sub === "pause" || sub === "resume") {
+    const paused = !!(o.spec as Spec).paused;
+    if ((sub === "pause") === paused) return fail(`error: deployments.apps "${n}" is ${paused ? "already paused" : "not paused"}`);
+    const c = clone(o);
+    if (sub === "pause") (c.spec as Spec).paused = true;
+    else delete (c.spec as Spec).paused;
+    ctx.rt.cluster.update(c);
+    return ok(`${qualified(info)}/${n} ${sub === "pause" ? "paused" : "resumed"}\n`);
+  }
   return fail(`error: unknown command "${sub}" for "kubectl rollout"`);
+}
+
+function kAutoscale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const targets = parseTargets(a.positional);
+  if (typeof targets === "string") return fail(targets);
+  const { info, names } = targets[0];
+  const name = names[0];
+  if (!name) return fail("error: you must specify a resource and a name");
+  if (!["Deployment", "StatefulSet", "ReplicaSet"].includes(info.kind)) return fail(`error: cannot autoscale a ${info.kind}: ${info.plural} "${name}" not scalable`);
+  const ns = nsOf(a);
+  const target = ctx.rt.cluster.get(info.kind, name, ns);
+  if (!target) return fail(notFound(info, name));
+  if (!a.flags.max) return fail("error: --max=MAXPODS is required and must be at least 1, max: 0");
+  const min = a.flags.min !== undefined ? Number(a.flags.min) : undefined;
+  const max = Number(a.flags.max);
+  if (min !== undefined && min > max) return fail(`error: --max=MAXPODS must be larger or equal to --min=MINPODS, max: ${max}, min: ${min}`);
+  const hpa: K8sObject = {
+    apiVersion: "autoscaling/v2",
+    kind: "HorizontalPodAutoscaler",
+    metadata: { name: (a.flags.name as string) || name, namespace: ns },
+    spec: {
+      scaleTargetRef: { apiVersion: "apps/v1", kind: info.kind, name },
+      ...(min !== undefined ? { minReplicas: min } : {}),
+      maxReplicas: max,
+      ...(a.flags["cpu-percent"] !== undefined ? { metrics: [{ type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: Number(a.flags["cpu-percent"]) } } }] } : {}),
+    },
+  };
+  const res = emit(ctx, a, hpa);
+  if (res.stdout) res.stdout = res.stdout.replace(/^horizontalpodautoscaler\.autoscaling\/\S+ created/, `${qualified(info)}/${name} autoscaled`);
+  return res;
+}
+
+function fmtCpu(cores: number): string {
+  return `${Math.max(1, Math.round(cores * 1000))}m`;
+}
+
+function fmtMem(bytes: number): string {
+  return `${Math.max(1, Math.round(bytes / 1024 ** 2))}Mi`;
+}
+
+function kTop(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const what = a.positional[0];
+  if (!metricsAvailable(ctx.rt.cluster)) return fail("error: Metrics API not available");
+  if (what === "node" || what === "nodes" || what === "no") {
+    let list = topNodes(ctx.rt.cluster);
+    if (a.positional[1]) list = list.filter((x) => x.node.metadata.name === a.positional[1]);
+    if (a.flags["sort-by"] === "cpu") list.sort((x, y) => y.cpu - x.cpu);
+    if (a.flags["sort-by"] === "memory") list.sort((x, y) => y.memory - x.memory);
+    const r = [["NAME", "CPU(cores)", "CPU(%)", "MEMORY(bytes)", "MEMORY(%)"], ...list.map((x) => {
+      const al = nodeAllocatable(x.node);
+      return [x.node.metadata.name, fmtCpu(x.cpu), `${Math.round((x.cpu / al.cpu) * 100)}%`, fmtMem(x.memory), `${Math.round((x.memory / al.memory) * 100)}%`];
+    })];
+    return ok(table(a.flags["no-headers"] ? r.slice(1) : r));
+  }
+  if (what === "pod" || what === "pods" || what === "po") {
+    const allNs = !!a.flags.A;
+    const ns = nsOf(a);
+    let list = topPods(ctx.rt.cluster, allNs ? null : ns);
+    if (a.positional[1]) {
+      list = list.filter((x) => x.pod.metadata.name === a.positional[1]);
+      if (!list.length) return fail(`Error from server (NotFound): podmetrics.metrics.k8s.io "${ns}/${a.positional[1]}" not found`);
+    }
+    if (a.flags.l) list = list.filter((x) => matchesSelector(x.pod.metadata.labels, parseSelectorString(String(a.flags.l))));
+    if (a.flags["sort-by"] === "cpu") list.sort((x, y) => y.cpu - x.cpu);
+    else if (a.flags["sort-by"] === "memory") list.sort((x, y) => y.memory - x.memory);
+    else list.sort((x, y) => x.pod.metadata.name.localeCompare(y.pod.metadata.name));
+    if (!list.length) return { stderr: `No resources found in ${ns} namespace.\n` };
+    let r: string[][];
+    if (a.flags.containers) {
+      r = [[...(allNs ? ["NAMESPACE"] : []), "POD", "NAME", "CPU(cores)", "MEMORY(bytes)"], ...list.flatMap((x) => {
+        const cs = ((x.pod.spec as Spec).containers as Spec[]) ?? [];
+        return cs.map((c, i) => [...(allNs ? [String(x.pod.metadata.namespace)] : []), x.pod.metadata.name, String(c.name), fmtCpu(i === 0 ? x.cpu : 0.001), fmtMem(i === 0 ? x.memory : 1024 ** 2)]);
+      })];
+    } else r = [[...(allNs ? ["NAMESPACE"] : []), "NAME", "CPU(cores)", "MEMORY(bytes)"], ...list.map((x) => [...(allNs ? [String(x.pod.metadata.namespace)] : []), x.pod.metadata.name, fmtCpu(x.cpu), fmtMem(x.memory)])];
+    let out = table(a.flags["no-headers"] ? r.slice(1) : r);
+    if (a.flags.sum) out += `${" ".repeat(10)}________\n${fmtCpu(list.reduce((n, x) => n + x.cpu, 0))} ${fmtMem(list.reduce((n, x) => n + x.memory, 0))}\n`;
+    return ok(out);
+  }
+  return fail(`error: unknown command "${what ?? ""}" for "kubectl top"\nAvailable Commands:\n  node\n  pod`);
+}
+
+function kTaint(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const [kindTok, ...rest] = a.positional;
+  if (!kindTok) return fail("error: at least one taint update is required");
+  let nodeName: string | undefined;
+  let specs: string[];
+  if (kindTok.includes("/")) [, nodeName] = kindTok.split("/"), (specs = rest);
+  else if (/^(node|nodes|no)$/.test(kindTok)) [nodeName, ...specs] = rest;
+  else return fail(`error: invalid resource type ${kindTok}, only node types are supported`);
+  const nodes = nodeName === undefined && a.flags.l ? ctx.rt.cluster.list("Node").filter((n) => matchesSelector(n.metadata.labels, parseSelectorString(String(a.flags.l)))) : [ctx.rt.cluster.get("Node", nodeName ?? "")].filter(Boolean) as K8sObject[];
+  if (a.flags.all) nodes.splice(0, nodes.length, ...ctx.rt.cluster.list("Node"));
+  if (!nodes.length) return fail(`Error from server (NotFound): nodes "${nodeName ?? ""}" not found`);
+  if (!specs.length) return fail("error: at least one taint update is required");
+  const parsed = specs.map(parseTaintArg);
+  const bad = parsed.find((x) => x.error);
+  if (bad) return fail(bad.error!);
+  let out = "";
+  for (const node of nodes) {
+    const c = clone(node);
+    const spec = ((c.spec ??= {}) as Spec);
+    let taints = ((spec.taints as Spec[]) ?? []).map((t) => ({ ...t }));
+    let changed = false;
+    for (const p of parsed) {
+      if (p.remove) {
+        const before = taints.length;
+        taints = taints.filter((t) => !(t.key === p.remove!.key && (!p.remove!.effect || t.effect === p.remove!.effect)));
+        if (taints.length === before) return fail(`error: taint "${p.remove.key}${p.remove.effect ? ":" + p.remove.effect : ""}" not found`);
+        changed = true;
+      } else if (p.taint) {
+        const existing = taints.find((t) => t.key === p.taint!.key && t.effect === p.taint!.effect);
+        if (existing && existing.value === p.taint.value) {
+          if (!a.flags.overwrite) return fail(`error: node ${node.metadata.name} already has ${p.taint.key} taint(s) with same effect(s) and --overwrite is false`);
+        }
+        if (existing && !a.flags.overwrite) return fail(`error: node ${node.metadata.name} already has ${p.taint.key} taint(s) with same effect(s) and --overwrite is false`);
+        taints = taints.filter((t) => t !== existing);
+        taints.push({ key: p.taint.key, ...(p.taint.value !== undefined && p.taint.value !== "" ? { value: p.taint.value } : {}), effect: p.taint.effect });
+        changed = true;
+      }
+    }
+    if (taints.length) spec.taints = taints;
+    else delete spec.taints;
+    ctx.rt.cluster.update(c);
+    out += `node/${node.metadata.name} ${changed ? (parsed.every((x) => x.remove) ? "untainted" : "tainted") : "modified"}\n`;
+  }
+  return ok(out);
+}
+
+function kKustomize(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const dir = a.positional[0] ?? ".";
+  try {
+    return ok(kustomizeYaml(kustomizeBuild(ctx.rt.vfs, abs(ctx, dir))));
+  } catch (e) {
+    if (e instanceof KustomizeError) return fail(`error: ${e.message}`);
+    throw e;
+  }
 }
 
 /** The kube-controller-manager signer: issues a client certificate from the CSR's PKCS#10 request. */
@@ -1838,6 +2501,7 @@ function kCordon(ctx: CmdCtx, a: ParsedArgs, sub: "cordon" | "uncordon" | "drain
   const was = !!spec.unschedulable;
   if (sub === "uncordon") {
     delete spec.unschedulable;
+    ctx.rt.cluster.reconcile();
     return ok(`node/${name} ${was ? "uncordoned" : "already uncordoned"}\n`);
   }
   const pods = ctx.rt.cluster.list("Pod", null).filter((p) => (p.spec as Spec).nodeName === name && !p.metadata.annotations?.["kubernetes.io/config.mirror"]);
@@ -1850,8 +2514,19 @@ function kCordon(ctx: CmdCtx, a: ParsedArgs, sub: "cordon" | "uncordon" | "drain
   let out = `node/${name} ${was ? "already cordoned" : "cordoned"}\n`;
   if (sub === "drain") {
     if (dsPods.length) out += `Warning: ignoring DaemonSet-managed Pods: ${dsPods.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}\n`;
-    const evict = pods.filter((p) => !dsPods.includes(p) && p.metadata.namespace !== "kube-system");
+    const evict = pods.filter((p) => !dsPods.includes(p) && !(p.metadata.namespace === "kube-system" && !p.metadata.ownerReferences?.length && !(p.spec as Spec).nodeSelector));
+    const bare = evict.filter((p) => !p.metadata.ownerReferences?.length);
+    if (bare.length && !a.flags.force) {
+      return { stdout: out, stderr: `error: unable to drain node "${name}" due to error: cannot delete Pods that declare no controller (use --force to override): ${bare.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}, continuing command...\nThere are pending nodes to be drained:\n ${name}\n`, code: 1 };
+    }
+    const emptyDir = evict.filter((p) => (((p.spec as Spec).volumes as Spec[]) ?? []).some((v) => v.emptyDir));
+    if (emptyDir.length && !a.flags["delete-emptydir-data"]) {
+      return { stdout: out, stderr: `error: unable to drain node "${name}" due to error: cannot delete Pods with local storage (use --delete-emptydir-data to override): ${emptyDir.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}, continuing command...\nThere are pending nodes to be drained:\n ${name}\n`, code: 1 };
+    }
+    if (bare.length) out += `Warning: deleting Pods that declare no controller: ${bare.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}\n`;
     for (const p of evict) out += `evicting pod ${p.metadata.namespace}/${p.metadata.name}\n`;
+    ctx.rt.cluster.state.objects = ctx.rt.cluster.state.objects.filter((x) => !evict.includes(x));
+    ctx.rt.cluster.reconcile();
     for (const p of evict) out += `pod/${p.metadata.name} evicted\n`;
     out += `node/${name} drained\n`;
   }
@@ -1958,7 +2633,7 @@ export const kubectl: Command = (ctx) => {
       case "describe":
         return kDescribe(ctx, a);
       case "apply":
-        if (!a.flags.f) return fail("error: must specify one of -f and -k");
+        if (!a.flags.f && !a.flags.k) return fail("error: must specify one of -f and -k");
         return applyObjects(ctx, a, "apply");
       case "create":
         return kCreate(ctx, a);
@@ -2007,14 +2682,18 @@ export const kubectl: Command = (ctx) => {
       case "cluster-info":
         return ok(`\x1b[32mKubernetes control plane\x1b[0m is running at \x1b[33mhttps://${NODE_IP}:6443\x1b[0m\n\x1b[32mCoreDNS\x1b[0m is running at \x1b[33mhttps://${NODE_IP}:6443/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy\x1b[0m\n\nTo further debug and diagnose cluster problems, use 'kubectl cluster-info dump'.\n`);
       case "top":
-        return fail("error: Metrics API not available");
+        return kTop(ctx, a);
+      case "autoscale":
+        return kAutoscale(ctx, a);
+      case "kustomize":
+        return kKustomize(ctx, a);
       case "debug":
         return fail("error: kubectl debug is not available in the simulator; use kubectl exec or crictl instead");
       case "port-forward":
       case "proxy":
         return ok(`Forwarding is simulated: use curl from the node or kubectl exec to test connectivity.\n`);
       case "taint":
-        return ok(`node/${a.positional[1] ?? ""} modified\n`);
+        return kTaint(ctx, a);
       case "cordon":
       case "uncordon":
       case "drain":

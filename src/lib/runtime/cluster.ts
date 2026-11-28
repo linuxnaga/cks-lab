@@ -12,6 +12,11 @@ import { imageRegistry, imageRepoDigest, imageUser, lookupImage, PRIVATE_REGISTR
 import { fromBase64 } from "./crypto";
 import { injectSidecar, meshInstalled, wantsSidecar, validateAuthorizationPolicy } from "./mesh";
 import { AdmissionDenied, applyLimitRanges, checkCountQuota, checkLimitRanges, checkQuota, formatQuantity, quotaUsage, runAdmissionPolicies, validateBinding, validatePolicy } from "./admission";
+import { evictNoExecute, schedulePod } from "./scheduler";
+import { admitClaim, checkStorageClassUpdate, deleteClaim, reconcileStorage, StorageError, validateStorageClass, validateVolume } from "./storage";
+import { ControllerError, defaultJob, jobLabels, reconcileCronJob, reconcileEndpoints, reconcileHpa, reconcileJob, recordRevision, type Revision, validateCronJob, validateHpa, validateJob } from "./controllers";
+import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, undefinedMount, volumeProblem } from "./lifecycle";
+import { workloadUtilization } from "./metrics";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
   return obj?.[key] === true || obj?.[key] === "true";
@@ -77,6 +82,10 @@ export interface ClusterEnv {
   admissionPlugins?(): string[];
   /** containerd configuration as the running containerd loaded it. */
   containerdConfig?(): string;
+  /** Whether the kube-scheduler static pod is running (pods stay Pending otherwise). */
+  schedulerRunning?(): boolean;
+  /** Whether kube-controller-manager is running (no controller acts otherwise). */
+  controllerManagerRunning?(): boolean;
 }
 
 export interface PodSecurityDefaults {
@@ -107,6 +116,8 @@ export interface ClusterState {
   storage?: Record<string, string>;
   /** Runtime state of running pods, by pod uid: settings fixed at container creation and files written inside. */
   containers?: Record<string, ContainerRuntime>;
+  /** Deployment rollout history by namespace/name (the ReplicaSets a real cluster keeps). */
+  revisions?: Record<string, Revision[]>;
 }
 
 export interface ContainerRuntime {
@@ -132,6 +143,19 @@ function validateContainerSecurity(spec: Record<string, unknown>, path: string, 
       const caps = ((sc.capabilities as { add?: string[] } | undefined)?.add ?? []).map((x) => x.replace(/^CAP_/, ""));
       if (sc.allowPrivilegeEscalation === false && caps.includes("SYS_ADMIN")) throw invalid(`${path}.${list}[${i}].securityContext`, "Invalid value: \"CAP_SYS_ADMIN\": cannot set `allowPrivilegeEscalation` to false and `capabilities.Add` CAP_SYS_ADMIN");
     });
+  }
+}
+
+/** Containers may only mount volumes their pod defines. */
+function validateMounts(spec: Record<string, unknown>, path: string, invalid: (field: string, msg: string) => Error): void {
+  const bad = undefinedMount(spec);
+  if (!bad) return;
+  const lists: [string, { name?: string; volumeMounts?: { name?: string }[] }[]][] = [["initContainers", (spec.initContainers as never[]) ?? []], ["containers", (spec.containers as never[]) ?? []]];
+  for (const [list, cs] of lists) {
+    const ci = cs.findIndex((c) => c.name === bad.container);
+    if (ci < 0) continue;
+    const mi = (cs[ci].volumeMounts ?? []).findIndex((m) => m.name === bad.volume);
+    throw invalid(`${path}.${list}[${ci}].volumeMounts[${mi}].name`, `Not found: "${bad.volume}"`);
   }
 }
 
@@ -193,7 +217,7 @@ export class Cluster {
     return this.state.events.filter((e) => e.object === key);
   }
 
-  private event(o: K8sObject, type: ClusterEvent["type"], reason: string, message: string) {
+  event(o: K8sObject, type: ClusterEvent["type"], reason: string, message: string) {
     this.state.events.push({ object: refOf(o), type, reason, message, at: this.env.now() });
     if (this.state.events.length > 300) this.state.events.splice(0, this.state.events.length - 300);
   }
@@ -233,12 +257,14 @@ export class Cluster {
       this.normalize(o);
       const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
       if (existing) this.state.objects = this.state.objects.filter((x) => x !== existing);
+      // Seeding a Deployment twice leaves a rollout history, as two applies would.
+      if (o.kind === "Deployment") recordRevision(this, o, existing);
       this.state.objects.push(o);
     }
     this.reconcile();
   }
 
-  private normalize(o: K8sObject): void {
+  normalize(o: K8sObject): void {
     if (!o.metadata) throw new ApiError("error: error validating data: metadata is required", 422);
     const info = kindInfo(o.kind);
     if (info?.namespaced && !o.metadata.namespace) o.metadata.namespace = "default";
@@ -268,7 +294,7 @@ export class Cluster {
     const source = o.metadata?.name ?? "";
     if (!o.kind) throw new ApiError("error: error validating data: kind not set", 400);
     if (!info) throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "${o.kind}" in version "${o.apiVersion}"\nensure CRDs are installed first`, 404);
-    if (o.apiVersion !== info.apiVersion && !(o.kind === "Deployment" && o.apiVersion === "apps/v1")) {
+    if (o.apiVersion !== info.apiVersion && !(info.altVersions ?? []).includes(o.apiVersion)) {
       throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "${o.kind}" in version "${o.apiVersion}"\nensure CRDs are installed first`, 404);
     }
     if (!o.metadata?.name) throw new ApiError(`The ${o.kind} "" is invalid: metadata.name: Required value: name or generateName is required`);
@@ -290,6 +316,7 @@ export class Cluster {
           if (!c.image) throw invalid(`spec.containers[${i}].image`, "Required value");
         });
         validateContainerSecurity(spec, "spec", invalid);
+        validateMounts(spec, "spec", invalid);
         break;
       }
       case "Deployment":
@@ -301,6 +328,15 @@ export class Cluster {
         if (!tmpl?.spec?.containers) throw invalid("spec.template.spec.containers", "Required value");
         if (!matchesSelector(tmpl.metadata?.labels, sel)) throw invalid("spec.template.metadata.labels", `Invalid value: ${JSON.stringify(tmpl.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``);
         validateContainerSecurity(tmpl.spec, "spec.template.spec", invalid);
+        validateMounts(tmpl.spec, "spec.template.spec", invalid);
+        if (o.kind === "Deployment") {
+          const strat = (spec.strategy ?? {}) as Spec;
+          if (strat.type !== undefined && !["RollingUpdate", "Recreate"].includes(String(strat.type))) throw invalid("spec.strategy.type", `Unsupported value: "${strat.type}": supported values: "Recreate", "RollingUpdate"`);
+          const ru = (strat.rollingUpdate ?? {}) as Spec;
+          if (strat.type === "Recreate" && strat.rollingUpdate) throw invalid("spec.strategy.rollingUpdate", "Forbidden: may not be specified when strategy `type` is 'Recreate'");
+          const zero = (v: unknown) => v === 0 || v === "0%" || v === "0";
+          if (ru.maxSurge !== undefined && ru.maxUnavailable !== undefined && zero(ru.maxSurge) && zero(ru.maxUnavailable)) throw invalid("spec.strategy.rollingUpdate.maxUnavailable", "Invalid value: intstr.IntOrString{Type:0, IntVal:0, StrVal:\"\"}: may not be 0 when `maxSurge` is 0");
+        }
         break;
       }
       case "NetworkPolicy": {
@@ -345,6 +381,13 @@ export class Cluster {
         const type = (spec.type as string | undefined) ?? "ClusterIP";
         ((spec.ports as Spec[]) ?? []).forEach((p, i) => {
           if (p.nodePort !== undefined && type === "ClusterIP") throw invalid(`spec.ports[${i}].nodePort`, "Forbidden: may not be used when `type` is 'ClusterIP'");
+          if (p.nodePort !== undefined && (Number(p.nodePort) < 30000 || Number(p.nodePort) > 32767)) throw invalid(`spec.ports[${i}].nodePort`, `Invalid value: ${p.nodePort}: provided port is not in the valid range. The range of valid ports is 30000-32767`);
+          if (p.port === undefined) throw invalid(`spec.ports[${i}].port`, "Required value");
+          if (!["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"].includes(type)) throw invalid("spec.type", `Unsupported value: "${type}": supported values: "ClusterIP", "ExternalName", "LoadBalancer", "NodePort"`);
+          if (p.nodePort !== undefined) {
+            const taken = this.list("Service", null).find((s) => !(s.metadata.name === o.metadata.name && s.metadata.namespace === o.metadata.namespace) && (((s.spec as Spec | undefined)?.ports as Spec[] | undefined) ?? []).some((x) => Number(x.nodePort) === Number(p.nodePort)));
+            if (taken) throw invalid(`spec.ports[${i}].nodePort`, `Invalid value: ${p.nodePort}: provided port is already allocated`);
+          }
         });
         break;
       }
@@ -352,6 +395,22 @@ export class Cluster {
         if (!(o as Record<string, unknown>).handler) throw invalid("handler", "Required value");
         break;
       }
+      case "Job":
+      case "CronJob":
+      case "HorizontalPodAutoscaler":
+      case "PersistentVolume":
+      case "StorageClass":
+        try {
+          if (o.kind === "Job") validateJob(o, this.get("Job", o.metadata.name, o.metadata.namespace ?? "default"));
+          else if (o.kind === "CronJob") validateCronJob(o);
+          else if (o.kind === "HorizontalPodAutoscaler") validateHpa(o);
+          else if (o.kind === "PersistentVolume") validateVolume(o);
+          else validateStorageClass(o);
+        } catch (e) {
+          if (e instanceof ControllerError || e instanceof StorageError) throw new ApiError(e.message, e.code);
+          throw e;
+        }
+        break;
       case "PeerAuthentication": {
         if (!meshInstalled(this)) throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "PeerAuthentication" in version "security.istio.io/v1"\nensure CRDs are installed first`, 404);
         const modes = [(spec.mtls as Spec | undefined)?.mode, ...Object.values((spec.portLevelMtls as Record<string, Spec> | undefined) ?? {}).map((x) => x?.mode)].filter((m) => m !== undefined);
@@ -538,6 +597,7 @@ export class Cluster {
       throw e;
     }
     if (o.kind === "Namespace") warnings.push(...this.namespaceLabelWarnings(o, existing));
+    this.admitServerFields(o, existing);
     if (o.kind === "Deployment" || o.kind === "DaemonSet" || o.kind === "StatefulSet") {
       const ns = o.metadata.namespace!;
       const tmplSpec = ((o.spec as Spec).template as Spec).spec as Spec;
@@ -584,10 +644,85 @@ export class Cluster {
       return { action: mode === "replace" ? "replaced" : "configured", object: o, warnings };
     }
     this.normalize(o);
+    if (o.kind === "Job") this.labelJob(o);
     this.state.objects.push(o);
     if (o.kind === "Namespace") this.ensureDefaultSa(o.metadata.name);
     this.reconcile();
     return { action: "created", object: o, warnings };
+  }
+
+  /**
+   * Fields the API server and controllers own: defaults, bindings, revisions and status survive
+   * a re-applied manifest that does not mention them.
+   */
+  private admitServerFields(o: K8sObject, existing: K8sObject | undefined): void {
+    try {
+      if (o.kind === "PersistentVolumeClaim") admitClaim(this, o, existing);
+      if (o.kind === "StorageClass" && existing) checkStorageClassUpdate(o, existing);
+    } catch (e) {
+      if (e instanceof StorageError) throw new ApiError(e.message, e.code);
+      throw e;
+    }
+    if (o.kind === "Job" && !existing) defaultJob(o);
+    if (o.kind === "Service") this.allocateServicePorts(o, existing);
+    if (!existing) {
+      if (o.kind === "Deployment") recordRevision(this, o, undefined);
+      return;
+    }
+    const st = (existing as Spec).status;
+    if (st !== undefined && (o as Spec).status === undefined) (o as Spec).status = clone(st);
+    if (o.kind === "PersistentVolume" && !(o.spec as Spec | undefined)?.claimRef && (existing.spec as Spec | undefined)?.claimRef) ((o.spec ??= {}) as Spec).claimRef = clone((existing.spec as Spec).claimRef);
+    if (o.kind === "Job") {
+      const spec = ((o.spec ??= {}) as Spec);
+      const old = existing.spec as Spec;
+      spec.selector ??= clone(old.selector);
+      const tm = ((((spec.template ??= {}) as Spec).metadata ??= {}) as Spec);
+      tm.labels = { ...((((old.template as Spec | undefined)?.metadata as Spec | undefined)?.labels as Record<string, string> | undefined) ?? {}), ...((tm.labels as Record<string, string> | undefined) ?? {}) };
+      for (const k of ["parallelism", "backoffLimit", "completionMode", "suspend", "completions"]) if (spec[k] === undefined && old[k] !== undefined) spec[k] = old[k];
+    }
+    if (o.kind === "Deployment") {
+      const rev = existing.metadata.annotations?.["deployment.kubernetes.io/revision"];
+      if (rev && !o.metadata.annotations?.["deployment.kubernetes.io/revision"]) o.metadata.annotations = { ...(o.metadata.annotations ?? {}), "deployment.kubernetes.io/revision": rev };
+      recordRevision(this, o, existing);
+    }
+  }
+
+  /** ClusterIP and NodePort allocation (kept across updates, released when the type changes back). */
+  private allocateServicePorts(o: K8sObject, existing: K8sObject | undefined): void {
+    const spec = ((o.spec ??= {}) as Spec);
+    const old = (existing?.spec ?? {}) as Spec;
+    spec.type ??= "ClusterIP";
+    const type = spec.type as string;
+    if (type !== "ExternalName" && spec.clusterIP === undefined) {
+      if (old.clusterIP) spec.clusterIP = old.clusterIP;
+      else {
+        const h = parseInt(shortHash(`${o.metadata.namespace}/${o.metadata.name}`, 4), 36);
+        spec.clusterIP = `10.${96 + (h % 4)}.${(h >> 3) % 250}.${(h % 240) + 10}`;
+      }
+    }
+    if (type !== "NodePort" && type !== "LoadBalancer") return;
+    const used = new Set(this.list("Service", null).filter((s) => s !== existing).flatMap((s) => (((s.spec as Spec | undefined)?.ports as Spec[] | undefined) ?? []).map((x) => Number(x.nodePort)).filter(Boolean)));
+    ((spec.ports as Spec[]) ?? []).forEach((p, i) => {
+      if (p.nodePort !== undefined) return;
+      const prev = ((old.ports as Spec[] | undefined) ?? []).find((x) => x.port === p.port && x.nodePort)?.nodePort ?? ((old.ports as Spec[] | undefined) ?? [])[i]?.nodePort;
+      if (prev && !used.has(Number(prev))) {
+        p.nodePort = prev;
+      } else {
+        let n = 30000 + (parseInt(shortHash(`${o.metadata.namespace}/${o.metadata.name}/${i}`, 4), 36) % 2768);
+        while (used.has(n)) n = n >= 32767 ? 30000 : n + 1;
+        p.nodePort = n;
+      }
+      used.add(Number(p.nodePort));
+    });
+  }
+
+  /** The Job controller's selector and pod template labels (they carry the Job's uid). */
+  private labelJob(job: K8sObject): void {
+    const spec = job.spec as Spec;
+    const labels = jobLabels(job);
+    spec.selector ??= { matchLabels: { "batch.kubernetes.io/controller-uid": labels["batch.kubernetes.io/controller-uid"] } };
+    const tm = ((((spec.template ??= {}) as Spec).metadata ??= {}) as Spec);
+    tm.labels = { ...((tm.labels as Record<string, string> | undefined) ?? {}), ...labels };
   }
 
   delete(kind: string, name: string, namespace?: string): K8sObject {
@@ -595,10 +730,20 @@ export class Cluster {
     const o = this.get(kind, name, namespace);
     if (!o) throw new ApiError(`Error from server (NotFound): ${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${name}" not found`, 404);
     if (kind === "Namespace" && ["default", "kube-system", "kube-public", "kube-node-lease"].includes(name)) throw new ApiError(`Error from server (Forbidden): namespaces "${name}" is forbidden: this namespace may not be deleted`, 403);
+    if (kind === "PersistentVolumeClaim") {
+      deleteClaim(this, o);
+      this.reconcile();
+      return o;
+    }
     this.state.objects = this.state.objects.filter((x) => x !== o);
     if (kind === "Namespace") this.state.objects = this.state.objects.filter((x) => x.metadata.namespace !== name);
+    if (kind === "Deployment") delete this.state.revisions?.[`${namespace ?? "default"}/${name}`];
+    if (kind === "CronJob") {
+      const jobs = this.state.objects.filter((x) => x.kind === "Job" && x.metadata.namespace === namespace && x.metadata.ownerReferences?.some((r) => r.kind === "CronJob" && r.name === name)).map((j) => j.metadata.name);
+      this.state.objects = this.state.objects.filter((x) => !(x.kind === "Job" && jobs.includes(x.metadata.name) && x.metadata.namespace === namespace) && !(x.kind === "Pod" && x.metadata.namespace === namespace && x.metadata.ownerReferences?.some((r) => r.kind === "Job" && jobs.includes(r.name))));
+    }
     // Cascade owned pods
-    if (["Deployment", "DaemonSet", "StatefulSet"].includes(kind)) {
+    if (["Deployment", "DaemonSet", "StatefulSet", "Job"].includes(kind)) {
       this.state.objects = this.state.objects.filter((x) => !(x.kind === "Pod" && x.metadata.namespace === namespace && x.metadata.ownerReferences?.some((r) => r.kind === kind && r.name === name)));
     }
     this.reconcile();
@@ -645,16 +790,37 @@ export class Cluster {
     this.reconcile();
   }
 
+  /** Set per reconcile: whether kube-scheduler and kube-controller-manager are running. */
+  private schedulerUp = true;
+  private controllersUp = true;
+
   reconcile(): void {
+    this.schedulerUp = this.env.schedulerRunning?.() ?? true;
+    this.controllersUp = this.env.controllerManagerRunning?.() ?? true;
     if (this.state.containers) {
       const live = new Set(this.list("Pod", null).map((p) => String(p.metadata.uid ?? `${p.metadata.namespace}/${p.metadata.name}`)));
       for (const uid of Object.keys(this.state.containers)) if (!live.has(uid)) delete this.state.containers[uid];
     }
     for (const ns of this.list("Namespace")) this.ensureDefaultSa(ns.metadata.name);
-    for (const kind of ["Deployment", "DaemonSet", "StatefulSet"]) {
-      for (const w of this.list(kind, null)) this.reconcileWorkload(w);
+    if (this.controllersUp) {
+      reconcileStorage(this);
+      for (const cj of this.list("CronJob", null)) reconcileCronJob(this, cj);
     }
-    for (const pod of this.list("Pod", null)) this.reconcilePod(pod);
+    for (const job of this.list("Job", null)) reconcileJob(this, job, this.controllersUp);
+    if (this.controllersUp) evictNoExecute(this);
+    // Rolling updates progress as new pods become ready: iterate until the workloads settle.
+    for (let pass = 0; pass < 12; pass++) {
+      let changed = false;
+      for (const kind of ["Deployment", "DaemonSet", "StatefulSet"]) {
+        for (const w of this.list(kind, null)) if (this.reconcileWorkload(w)) changed = true;
+      }
+      for (const pod of this.list("Pod", null)) this.reconcilePod(pod);
+      if (!changed) break;
+    }
+    if (this.controllersUp) {
+      for (const hpa of this.list("HorizontalPodAutoscaler", null)) reconcileHpa(this, hpa, (t, r) => workloadUtilization(this, t, r));
+      reconcileEndpoints(this);
+    }
     for (const q of this.list("ResourceQuota", null)) {
       const hard = (((q.spec as Spec | undefined)?.hard ?? {}) as Record<string, string>);
       const used = quotaUsage(this, q);
@@ -662,7 +828,13 @@ export class Cluster {
     }
   }
 
-  private reconcileWorkload(w: K8sObject) {
+  /** Runs the scheduler and kubelet for one pod (used by controllers right after creating it). */
+  reconcilePodStatus(pod: K8sObject): void {
+    this.reconcilePod(pod);
+  }
+
+  /** Returns true when it created or removed pods. */
+  private reconcileWorkload(w: K8sObject): boolean {
     const spec = w.spec as Spec;
     const tmpl = clone(spec.template as { metadata?: K8sObject["metadata"]; spec: Spec });
     const ns = w.metadata.namespace!;
@@ -670,7 +842,57 @@ export class Cluster {
     const replicas = w.kind === "DaemonSet" ? (w.metadata.namespace === "kube-system" ? 2 : 1) : Number(spec.replicas ?? 1);
     const owned = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
     const current = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
-    const stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
+    let stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
+    const sig = () => this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name)).map((p) => p.metadata.name).sort().join(",");
+    const before = sig();
+    let holdOld = false;
+    const isReady = (p: K8sObject) => ((((p as Spec).status as Spec | undefined)?.conditions as Spec[] | undefined) ?? []).some((c) => c.type === "Ready" && c.status === "True");
+    const setStatus = () => {
+      const pods = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
+      const updated = pods.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
+      const ready = pods.filter(isReady).length;
+      const stuck = updated.some((p) => /ImagePull|ErrImage|CrashLoopBackOff|CreateContainer/.test(JSON.stringify((((p as Spec).status as Spec | undefined)?.containerStatuses) ?? "")));
+      (w as Record<string, unknown>).status = {
+        observedGeneration: 1,
+        replicas: pods.length,
+        updatedReplicas: updated.length,
+        readyReplicas: ready,
+        availableReplicas: ready,
+        ...(replicas - ready > 0 ? { unavailableReplicas: replicas - ready } : {}),
+        conditions: [
+          { type: "Available", status: ready >= replicas - this.maxUnavailable(w, replicas) ? "True" : "False", reason: ready >= replicas - this.maxUnavailable(w, replicas) ? "MinimumReplicasAvailable" : "MinimumReplicasUnavailable" },
+          stuck ? { type: "Progressing", status: "False", reason: "ProgressDeadlineExceeded", message: `ReplicaSet "${w.metadata.name}-${hash}" has timed out progressing.` } : { type: "Progressing", status: "True", reason: updated.length >= replicas && ready >= replicas ? "NewReplicaSetAvailable" : "ReplicaSetUpdated", message: `ReplicaSet "${w.metadata.name}-${hash}" ${updated.length >= replicas && ready >= replicas ? "has successfully progressed" : "is progressing"}.` },
+        ],
+      };
+    };
+    if (!this.controllersUp) {
+      setStatus();
+      return false;
+    }
+    // A paused Deployment keeps its pods until it is resumed.
+    if (w.kind === "Deployment" && (spec.paused === true) && stale.length) {
+      setStatus();
+      return false;
+    }
+    let target = replicas;
+    if (w.kind === "Deployment" && stale.length) {
+      const strategy = (spec.strategy ?? {}) as Spec;
+      if (strategy.type !== "Recreate") {
+        const readyNew = current.filter(isReady).length;
+        if (readyNew < replicas) {
+          const unavailable = this.maxUnavailable(w, replicas);
+          const surge = this.maxSurge(w, replicas);
+          const keepOld = Math.max(0, Math.min(stale.length, replicas - unavailable - readyNew));
+          // Old pods go first when they are not ready anyway.
+          const ordered = [...stale].sort((a, b) => Number(isReady(b)) - Number(isReady(a)));
+          const drop = ordered.slice(keepOld);
+          this.state.objects = this.state.objects.filter((p) => !drop.includes(p));
+          stale = ordered.slice(0, keepOld);
+          holdOld = true;
+          target = Math.max(0, Math.min(replicas, replicas + surge - keepOld));
+        }
+      }
+    }
     // Pod Security enforce blocks pod creation by the ReplicaSet controller.
     const psa = this.podSecurityLevels(ns, tmpl.spec.runtimeClassName as string | undefined);
     const enforce = psa.enforce;
@@ -681,12 +903,15 @@ export class Cluster {
         const already = this.eventsFor(w).some((e) => e.reason === "FailedCreate");
         if (!already) this.event(w, "Warning", "FailedCreate", `Error creating: pods "${w.metadata.name}-${hash}-xxxxx" is forbidden: violates PodSecurity "${enforce}:${psa.version.enforce}": ${violations.join(", ")}`);
       }
-      (w as Record<string, unknown>).status = { replicas: current.length, readyReplicas: current.length, availableReplicas: current.length };
-      return;
+      setStatus();
+      return before !== sig();
     }
-    this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
-    for (let i = current.length; i < replicas; i++) {
-      const suffix = w.kind === "StatefulSet" ? String(i) : w.kind === "DaemonSet" ? shortHash(`${w.metadata.name}-${i}`, 5) : `${hash}-${shortHash(`${w.metadata.name}-${hash}-${i}`, 5)}`;
+    if (!holdOld) this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
+    for (let i = 0, made = current.length; made < target && i < target + 50; i++) {
+      const suffixFor = (n: number) => (w.kind === "StatefulSet" ? String(n) : w.kind === "DaemonSet" ? shortHash(`${w.metadata.name}-${n}`, 5) : `${hash}-${shortHash(`${w.metadata.name}-${hash}-${n}`, 5)}`);
+      if (current.some((p) => p.metadata.name === `${w.metadata.name}-${suffixFor(i)}`)) continue;
+      made++;
+      const suffix = suffixFor(i);
       const pod: K8sObject = {
         apiVersion: "v1",
         kind: "Pod",
@@ -719,22 +944,61 @@ export class Cluster {
       this.normalize(pod);
       this.state.objects.push(pod);
     }
-    const extra = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
-    if (extra.length > replicas) {
-      const remove = extra.slice(replicas);
+    const newPods = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name) && (w.kind !== "Deployment" || p.metadata.labels?.["pod-template-hash"] === hash));
+    if (newPods.length > target) {
+      // Scale down: unscheduled and not-ready pods go first.
+      const order = [...newPods].sort((a, b) => Number(isReady(b)) - Number(isReady(a)));
+      const remove = order.slice(target);
       this.state.objects = this.state.objects.filter((p) => !remove.includes(p));
     }
-    const ready = Math.min(replicas, extra.length);
-    (w as Record<string, unknown>).status = { replicas: ready, readyReplicas: ready, availableReplicas: ready, updatedReplicas: ready, observedGeneration: 1 };
+    setStatus();
+    return before !== sig();
+  }
+
+  private intOrPercent(v: unknown, replicas: number, round: "up" | "down", fallback: string): number {
+    const raw = v === undefined ? fallback : String(v);
+    if (raw.endsWith("%")) {
+      const n = (Number(raw.slice(0, -1)) / 100) * replicas;
+      return round === "up" ? Math.ceil(n) : Math.floor(n);
+    }
+    return Number(raw);
+  }
+
+  private maxSurge(w: K8sObject, replicas: number): number {
+    const ru = ((((w.spec as Spec).strategy as Spec | undefined)?.rollingUpdate as Spec | undefined) ?? {});
+    return this.intOrPercent(ru.maxSurge, replicas, "up", "25%");
+  }
+
+  private maxUnavailable(w: K8sObject, replicas: number): number {
+    const ru = ((((w.spec as Spec).strategy as Spec | undefined)?.rollingUpdate as Spec | undefined) ?? {});
+    if (((w.spec as Spec).strategy as Spec | undefined)?.type === "Recreate") return replicas;
+    const n = this.intOrPercent(ru.maxUnavailable, replicas, "down", "25%");
+    return n === 0 && this.maxSurge(w, replicas) === 0 ? 1 : n;
   }
 
   private reconcilePod(pod: K8sObject) {
     const spec = (pod.spec ?? {}) as Spec;
     const ns = pod.metadata.namespace!;
     const status = ((pod as Record<string, unknown>).status ?? {}) as Spec;
-    const onCp = ns === "kube-system" || spec.nodeName === "controlplane";
-    if (!spec.nodeName) spec.nodeName = onCp ? "controlplane" : "node01";
     if (spec.serviceAccountName === undefined) spec.serviceAccountName = "default";
+    // Finished pods keep their final status.
+    if ((status.phase === "Succeeded" || status.phase === "Failed") && status.reason !== "SysctlForbidden" && spec.nodeName) return;
+    if (!spec.nodeName) {
+      if (!this.schedulerUp) {
+        (pod as Record<string, unknown>).status = { phase: "Pending", qosClass: status.qosClass ?? "BestEffort" };
+        return;
+      }
+      const placed = schedulePod(this, pod);
+      if (!placed.node) {
+        (pod as Record<string, unknown>).status = { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: placed.message }] };
+        const last = this.eventsFor(pod).filter((e) => e.reason === "FailedScheduling").pop();
+        if (last?.message !== placed.message) this.event(pod, "Warning", "FailedScheduling", placed.message ?? "");
+        return;
+      }
+      spec.nodeName = placed.node;
+      delete status.conditions;
+    }
+    const onCp = spec.nodeName === "controlplane";
     if (!status.podIP) status.podIP = spec.hostNetwork ? (spec.nodeName === "controlplane" ? NODE_IP : WORKER_IP) : this.allocateIp(onCp);
     status.hostIP = spec.nodeName === "controlplane" ? NODE_IP : WORKER_IP;
     status.startTime ??= pod.metadata.creationTimestamp;
@@ -822,6 +1086,10 @@ export class Cluster {
         const digest = c.image.split("@")[1];
         problems.push({ phase: "Pending", reason: "ErrImagePull", message: `Failed to pull image "${c.image}": rpc error: code = NotFound desc = failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${c.image}: not found${/^sha256:[0-9a-f]{64}$/.test(digest) ? "" : ` (invalid digest "${digest}")`}` });
       }
+      const missingTag = c.image ? unknownOfficialTag(c.image) : undefined;
+      if (missingTag) {
+        problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}": ErrImagePull: rpc error: code = NotFound desc = failed to pull and unpack image "${missingTag}": failed to resolve reference "${missingTag}": ${missingTag}: not found` });
+      }
       if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
         problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}"` });
       }
@@ -844,26 +1112,123 @@ export class Cluster {
         problems.push({ phase: "Pending", reason: "ContainerCreating", message: `Failed to create pod sandbox: rpc error: code = Unknown desc = failed to get sandbox runtime: no runtime for "${handler}" is configured` });
       }
     }
+    // Pod-level start problems the kubelet reports before any container runs.
+    if (!problems.length) {
+      const vol = volumeProblem(this, ns, spec);
+      if (vol) problems.push({ phase: "Pending", reason: "ContainerCreating", message: vol });
+    }
+    const init = problems.length ? {} : initState(this, pod);
+    if (!problems.length && init.blockedAt === undefined) {
+      for (const c of [...((spec.initContainers as Container[]) ?? []).filter((x) => isSidecar(x as Spec)), ...((spec.containers as Container[]) ?? [])]) {
+        const ref = envReferenceProblem(this, ns, c as Spec);
+        if (ref) {
+          problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: ref });
+          break;
+        }
+      }
+    }
     const p = problems[0];
     if (!p) this.containerRuntime(pod);
-    const containers = ((spec.containers as Container[]) ?? []).map((c) => ({
-      name: c.name,
-      image: c.image,
-      ready: !p,
-      restartCount: p?.reason === "CrashLoopBackOff" ? 4 : 0,
-      state: p ? { waiting: { reason: p.reason, message: p.message } } : { running: { startedAt: pod.metadata.creationTimestamp } },
-      containerID: `containerd://${shortHash(pod.metadata.name + c.name, 12)}${shortHash(c.name, 12)}`,
-      ...(p ? {} : { imageID: imageRepoDigest(c.image ?? "") ?? `${String(c.image).split("@")[0]}@sha256:${sha256(`image:${c.image}`)}` }),
-    }));
+    const restartPolicy = String(spec.restartPolicy ?? "Always");
+    const startedAt = pod.metadata.creationTimestamp;
+    const containerId = (c: Container) => `containerd://${shortHash(pod.metadata.name + c.name, 12)}${shortHash(c.name, 12)}`;
+    const imageId = (c: Container) => imageRepoDigest(c.image ?? "") ?? `${String(c.image).split("@")[0]}@sha256:${sha256(`image:${c.image}`)}`;
+    const unhealthy: { reason: string; message: string }[] = [];
+    const runState = (c: Container, sidecar = false): Spec => {
+      const base = { name: c.name, image: c.image, containerID: containerId(c), imageID: imageId(c) };
+      const out = containerOutcome(c as Spec);
+      const backoff = `back-off 5m0s restarting failed container=${c.name} pod=${pod.metadata.name}_${ns}(${pod.metadata.uid ?? ""})`;
+      if (out.kind === "exit") {
+        const terminated = { exitCode: out.code, reason: out.code === 128 ? "StartError" : out.reason, ...(out.message ? { message: out.message } : {}), startedAt, finishedAt: startedAt };
+        const restarts = sidecar || restartPolicy === "Always" || (restartPolicy === "OnFailure" && out.code !== 0);
+        if (restarts) return { ...base, ready: false, started: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated } };
+        return { ...base, ready: false, started: false, restartCount: 0, state: { terminated } };
+      }
+      const live = (c as Spec).livenessProbe as Spec | undefined;
+      const startup = (c as Spec).startupProbe as Spec | undefined;
+      for (const [probe, kind] of [[startup, "Startup"], [live, "Liveness"]] as const) {
+        if (!probe) continue;
+        const res = runProbe(pod, c as Spec, probe, kind);
+        if (!res.ok) {
+          unhealthy.push({ reason: "Unhealthy", message: res.message ?? `${kind} probe failed` });
+          unhealthy.push({ reason: "Killing", message: `Container ${c.name} failed ${kind.toLowerCase()} probe, will be restarted` });
+          return { ...base, ready: false, started: false, restartCount: 4, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated: { exitCode: 137, reason: "Error", startedAt, finishedAt: startedAt } } };
+        }
+      }
+      const readiness = (c as Spec).readinessProbe as Spec | undefined;
+      let ready = true;
+      if (readiness) {
+        const res = runProbe(pod, c as Spec, readiness, "Readiness");
+        if (!res.ok) {
+          ready = false;
+          unhealthy.push({ reason: "Unhealthy", message: res.message ?? "Readiness probe failed" });
+        }
+      }
+      return { ...base, ready, started: true, restartCount: 0, state: { running: { startedAt } } };
+    };
+    const regularInits = ((spec.initContainers as Container[]) ?? []);
+    let initStatuses: Spec[] | undefined;
+    let containers: Spec[];
+    if (p) {
+      containers = ((spec.containers as Container[]) ?? []).map((c) => ({
+        name: c.name,
+        image: c.image,
+        ready: false,
+        restartCount: p.reason === "CrashLoopBackOff" ? 4 : 0,
+        state: { waiting: { reason: p.reason, message: p.message } },
+        containerID: containerId(c),
+      }));
+      if (regularInits.length) initStatuses = regularInits.map((c) => ({ name: c.name, image: c.image, ready: false, restartCount: 0, state: { waiting: { reason: "PodInitializing" } } }));
+    } else if (init.blockedAt !== undefined) {
+      initStatuses = regularInits.map((c, i) => {
+        if (isSidecar(c as Spec) && i < init.blockedAt!) return { ...runState(c, true) };
+        if (i < init.blockedAt!) return { name: c.name, image: c.image, ready: true, restartCount: 0, state: { terminated: { exitCode: 0, reason: "Completed", startedAt, finishedAt: startedAt } } };
+        if (i === init.blockedAt) {
+          if (init.display?.endsWith("CrashLoopBackOff")) return { name: c.name, image: c.image, ready: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff", message: init.message } }, lastState: { terminated: { exitCode: init.exitCode ?? 1, reason: "Error", ...(init.message ? { message: init.message } : {}) } } };
+          if (init.display === "Init:Error") return { name: c.name, image: c.image, ready: false, restartCount: 0, state: { terminated: { exitCode: init.exitCode ?? 1, reason: "Error" } } };
+          return { name: c.name, image: c.image, ready: false, restartCount: 0, state: { running: { startedAt } } };
+        }
+        return { name: c.name, image: c.image, ready: false, restartCount: 0, state: { waiting: { reason: "PodInitializing" } } };
+      });
+      containers = ((spec.containers as Container[]) ?? []).map((c) => ({ name: c.name, image: c.image, ready: false, restartCount: 0, state: { waiting: { reason: "PodInitializing" } } }));
+    } else {
+      if (regularInits.length) initStatuses = regularInits.map((c) => (isSidecar(c as Spec) ? runState(c, true) : { name: c.name, image: c.image, ready: true, restartCount: 0, containerID: containerId(c), imageID: imageId(c), state: { terminated: { exitCode: 0, reason: "Completed", startedAt, finishedAt: startedAt } } }));
+      containers = ((spec.containers as Container[]) ?? []).map((c) => runState(c));
+    }
     const prev = status.phase as string | undefined;
-    status.phase = p ? p.phase : "Running";
+    const states = containers.map((c) => c.state as Spec);
+    const allTerminated = !p && init.blockedAt === undefined && states.length > 0 && states.every((x) => x.terminated);
+    if (p) status.phase = p.phase;
+    else if (init.blockedAt !== undefined) status.phase = init.display === "Init:Error" ? "Failed" : "Pending";
+    else if (allTerminated) status.phase = states.every((x) => Number((x.terminated as Spec).exitCode) === 0) ? "Succeeded" : "Failed";
+    else status.phase = "Running";
     status.containerStatuses = containers;
-    status.conditions = [{ type: "Ready", status: p ? "False" : "True" }];
+    if (initStatuses) status.initContainerStatuses = initStatuses;
+    else delete status.initContainerStatuses;
+    const sidecarsReady = (initStatuses ?? []).filter((x, i) => isSidecar((regularInits[i] ?? {}) as Spec)).every((x) => x.ready);
+    const ready = !p && init.blockedAt === undefined && status.phase === "Running" && containers.every((c) => c.ready) && sidecarsReady;
+    status.conditions = [
+      { type: "PodReadyToStartContainers", status: "True" },
+      { type: "Initialized", status: init.blockedAt === undefined ? "True" : "False" },
+      { type: "Ready", status: ready ? "True" : "False" },
+      { type: "ContainersReady", status: ready ? "True" : "False" },
+      { type: "PodScheduled", status: "True" },
+    ];
     (pod as Record<string, unknown>).status = status;
-    if (p && prev !== status.phase) this.event(pod, "Warning", p.reason === "ContainerCreating" ? "FailedCreatePodSandBox" : "Failed", p.message);
-    if (!p && !this.eventsFor(pod).length) {
-      this.event(pod, "Normal", "Scheduled", `Successfully assigned ${ns}/${pod.metadata.name} to ${spec.nodeName}`);
+    if (p && prev !== status.phase) this.event(pod, "Warning", p.reason === "ContainerCreating" ? (p.message.startsWith("MountVolume") ? "FailedMount" : "FailedCreatePodSandBox") : "Failed", p.message);
+    if (!this.eventsFor(pod).some((e) => e.reason === "Scheduled")) this.event(pod, "Normal", "Scheduled", `Successfully assigned ${ns}/${pod.metadata.name} to ${spec.nodeName}`);
+    if (!p && !this.eventsFor(pod).some((e) => e.reason === "Started" || e.reason === "Pulled")) {
       this.event(pod, "Normal", "Started", `Started container ${((spec.containers as Container[]) ?? [])[0]?.name ?? ""}`);
+    }
+    for (const u of unhealthy) if (!this.eventsFor(pod).some((e) => e.reason === u.reason && e.message === u.message)) this.event(pod, "Warning", u.reason, u.message);
+    for (const c of containers) {
+      const lt = ((c.lastState as Spec | undefined)?.terminated as Spec | undefined);
+      if (lt?.reason === "StartError" && !this.eventsFor(pod).some((e) => e.reason === "Failed" && e.message.includes(String(lt.message)))) {
+        this.event(pod, "Warning", "Failed", `Error: failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: ${lt.message}: unknown`);
+        this.event(pod, "Warning", "BackOff", "Back-off restarting failed container " + c.name + " in pod " + pod.metadata.name + "_" + ns + "(" + (pod.metadata.uid ?? "") + ")");
+      } else if (lt && !this.eventsFor(pod).some((e) => e.reason === "BackOff")) {
+        this.event(pod, "Warning", "BackOff", "Back-off restarting failed container " + c.name + " in pod " + pod.metadata.name + "_" + ns + "(" + (pod.metadata.uid ?? "") + ")");
+      }
     }
   }
 
@@ -876,4 +1241,30 @@ export class Cluster {
   knownKinds(): string[] {
     return KINDS.map((k) => k.kind);
   }
+}
+
+/**
+ * Official Docker Hub images whose tag does not exist (a typo such as `nginx:1.277` or
+ * `ngnix:1.27`): returns the fully qualified reference the pull fails on.
+ */
+const OFFICIAL_TAGS: Record<string, RegExp> = {
+  nginx: /^(latest|stable|mainline|alpine|perl|alpine-slim|stable-alpine|mainline-alpine|1\.(1\d|2\d)(\.\d{1,2})?)(-[a-z0-9.-]+)?$/,
+  busybox: /^(latest|stable|musl|glibc|uclibc|1\.(2\d|3\d)(\.\d{1,2})?)(-[a-z0-9.-]+)?$/,
+  redis: /^(latest|alpine|[5-8](\.\d{1,2}){0,2})(-[a-z0-9.-]+)?$/,
+  httpd: /^(latest|alpine|2(\.4(\.\d{1,2})?)?)(-[a-z0-9.-]+)?$/,
+  alpine: /^(latest|edge|3(\.\d{1,2}){0,2})$/,
+};
+const TYPO_REPOS = new Set(["ngnix", "nignx", "nginix", "busbox", "bussybox", "reddis"]);
+
+function unknownOfficialTag(image: string): string | undefined {
+  if (image.includes("@")) return undefined;
+  const m = image.match(/^(?:docker\.io\/)?(?:library\/)?([a-z0-9-]+):([^/]+)$/);
+  const bare = image.match(/^(?:docker\.io\/)?(?:library\/)?([a-z0-9-]+)$/);
+  const repo = m?.[1] ?? bare?.[1];
+  if (!repo) return undefined;
+  const tag = m?.[2] ?? "latest";
+  const ref = `docker.io/library/${repo}:${tag}`;
+  if (TYPO_REPOS.has(repo)) return ref;
+  const re = OFFICIAL_TAGS[repo];
+  return re && !re.test(tag) ? ref : undefined;
 }

@@ -1,0 +1,316 @@
+[
+  {
+    "id": "cka-fc-001",
+    "domain": 1,
+    "tags": [
+      "rbac"
+    ],
+    "front": "What is the difference between a Role/RoleBinding and a ClusterRole/ClusterRoleBinding?",
+    "back": "Roles and RoleBindings are namespaced. A ClusterRole is cluster-scoped and can be granted in one namespace with a RoleBinding or everywhere with a ClusterRoleBinding. Cluster-scoped resources (nodes, PVs) need a ClusterRole + ClusterRoleBinding.",
+    "code": "kubectl create rolebinding view-dev -n dev --clusterrole=view --user=jane"
+  },
+  {
+    "id": "cka-fc-002",
+    "domain": 1,
+    "tags": [
+      "rbac",
+      "serviceaccount"
+    ],
+    "front": "How do you test what a ServiceAccount may do without using its token?",
+    "back": "Impersonate it with `kubectl auth can-i --as=system:serviceaccount:<ns>:<name>`. `--list` prints every allowed verb/resource in the namespace.",
+    "code": "kubectl auth can-i list pods -n ci --as=system:serviceaccount:ci:deploy-bot\nkubectl auth can-i --list -n ci --as=system:serviceaccount:ci:deploy-bot"
+  },
+  {
+    "id": "cka-fc-003",
+    "domain": 1,
+    "tags": [
+      "csr",
+      "kubeconfig"
+    ],
+    "front": "Which signer and usage does a CSR for a normal user's client certificate need?",
+    "back": "`signerName: kubernetes.io/kube-apiserver-client` and `usages: [client auth]`. The CN becomes the username and each O a group. After `kubectl certificate approve`, the certificate is in `.status.certificate` (base64).",
+    "code": "kubectl get csr bob -o jsonpath='{.status.certificate}' | base64 -d > bob.crt"
+  },
+  {
+    "id": "cka-fc-004",
+    "domain": 1,
+    "tags": [
+      "kubeconfig"
+    ],
+    "front": "Which three sections make up a kubeconfig and how is one selected?",
+    "back": "`clusters` (server + CA), `users` (credentials) and `contexts` (cluster + user + default namespace). `current-context` picks the context; `kubectl config use-context` changes it and `--kubeconfig` targets another file.",
+    "code": "kubectl config set-context bob --kubeconfig=bob.kubeconfig --cluster=kubernetes --user=bob --namespace=team-a"
+  },
+  {
+    "id": "cka-fc-005",
+    "domain": 1,
+    "tags": [
+      "etcd",
+      "backup"
+    ],
+    "front": "Which flags does `etcdctl snapshot save` need on a kubeadm cluster?",
+    "back": "The endpoint and mutual TLS material: `--endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key`. Copy them from the etcd static pod manifest.",
+    "code": "ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \\\n  --cacert=/etc/kubernetes/pki/etcd/ca.crt \\\n  --cert=/etc/kubernetes/pki/etcd/server.crt \\\n  --key=/etc/kubernetes/pki/etcd/server.key \\\n  snapshot save /opt/backup/etcd.db"
+  },
+  {
+    "id": "cka-fc-006",
+    "domain": 1,
+    "tags": [
+      "etcd",
+      "backup"
+    ],
+    "front": "How do you restore an etcd snapshot on a kubeadm control plane?",
+    "back": "`etcdutl snapshot restore <file> --data-dir <new-dir>` creates a fresh data directory. Then point the `etcd-data` hostPath in `/etc/kubernetes/manifests/etcd.yaml` at it; the kubelet recreates the etcd pod.",
+    "code": "etcdutl snapshot restore /opt/backup/etcd.db --data-dir /var/lib/etcd-restore"
+  },
+  {
+    "id": "cka-fc-007",
+    "domain": 1,
+    "tags": [
+      "kubeadm",
+      "upgrade"
+    ],
+    "front": "In which order do you upgrade a kubeadm control-plane node?",
+    "back": "Upgrade the kubeadm package, run `kubeadm upgrade plan` and `kubeadm upgrade apply vX.Y.Z` (other control-plane nodes: `kubeadm upgrade node`), then drain the node, upgrade kubelet and kubectl, restart the kubelet and uncordon. Workers follow one at a time; only one minor version per upgrade.",
+    "code": "kubeadm upgrade plan\nkubeadm upgrade apply v1.31.4\nkubectl drain controlplane --ignore-daemonsets\napt-get install -y kubelet=1.31.4-1.1 kubectl=1.31.4-1.1\nsystemctl daemon-reload && systemctl restart kubelet\nkubectl uncordon controlplane"
+  },
+  {
+    "id": "cka-fc-008",
+    "domain": 1,
+    "tags": [
+      "kustomize",
+      "helm"
+    ],
+    "front": "How do Kustomize and Helm differ in customising manifests?",
+    "back": "Kustomize patches plain YAML with overlays (no templating) and is built into kubectl (`kubectl apply -k`). Helm renders Go templates from a chart with values and tracks installs as releases (`helm install/upgrade/rollback`).",
+    "code": "kubectl kustomize overlays/prod | less\nhelm upgrade --install web bitnami/nginx -n web --set replicaCount=3"
+  },
+  {
+    "id": "cka-fc-009",
+    "domain": 2,
+    "tags": [
+      "deployment",
+      "rollout"
+    ],
+    "front": "What do `maxSurge` and `maxUnavailable` control in a RollingUpdate?",
+    "back": "`maxSurge`: how many pods above `replicas` may exist during the update (default 25%, rounded up). `maxUnavailable`: how many may be unavailable (default 25%, rounded down). `maxUnavailable: 0` keeps full capacity.",
+    "code": "strategy:\n  type: RollingUpdate\n  rollingUpdate:\n    maxSurge: 1\n    maxUnavailable: 0"
+  },
+  {
+    "id": "cka-fc-010",
+    "domain": 2,
+    "tags": [
+      "rollout"
+    ],
+    "front": "How do you see and revert a Deployment's revisions?",
+    "back": "`kubectl rollout history deploy/<name>` lists revisions with their `kubernetes.io/change-cause`; `--revision=N` shows one. `kubectl rollout undo deploy/<name> [--to-revision=N]` rolls back.",
+    "code": "kubectl rollout history deploy/api\nkubectl rollout undo deploy/api --to-revision=2"
+  },
+  {
+    "id": "cka-fc-011",
+    "domain": 2,
+    "tags": [
+      "scheduling",
+      "taints"
+    ],
+    "front": "What is the difference between a taint's `NoSchedule`, `PreferNoSchedule` and `NoExecute` effects?",
+    "back": "`NoSchedule` blocks new pods without a matching toleration, `PreferNoSchedule` only avoids the node if possible, and `NoExecute` also evicts running pods that do not tolerate it (after `tolerationSeconds` if set).",
+    "code": "kubectl taint node node01 dedicated=ml:NoSchedule\nkubectl taint node node01 dedicated=ml:NoSchedule-   # remove"
+  },
+  {
+    "id": "cka-fc-012",
+    "domain": 2,
+    "tags": [
+      "scheduling",
+      "affinity"
+    ],
+    "front": "When do you use node affinity instead of `nodeSelector`?",
+    "back": "When you need operators (`In`, `NotIn`, `Exists`, `Gt`, `Lt`), several alternative terms, or soft preferences (`preferredDuringSchedulingIgnoredDuringExecution`). `nodeSelector` only supports exact label matches.",
+    "code": "affinity:\n  nodeAffinity:\n    requiredDuringSchedulingIgnoredDuringExecution:\n      nodeSelectorTerms:\n      - matchExpressions:\n        - key: disktype\n          operator: In\n          values: [ssd]"
+  },
+  {
+    "id": "cka-fc-013",
+    "domain": 2,
+    "tags": [
+      "resources"
+    ],
+    "front": "Does the scheduler use requests or limits to place a pod?",
+    "back": "Requests. A node fits a pod if the sum of requests on it plus the pod's requests stays within allocatable. Limits are enforced at runtime (CPU throttling, OOM kill for memory).",
+    "code": "kubectl describe node node01 | grep -A8 'Allocated resources'"
+  },
+  {
+    "id": "cka-fc-014",
+    "domain": 3,
+    "tags": [
+      "service"
+    ],
+    "front": "What are the four Service types?",
+    "back": "`ClusterIP` (virtual IP inside the cluster, default), `NodePort` (ClusterIP + a port 30000-32767 on every node), `LoadBalancer` (NodePort + an external load balancer from the cloud provider) and `ExternalName` (a DNS CNAME, no proxying).",
+    "code": "kubectl expose deploy shop --type=NodePort --port=80 --target-port=8080"
+  },
+  {
+    "id": "cka-fc-015",
+    "domain": 3,
+    "tags": [
+      "service"
+    ],
+    "front": "A Service has no endpoints. What do you check?",
+    "back": "That its selector matches the pods' labels (`kubectl get pods --show-labels`), that the pods are Ready, and the namespace. With endpoints but connection refused, check `targetPort` against the container port.",
+    "code": "kubectl get endpoints checkout -n payments\nkubectl get pods -n payments --show-labels"
+  },
+  {
+    "id": "cka-fc-016",
+    "domain": 3,
+    "tags": [
+      "networkpolicy"
+    ],
+    "front": "What is the difference between one `from` item with namespaceSelector + podSelector and two separate items?",
+    "back": "One item ANDs the selectors (pods with that label in matching namespaces). Two items OR them (all pods in matching namespaces, or matching pods in the policy's own namespace).",
+    "code": "ingress:\n- from:\n  - namespaceSelector:\n      matchLabels: {team: frontend}\n    podSelector:\n      matchLabels: {role: web}"
+  },
+  {
+    "id": "cka-fc-017",
+    "domain": 3,
+    "tags": [
+      "ingress"
+    ],
+    "front": "What does `pathType: Prefix` match compared to `Exact`?",
+    "back": "`Prefix` matches by path elements split on `/`: `/cart` matches `/cart` and `/cart/checkout` but not `/cartoon`. `Exact` matches only the identical path. `ImplementationSpecific` leaves it to the controller.",
+    "code": "kubectl create ingress shop --class=nginx --rule='shop.example.com/cart*=cart:8080'"
+  },
+  {
+    "id": "cka-fc-018",
+    "domain": 3,
+    "tags": [
+      "gateway-api"
+    ],
+    "front": "What are the main Gateway API resources?",
+    "back": "`GatewayClass` (which controller), `Gateway` (listeners: ports, protocols, hostnames, TLS; owned by the platform team) and routes such as `HTTPRoute` (path/header matching and weighted `backendRefs`; owned by app teams).",
+    "code": "kind: HTTPRoute\nspec:\n  parentRefs: [{name: web-gateway}]\n  rules:\n  - matches: [{path: {type: PathPrefix, value: /api}}]\n    backendRefs: [{name: api, port: 8080}]"
+  },
+  {
+    "id": "cka-fc-019",
+    "domain": 3,
+    "tags": [
+      "dns",
+      "coredns"
+    ],
+    "front": "What DNS names do a Service and a pod get?",
+    "back": "Service: `<svc>.<ns>.svc.cluster.local` (A record to the ClusterIP; per-pod records for headless Services). Pod: `<ip-with-dashes>.<ns>.pod.cluster.local`. CoreDNS's config lives in ConfigMap `coredns` in `kube-system`.",
+    "code": "kubectl exec -n apps client -- nslookup api.apps.svc.cluster.local"
+  },
+  {
+    "id": "cka-fc-020",
+    "domain": 4,
+    "tags": [
+      "pv",
+      "pvc"
+    ],
+    "front": "What makes a PVC bind to a specific PersistentVolume?",
+    "back": "Same `storageClassName`, a compatible access mode, enough capacity, and a matching `selector` if the claim has one. `spec.volumeName` on the claim (or `claimRef` on the PV) pre-binds them.",
+    "code": "kubectl get pv,pvc -A"
+  },
+  {
+    "id": "cka-fc-021",
+    "domain": 4,
+    "tags": [
+      "pv"
+    ],
+    "front": "What happens to a PV with reclaim policy `Retain` when its claim is deleted?",
+    "back": "The PV becomes `Released` and keeps its data; it is not offered to new claims until an administrator cleans it up and removes `spec.claimRef`. `Delete` removes the volume and its backing storage.",
+    "code": "kubectl patch pv reports-pv -p '{\"spec\":{\"claimRef\":null}}'"
+  },
+  {
+    "id": "cka-fc-022",
+    "domain": 4,
+    "tags": [
+      "storageclass"
+    ],
+    "front": "How is the default StorageClass chosen and what does `WaitForFirstConsumer` do?",
+    "back": "The class annotated `storageclass.kubernetes.io/is-default-class: \"true\"` is used for claims without `storageClassName`. `WaitForFirstConsumer` delays binding/provisioning until a pod using the claim is scheduled, so the volume is created where the pod runs.",
+    "code": "kubectl patch sc local-path -p '{\"metadata\":{\"annotations\":{\"storageclass.kubernetes.io/is-default-class\":\"true\"}}}'"
+  },
+  {
+    "id": "cka-fc-023",
+    "domain": 5,
+    "tags": [
+      "control-plane"
+    ],
+    "front": "How do you troubleshoot a control-plane component on a kubeadm cluster?",
+    "back": "They are static pods: check `/etc/kubernetes/manifests/<component>.yaml`, the pod in `kube-system`, and if the API server is down, `crictl ps -a` / `crictl logs <id>` or `/var/log/pods`. The kubelet restarts the pod when the manifest changes.",
+    "code": "crictl ps -a | grep kube-scheduler\ncrictl logs <container-id>"
+  },
+  {
+    "id": "cka-fc-024",
+    "domain": 5,
+    "tags": [
+      "kubelet",
+      "node"
+    ],
+    "front": "A node is NotReady. What are the first commands to run on it?",
+    "back": "`systemctl status kubelet` and `journalctl -u kubelet -f` for the kubelet's error, then check the container runtime (`systemctl status containerd`, `crictl info`) and the kubelet config (`/var/lib/kubelet/config.yaml`, drop-in `/etc/systemd/system/kubelet.service.d/`).",
+    "code": "systemctl status kubelet\njournalctl -u kubelet --no-pager | tail -20"
+  },
+  {
+    "id": "cka-fc-025",
+    "domain": 5,
+    "tags": [
+      "crashloop"
+    ],
+    "front": "What do container exit codes 1, 127, 137 and 143 usually mean?",
+    "back": "1: application error. 127: command not found. 137: killed with SIGKILL (often OOMKilled; check `lastState.terminated.reason`). 143: SIGTERM (graceful stop).",
+    "code": "kubectl get pod worker -o jsonpath='{.status.containerStatuses[0].lastState.terminated}'"
+  },
+  {
+    "id": "cka-fc-026",
+    "domain": 5,
+    "tags": [
+      "logs",
+      "crashloop"
+    ],
+    "front": "How do you read the logs of a container that already crashed?",
+    "back": "`kubectl logs <pod> --previous` (`-p`) shows the last terminated instance; add `-c <container>` for multi-container pods. Events from `kubectl describe pod` complement it.",
+    "code": "kubectl logs deploy/worker -n queue --previous"
+  },
+  {
+    "id": "cka-fc-027",
+    "domain": 5,
+    "tags": [
+      "pending"
+    ],
+    "front": "Where do you find why a pod is Pending?",
+    "back": "In its events: `kubectl describe pod` shows the scheduler's `FailedScheduling` message, e.g. `0/2 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint`. No event at all suggests the scheduler is not running.",
+    "code": "kubectl get events -n analytics --field-selector reason=FailedScheduling"
+  },
+  {
+    "id": "cka-fc-028",
+    "domain": 5,
+    "tags": [
+      "metrics"
+    ],
+    "front": "What does `kubectl top` need and what does it show?",
+    "back": "metrics-server (the Metrics API). It shows current CPU (millicores) and memory usage of pods (`kubectl top pod --sort-by=cpu`, `--containers`) or nodes, not requests or limits.",
+    "code": "kubectl top pod -A --sort-by=memory\nkubectl top node"
+  },
+  {
+    "id": "cka-fc-029",
+    "domain": 5,
+    "tags": [
+      "node"
+    ],
+    "front": "What does `kubectl drain` do and which flags are often needed?",
+    "back": "It cordons the node and evicts its pods (respecting PodDisruptionBudgets). `--ignore-daemonsets` is needed when DaemonSet pods run there, `--delete-emptydir-data` for pods with emptyDir, `--force` for pods without a controller.",
+    "code": "kubectl drain node01 --ignore-daemonsets --delete-emptydir-data\nkubectl uncordon node01"
+  },
+  {
+    "id": "cka-fc-030",
+    "domain": 5,
+    "tags": [
+      "service-troubleshooting",
+      "dns"
+    ],
+    "front": "A pod cannot resolve Service names. What do you check?",
+    "back": "The pod's `/etc/resolv.conf` (nameserver = kube-dns ClusterIP), that CoreDNS pods are Running and the `kube-dns` Service has endpoints, and whether a NetworkPolicy blocks egress to UDP/TCP 53.",
+    "code": "kubectl exec client -- cat /etc/resolv.conf\nkubectl get pods,endpoints -n kube-system -l k8s-app=kube-dns"
+  }
+]

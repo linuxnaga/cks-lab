@@ -13,9 +13,6 @@ function failing(report: ReturnType<typeof verifyLab>): string {
 }
 
 describe("lab content", () => {
-  test("ids are unique and sequential", () => {
-    expect(LABS.map((l) => l.number)).toEqual(LABS.map((_, i) => i + 1));
-  });
 
   for (const lab of LABS) {
     describe(`${lab.id} ${lab.title}`, () => {

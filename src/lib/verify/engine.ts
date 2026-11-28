@@ -7,7 +7,7 @@ import YAML from "yaml";
 import type { Check, Comparator, Lab } from "../types";
 import { MockRuntime } from "../runtime/runtime";
 import { MANIFEST_PATH, parseStaticPod } from "../runtime/control-plane";
-import { deepEqual, queryAll, resolveKind } from "../runtime/k8s";
+import { deepEqual, matchesSelector, parseSelectorString, queryAll, resolveKind } from "../runtime/k8s";
 import { normalizePath } from "../runtime/vfs";
 import { probe } from "../runtime/commands/net";
 import { parseSubject } from "../runtime/rbac";
@@ -203,6 +203,23 @@ export function runCheck(rt: MockRuntime, check: Check): CheckResult {
       const who = `${check.as}${check.groups?.length ? ` (groups ${check.groups.join(",")})` : ""}`;
       const what = `${check.verb} ${check.resource}${check.name ? `/${check.name}` : ""}${check.namespace ? ` in ${check.namespace}` : ""}`;
       return r(res.allowed === check.expect, `${who} ${res.allowed ? "can" : "cannot"} ${what} (expected ${check.expect ? "allowed" : "denied"})`);
+    }
+    case "podCount": {
+      const sel = check.selector ? parseSelectorString(check.selector) : undefined;
+      const wantReady = check.ready ?? (check.phase === undefined ? true : undefined);
+      const wantPhase = check.phase ?? "Running";
+      const isReady = (p: Record<string, unknown>) => (((p.status as Record<string, unknown> | undefined)?.conditions as { type: string; status: string }[] | undefined) ?? []).some((c) => c.type === "Ready" && c.status === "True");
+      const pods = rt.cluster
+        .list("Pod", check.namespace)
+        .filter((p) => matchesSelector(p.metadata.labels, sel))
+        .filter((p) => String(((p as Record<string, unknown>).status as Record<string, unknown> | undefined)?.phase ?? "Pending") === wantPhase)
+        .filter((p) => wantReady === undefined || isReady(p as Record<string, unknown>) === wantReady)
+        .filter((p) => !check.node || (p.spec as Record<string, unknown> | undefined)?.nodeName === check.node);
+      const min = check.min ?? 1;
+      const ok = pods.length >= min && (check.max === undefined || pods.length <= check.max);
+      const what = `${wantPhase}${wantReady === true ? " and Ready" : wantReady === false ? " and not Ready" : ""} pods${check.selector ? ` matching ${check.selector}` : ""} in ${check.namespace}${check.node ? ` on ${check.node}` : ""}`;
+      const range = check.max === undefined ? `at least ${min}` : min === check.max ? `exactly ${min}` : `${min}-${check.max}`;
+      return r(ok, `${pods.length} ${what} (expected ${range})`);
     }
   }
 }
