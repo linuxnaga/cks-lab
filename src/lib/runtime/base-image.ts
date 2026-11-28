@@ -2,6 +2,7 @@
  * The default node image every lab starts from: a kubeadm control plane node
  * running Kubernetes v1.31 with containerd, Falco and AppArmor installed.
  */
+import { seedHostFiles } from "./host-files";
 import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs } from "./vfs";
@@ -587,6 +588,16 @@ export function renderTemplates(content: string, vfs: Vfs): string {
     .replace(/\{\{key:([^}]+)\}\}/g, (_m, keyId: string) => makeKey(keyId.trim()).trimEnd());
 }
 
+/** Profiles the distribution loads at boot (their sources live outside /etc/apparmor.d in the simulator). */
+export const BASE_APPARMOR_PROFILES: Record<string, "enforce" | "complain"> = {
+  "/usr/bin/man": "enforce",
+  "/usr/sbin/chronyd": "enforce",
+  "/usr/sbin/tcpdump": "enforce",
+  "cri-containerd.apparmor.d": "enforce",
+  lsb_release: "enforce",
+  nvidia_modprobe: "enforce",
+};
+
 export function buildBaseNode(setup: LabSetup = {}): BaseNode {
   const vfs = new Vfs(undefined, () => Date.UTC(2026, 0, 15, 9, 0, 0));
   const dirs: [string, string?, string?][] = [
@@ -684,9 +695,7 @@ export function buildBaseNode(setup: LabSetup = {}): BaseNode {
   vfs.put("/etc/hostname", `${setup.hostname ?? "controlplane"}\n`);
   vfs.put("/etc/hosts", `127.0.0.1 localhost\n${NODE_IP} controlplane\n${WORKER_IP} node01\n`);
   vfs.put("/etc/os-release", 'PRETTY_NAME="Ubuntu 22.04.4 LTS"\nNAME="Ubuntu"\nVERSION_ID="22.04"\nVERSION="22.04.4 LTS (Jammy Jellyfish)"\nID=ubuntu\n');
-  vfs.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\netcd:x:998:998:etcd user:/var/lib/etcd:/usr/sbin/nologin\ncandidate:x:1000:1000::/home/candidate:/bin/bash\n");
-  vfs.put("/etc/group", "root:x:0:\netcd:x:998:\ncandidate:x:1000:\n");
-  vfs.put("/etc/shadow", "root:*:19700:0:99999:7:::\ncandidate:!:19700:0:99999:7:::\n", "640", "root:shadow");
+  seedHostFiles(vfs, binaryContent);
   vfs.put("/var/lib/etcd/member/snap/db", "etcd-bbolt-database\n", "600");
   vfs.put("/var/log/syslog", "");
   vfs.put("/root/.bashrc", "alias k=kubectl\nexport do=\"--dry-run=client -o yaml\"\nsource <(kubectl completion bash)\ncomplete -o default -F __start_kubectl k\n");
@@ -705,15 +714,11 @@ export function buildBaseNode(setup: LabSetup = {}): BaseNode {
     if (c.owner) vfs.chown(c.path, c.owner);
   }
 
-  const apparmorLoaded: Record<string, "enforce" | "complain"> = {
-    "/usr/bin/man": "enforce",
-    "/usr/sbin/chronyd": "enforce",
-    "/usr/sbin/tcpdump": "enforce",
-    "cri-containerd.apparmor.d": "enforce",
-    lsb_release: "enforce",
-    nvidia_modprobe: "enforce",
-  };
-  for (const p of setup.apparmorLoaded ?? []) apparmorLoaded[p] = "enforce";
+  const apparmorLoaded: Record<string, "enforce" | "complain"> = { ...BASE_APPARMOR_PROFILES };
+  for (const p of setup.apparmorLoaded ?? []) {
+    const file = vfs.walk("/etc/apparmor.d").find((f) => vfs.isFile(f) && new RegExp(`^\\s*(profile\\s+)?${p.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}\\s.*flags=\\([^)]*complain`, "m").test(vfs.read(f)));
+    apparmorLoaded[p] = file ? "complain" : "enforce";
+  }
 
   return { vfs, resources: [BASE_RESOURCES, ...(setup.resources ?? [])], kubeletConfig, apparmorLoaded };
 }

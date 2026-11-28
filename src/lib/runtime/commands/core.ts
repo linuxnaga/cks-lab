@@ -1,7 +1,7 @@
 /** GNU coreutils-like commands for the mock node. */
 import type { Command, CmdCtx } from "../shell";
 import { abs, fail, ok, parseArgs, readInput, C } from "./util";
-import { modeToString, basename, normalizePath } from "../vfs";
+import { modeToString, basename, normalizeMode, normalizePath } from "../vfs";
 import { fromBase64, sha256, sha512, toBase64 } from "../crypto";
 
 function lines(text: string): string[] {
@@ -219,20 +219,28 @@ const mv: Command = (ctx) => {
 };
 
 function symbolicMode(current: string, spec: string): string | null {
-  const bits = current.padStart(3, "0").slice(-3).split("").map(Number);
+  const full = current.padStart(4, "0").slice(-4).split("").map(Number);
+  const bits = full.slice(1);
+  let special = full[0];
   for (const part of spec.split(",")) {
-    const m = part.match(/^([ugoa]*)([+\-=])([rwx]*)$/);
+    const m = part.match(/^([ugoa]*)([+\-=])([rwxst]*)$/);
     if (!m) return null;
     const who = m[1] || "a";
     const val = (m[3].includes("r") ? 4 : 0) + (m[3].includes("w") ? 2 : 0) + (m[3].includes("x") ? 1 : 0);
     const idx = [...new Set(who.replace("a", "ugo").split(""))].map((w) => "ugo".indexOf(w));
+    let sp = 0;
+    if (m[3].includes("s")) sp |= (idx.includes(0) ? 4 : 0) | (idx.includes(1) ? 2 : 0);
+    if (m[3].includes("t")) sp |= 1;
     for (const i of idx) {
       if (m[2] === "+") bits[i] |= val;
       else if (m[2] === "-") bits[i] &= ~val;
       else bits[i] = val;
     }
+    if (m[2] === "+") special |= sp;
+    else if (m[2] === "-") special &= ~sp;
+    else special = (special & ~((idx.includes(0) ? 4 : 0) | (idx.includes(1) ? 2 : 0) | (idx.includes(2) ? 1 : 0))) | sp;
   }
-  return bits.join("");
+  return normalizeMode(`${special}${bits.join("")}`);
 }
 
 const chmod: Command = (ctx) => {
@@ -246,7 +254,7 @@ const chmod: Command = (ctx) => {
     const targets = a.flags.R && node.type === "dir" ? [p, ...ctx.rt.vfs.walk(p)] : [p];
     for (const t of targets) {
       const n = ctx.rt.vfs.stat(t)!;
-      const next = /^[0-7]{3,4}$/.test(mode) ? mode.slice(-3) : symbolicMode(n.mode, mode);
+      const next = /^[0-7]{3,4}$/.test(mode) ? normalizeMode(mode) : symbolicMode(n.mode, mode);
       if (!next) return fail(`chmod: invalid mode: '${mode}'`);
       ctx.rt.vfs.chmod(t, next);
     }
@@ -811,12 +819,14 @@ const find: Command = (ctx) => {
       maxDepth = Number(v);
       i++;
     } else if (a === "-perm") {
-      const want = v.replace(/^[-/]/, "");
+      const raw = v.replace(/^[-/]/, "");
+      const sym: Record<string, string> = { "u=s": "4000", "g=s": "2000", "u+s": "4000", "g+s": "2000", "o=t": "1000", "+t": "1000" };
+      const want = (sym[raw] ?? raw).padStart(4, "0").slice(-4);
       preds.push((p) => {
-        const mode = ctx.rt.vfs.stat(p)!.mode;
-        if (v.startsWith("-")) return [0, 1, 2].every((k) => (Number(mode[k]) & Number(want.padStart(3, "0")[k])) === Number(want.padStart(3, "0")[k]));
-        if (v.startsWith("/")) return [0, 1, 2].some((k) => (Number(mode[k]) & Number(want.padStart(3, "0")[k])) !== 0);
-        return mode === want.slice(-3);
+        const mode = ctx.rt.vfs.stat(p)!.mode.padStart(4, "0").slice(-4);
+        if (v.startsWith("-")) return [0, 1, 2, 3].every((k) => (Number(mode[k]) & Number(want[k])) === Number(want[k]));
+        if (v.startsWith("/")) return [0, 1, 2, 3].some((k) => (Number(mode[k]) & Number(want[k])) !== 0);
+        return mode === want;
       });
       i++;
     } else if (a === "-user") {
@@ -834,7 +844,7 @@ const find: Command = (ctx) => {
     for (const x of all) {
       const depth = x === p ? 0 : x.slice(p.length).split("/").filter(Boolean).length;
       if (depth > maxDepth) continue;
-      if (preds.every((f) => f(x))) out.push(r === "." ? (x === p ? "." : "." + x.slice(p === "/" ? 0 : p.length)) : r.replace(/\/$/, "") + x.slice(p.length));
+      if (preds.every((f) => f(x))) out.push(r === "." ? (x === p ? "." : "." + x.slice(p === "/" ? 0 : p.length)) : p === "/" && r.startsWith("/") ? x : r.replace(/\/$/, "") + x.slice(p.length));
     }
   }
   return ok(joinLines(out));
@@ -921,8 +931,9 @@ const help: Command = () =>
       C.bold("CKS Mock Node - available commands"),
       "",
       `${C.cyan("Kubernetes")}   kubectl (k), kubeadm, kubelet, crictl, etcdctl`,
-      `${C.cyan("Security")}     kube-bench, trivy, falco, apparmor_parser, aa-status, openssl, sha256sum, sha512sum`,
-      `${C.cyan("System")}       systemctl, journalctl, service, ps, ss, netstat, curl, wget, nc`,
+      `${C.cyan("Security")}     kube-bench, trivy, falco, apparmor_parser, aa-status, aa-enforce, aa-complain, openssl, sha256sum, sha512sum`,
+      `${C.cyan("System")}       systemctl, journalctl, service, ps, ss, netstat, curl, wget, nc, apt, dpkg, reboot`,
+      `${C.cyan("Host")}         sysctl, lsmod, modprobe, rmmod, ufw, useradd, usermod, userdel, gpasswd, passwd, chage, getent, id, sudo -l, visudo -c, sshd -T`,
       `${C.cyan("Files")}        ls, cat, cd, pwd, mkdir, touch, rm, cp, mv, chmod, chown, stat, find, tree, vi, vim, nano`,
       `${C.cyan("Text")}         grep, sed, awk, cut, sort, uniq, tr, head, tail, wc, base64, diff, tee, xargs, echo`,
       "",

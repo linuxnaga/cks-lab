@@ -6,6 +6,12 @@ import YAML from "yaml";
 import { type K8sObject, KINDS, clone, deepEqual, kindInfo, matchesSelector, shortHash, isValidCidr, type LabelSelector } from "./k8s";
 import { NODE_IP, WORKER_IP } from "./control-plane";
 import { toBase64 } from "./crypto";
+import { SAFE_POD_SYSCTLS, sysctlAllowed } from "./host";
+import { parseSeccompProfile, seccompAction } from "./seccomp";
+
+function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
+  return obj?.[key] === true || obj?.[key] === "true";
+}
 
 export class ApiError extends Error {
   constructor(message: string, public code = 422) {
@@ -18,6 +24,8 @@ export interface ClusterEnv {
   apparmorLoaded(profile: string): boolean;
   fileExists(path: string): boolean;
   readFile(path: string): string | undefined;
+  /** Configuration the running kubelet loaded. */
+  kubeletConfig?(): Record<string, unknown>;
   encryptionProvider?(): string;
 }
 
@@ -36,6 +44,14 @@ export interface ClusterState {
   rv: number;
   /** How each Secret is stored in etcd ("identity" or e.g. "aescbc:v1:key1"). */
   storage?: Record<string, string>;
+  /** Runtime state of running pods, by pod uid: settings fixed at container creation and files written inside. */
+  containers?: Record<string, ContainerRuntime>;
+}
+
+export interface ContainerRuntime {
+  /** kubelet seccompDefault at the time the containers were created. */
+  seccompDefault: boolean;
+  files: Record<string, string>;
 }
 
 export interface ApplyResult {
@@ -323,6 +339,12 @@ export class Cluster {
     const info = kindInfo(o.kind)!;
     if (info.namespaced) o.metadata.namespace ??= "default";
     const warnings: string[] = [];
+    const tmplMeta = o.kind === "Pod" ? o.metadata : ((o.spec as Spec | undefined)?.template as { metadata?: K8sObject["metadata"] } | undefined)?.metadata;
+    const prefix = o.kind === "Pod" ? "metadata" : "spec.template.metadata";
+    for (const key of Object.keys(tmplMeta?.annotations ?? {})) {
+      if (key.startsWith("container.apparmor.security.beta.kubernetes.io/")) warnings.push(`Warning: ${prefix}.annotations[${key}]: deprecated since v1.30; use the "appArmorProfile" field instead`);
+      if (key === "seccomp.security.alpha.kubernetes.io/pod" || key.startsWith("container.seccomp.security.alpha.kubernetes.io/")) warnings.push(`Warning: ${prefix}.annotations[${key}]: non-functional in v1.27+; use the "seccompProfile" field instead`);
+    }
     const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
     if (existing && mode === "create") throw new ApiError(`${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${o.metadata.name}" already exists`, 409);
     if (!existing && mode === "replace") throw new ApiError(`${info.plural} "${o.metadata.name}" not found`, 404);
@@ -422,7 +444,29 @@ export class Cluster {
     return onControlPlane ? `10.244.0.${n % 250 + 2}` : `10.244.1.${n % 250 + 2}`;
   }
 
+  /** Runtime state of a pod's containers (created on first use). */
+  containerRuntime(pod: K8sObject): ContainerRuntime {
+    const map = (this.state.containers ??= {});
+    const uid = String(pod.metadata.uid ?? `${pod.metadata.namespace}/${pod.metadata.name}`);
+    return (map[uid] ??= { seccompDefault: queryBool(this.env.kubeletConfig?.(), "seccompDefault"), files: {} });
+  }
+
+  /** Every container is recreated (node reboot): settings fixed at creation are picked up again. */
+  restartContainers(): void {
+    this.state.containers = {};
+    for (const pod of this.list("Pod", null)) {
+      const st = (pod as Record<string, unknown>).status as Spec | undefined;
+      if (st?.reason === "SysctlForbidden") continue;
+      this.containerRuntime(pod);
+    }
+    this.reconcile();
+  }
+
   reconcile(): void {
+    if (this.state.containers) {
+      const live = new Set(this.list("Pod", null).map((p) => String(p.metadata.uid ?? `${p.metadata.namespace}/${p.metadata.name}`)));
+      for (const uid of Object.keys(this.state.containers)) if (!live.has(uid)) delete this.state.containers[uid];
+    }
     for (const ns of this.list("Namespace")) this.ensureDefaultSa(ns.metadata.name);
     for (const kind of ["Deployment", "DaemonSet", "StatefulSet"]) {
       for (const w of this.list(kind, null)) this.reconcileWorkload(w);
@@ -492,6 +536,19 @@ export class Cluster {
     status.startTime ??= pod.metadata.creationTimestamp;
     const problems: { reason: string; message: string; phase: string }[] = [];
     const podSc = (spec.securityContext ?? {}) as Spec;
+    if (status.reason === "SysctlForbidden") return;
+    const allowedUnsafe = ((this.env.kubeletConfig?.() as Spec | undefined)?.allowedUnsafeSysctls as string[] | undefined) ?? [];
+    const forbidden = ((podSc.sysctls as { name?: string }[] | undefined) ?? []).map((x) => String(x.name ?? "")).find((n) => !SAFE_POD_SYSCTLS.includes(n) && !sysctlAllowed(n, allowedUnsafe));
+    if (forbidden) {
+      status.phase = "Failed";
+      status.reason = "SysctlForbidden";
+      status.message = `Pod was rejected: forbidden sysctl: "${forbidden}" not allowlisted`;
+      status.containerStatuses = undefined;
+      status.conditions = [{ type: "Ready", status: "False" }];
+      (pod as Record<string, unknown>).status = status;
+      this.event(pod, "Warning", "SysctlForbidden", `forbidden sysctl: "${forbidden}" not allowlisted`);
+      return;
+    }
     for (const c of (spec.containers as Container[]) ?? []) {
       const sc = (c.securityContext ?? {}) as Spec;
       // AppArmor (field and legacy annotation)
@@ -509,6 +566,12 @@ export class Cluster {
         const path = `/var/lib/kubelet/seccomp/${sp.localhostProfile ?? ""}`;
         if (!sp.localhostProfile || !this.env.fileExists(path)) {
           problems.push({ phase: "Pending", reason: "CreateContainerError", message: `failed to generate seccomp spec opts: cannot load seccomp profile "${path}": open ${path}: no such file or directory` });
+        } else {
+          const prof = parseSeccompProfile(this.env.readFile(path) ?? "");
+          if (prof.error) problems.push({ phase: "Pending", reason: "CreateContainerError", message: `failed to generate seccomp spec opts: decoding seccomp profile failed: ${prof.error}` });
+          else if (seccompAction(prof.profile!, "execve") !== "allow") {
+            problems.push({ phase: "Running", reason: "CrashLoopBackOff", message: `failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: error starting container process: exec /docker-entrypoint.sh: operation not permitted: unknown` });
+          }
         }
       }
       if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
@@ -528,6 +591,7 @@ export class Cluster {
       }
     }
     const p = problems[0];
+    if (!p) this.containerRuntime(pod);
     const containers = ((spec.containers as Container[]) ?? []).map((c) => ({
       name: c.name,
       image: c.image,
