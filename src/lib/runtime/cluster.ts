@@ -8,6 +8,7 @@ import { NODE_IP, WORKER_IP } from "./control-plane";
 import { toBase64 } from "./crypto";
 import { SAFE_POD_SYSCTLS, sysctlAllowed } from "./host";
 import { parseSeccompProfile, seccompAction } from "./seccomp";
+import { imageUser } from "./images";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
   return obj?.[key] === true || obj?.[key] === "true";
@@ -27,7 +28,20 @@ export interface ClusterEnv {
   /** Configuration the running kubelet loaded. */
   kubeletConfig?(): Record<string, unknown>;
   encryptionProvider?(): string;
+  /** Cluster-wide Pod Security defaults and exemptions from the API server's AdmissionConfiguration. */
+  podSecurityDefaults?(): PodSecurityDefaults | undefined;
 }
+
+export interface PodSecurityDefaults {
+  enforce?: string;
+  warn?: string;
+  audit?: string;
+  exemptNamespaces: string[];
+  exemptRuntimeClasses: string[];
+  exemptUsernames: string[];
+}
+
+const PSA_LEVELS = ["privileged", "baseline", "restricted"];
 
 export interface ClusterEvent {
   object: string; // Kind/ns/name
@@ -61,6 +75,18 @@ export interface ApplyResult {
 }
 
 const DNS1123 = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
+
+/** API validation of container security contexts that the API server rejects outright. */
+function validateContainerSecurity(spec: Record<string, unknown>, path: string, invalid: (field: string, msg: string) => Error): void {
+  for (const list of ["initContainers", "containers"]) {
+    ((spec[list] as { securityContext?: Record<string, unknown> }[] | undefined) ?? []).forEach((c, i) => {
+      const sc = c.securityContext ?? {};
+      if (sc.allowPrivilegeEscalation === false && sc.privileged === true) throw invalid(`${path}.${list}[${i}].securityContext`, "Invalid value: \"privileged\": cannot set `allowPrivilegeEscalation` to false and `privileged` to true");
+      const caps = ((sc.capabilities as { add?: string[] } | undefined)?.add ?? []).map((x) => x.replace(/^CAP_/, ""));
+      if (sc.allowPrivilegeEscalation === false && caps.includes("SYS_ADMIN")) throw invalid(`${path}.${list}[${i}].securityContext`, "Invalid value: \"CAP_SYS_ADMIN\": cannot set `allowPrivilegeEscalation` to false and `capabilities.Add` CAP_SYS_ADMIN");
+    });
+  }
+}
 
 export function objKey(kind: string, name: string, namespace?: string): string {
   const info = kindInfo(kind);
@@ -216,6 +242,7 @@ export class Cluster {
           if (!c.name) throw invalid(`spec.containers[${i}].name`, "Required value");
           if (!c.image) throw invalid(`spec.containers[${i}].image`, "Required value");
         });
+        validateContainerSecurity(spec, "spec", invalid);
         break;
       }
       case "Deployment":
@@ -226,6 +253,7 @@ export class Cluster {
         if (!sel) throw invalid("spec.selector", "Required value");
         if (!tmpl?.spec?.containers) throw invalid("spec.template.spec.containers", "Required value");
         if (!matchesSelector(tmpl.metadata?.labels, sel)) throw invalid("spec.template.metadata.labels", `Invalid value: ${JSON.stringify(tmpl.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``);
+        validateContainerSecurity(tmpl.spec, "spec.template.spec", invalid);
         break;
       }
       case "NetworkPolicy": {
@@ -280,6 +308,40 @@ export class Cluster {
     }
   }
 
+  /** Effective Pod Security levels for pods in a namespace: its labels, else the AdmissionConfiguration defaults. */
+  podSecurityLevels(ns: string, runtimeClass?: string): { enforce?: string; warn?: string; audit?: string; version: Record<string, string> } {
+    const labels = this.namespaceLabels(ns);
+    const d = this.env.podSecurityDefaults?.();
+    if (d && (d.exemptNamespaces.includes(ns) || (runtimeClass && d.exemptRuntimeClasses.includes(runtimeClass)))) return { version: {} };
+    const pick = (m: "enforce" | "warn" | "audit") => labels[`pod-security.kubernetes.io/${m}`] ?? d?.[m];
+    const ver = (m: string) => labels[`pod-security.kubernetes.io/${m}-version`] ?? "latest";
+    return { enforce: pick("enforce"), warn: pick("warn"), audit: pick("audit"), version: { enforce: ver("enforce"), warn: ver("warn"), audit: ver("audit") } };
+  }
+
+  /** Validates Pod Security labels on a namespace and warns about existing pods that violate a new enforce level. */
+  namespaceLabelWarnings(o: K8sObject, existing: K8sObject | undefined): string[] {
+    const labels = o.metadata.labels ?? {};
+    for (const m of ["enforce", "warn", "audit"]) {
+      const key = `pod-security.kubernetes.io/${m}`;
+      const v = labels[key];
+      if (v !== undefined && !PSA_LEVELS.includes(v)) throw new ApiError(`The Namespace "${o.metadata.name}" is invalid: metadata.labels[${key}]: Invalid value: "${v}": must be one of privileged, baseline, restricted`);
+      const ver = labels[`${key}-version`];
+      if (ver !== undefined && !/^(latest|v1\.\d+)$/.test(ver)) throw new ApiError(`The Namespace "${o.metadata.name}" is invalid: metadata.labels[${key}-version]: Invalid value: "${ver}": must be "latest" or "v1.x"`);
+    }
+    const level = labels["pod-security.kubernetes.io/enforce"];
+    const old = existing?.metadata.labels?.["pod-security.kubernetes.io/enforce"];
+    if (!existing || !level || level === old) return [];
+    const d = this.env.podSecurityDefaults?.();
+    if (d?.exemptNamespaces.includes(o.metadata.name)) return [];
+    const bad = this.list("Pod", o.metadata.name)
+      .filter((p) => !(d && d.exemptRuntimeClasses.includes(String((p.spec as Spec | undefined)?.runtimeClassName ?? ""))))
+      .map((p) => ({ name: p.metadata.name, v: this.podSecurityViolations((p.spec ?? {}) as Spec, level) }))
+      .filter((x) => x.v.length);
+    if (!bad.length) return [];
+    const version = labels["pod-security.kubernetes.io/enforce-version"] ?? "latest";
+    return [`Warning: existing pods in namespace "${o.metadata.name}" violate the new PodSecurity enforce level "${level}:${version}"`, ...bad.map((b) => `Warning: ${b.name}: ${b.v.map((x) => x.replace(/ \(.*\)$/, "")).join(", ")}`)];
+  }
+
   /** Pod Security Admission. Returns violations for the namespace level (enforce/warn/audit). */
   podSecurityViolations(podSpec: Spec, level: string): string[] {
     const v: string[] = [];
@@ -296,13 +358,25 @@ export class Cluster {
     if (badCaps.length) v.push(`non-default capabilities (capabilities ${badCaps.map((c) => `"${c}"`).join(", ")} must not be added)`);
     const hostPorts = containers.flatMap((c) => (c.ports ?? []).filter((p) => (p as Spec).hostPort)).length;
     if (hostPorts) v.push("hostPort (containers must not set hostPort)");
+    const aaUnconfined = [(podSc.appArmorProfile as Spec | undefined)?.type, ...containers.map((c) => ((c.securityContext as Spec | undefined)?.appArmorProfile as Spec | undefined)?.type)].includes("Unconfined");
+    if (aaUnconfined) v.push('forbidden AppArmor profile (appArmorProfile.type must not be "Unconfined")');
+    const unsafe = ((podSc.sysctls as { name?: string }[] | undefined) ?? []).map((x) => String(x.name ?? "")).filter((n) => !SAFE_POD_SYSCTLS.includes(n));
+    if (unsafe.length) v.push(`forbidden sysctls (${unsafe.join(", ")})`);
+    const scUnconfined = [(podSc.seccompProfile as Spec | undefined)?.type, ...containers.map((c) => ((c.securityContext as Spec | undefined)?.seccompProfile as Spec | undefined)?.type)].includes("Unconfined");
+    if (scUnconfined && level === "baseline") v.push('seccompProfile (pod or container must not set securityContext.seccompProfile.type to "Unconfined")');
     if (level === "restricted") {
       const noEsc = containers.filter((c) => (c.securityContext as Spec | undefined)?.allowPrivilegeEscalation !== false).map((c) => c.name);
       if (noEsc.length) v.push(`allowPrivilegeEscalation != false (container${noEsc.length > 1 ? "s" : ""} ${noEsc.map((n) => `"${n}"`).join(", ")} must set securityContext.allowPrivilegeEscalation=false)`);
-      const noDrop = containers.filter((c) => !((((c.securityContext as Spec | undefined)?.capabilities as Spec | undefined)?.drop as string[] | undefined) ?? []).includes("ALL")).map((c) => c.name);
-      if (noDrop.length) v.push(`unrestricted capabilities (container${noDrop.length > 1 ? "s" : ""} ${noDrop.map((n) => `"${n}"`).join(", ")} must set securityContext.capabilities.drop=["ALL"])`);
+      const caps = (c: Container) => ((c.securityContext as Spec | undefined)?.capabilities ?? {}) as { add?: string[]; drop?: string[] };
+      const capIssues = containers.flatMap((c) => [
+        ...(!(caps(c).drop ?? []).includes("ALL") ? [`container "${c.name}" must set securityContext.capabilities.drop=["ALL"]`] : []),
+        ...(caps(c).add ?? []).filter((x) => x.replace(/^CAP_/, "") !== "NET_BIND_SERVICE").map((x) => `container "${c.name}" must not include "${x}" in securityContext.capabilities.add`),
+      ]);
+      if (capIssues.length) v.push(`unrestricted capabilities (${capIssues.join("; ")})`);
       const nonRoot = containers.filter((c) => ((c.securityContext as Spec | undefined)?.runAsNonRoot ?? podSc.runAsNonRoot) !== true).map((c) => c.name);
       if (nonRoot.length) v.push(`runAsNonRoot != true (pod or container${nonRoot.length > 1 ? "s" : ""} ${nonRoot.map((n) => `"${n}"`).join(", ")} must set securityContext.runAsNonRoot=true)`);
+      const rootUser = [...(podSc.runAsUser === 0 ? ["pod"] : []), ...containers.filter((c) => (c.securityContext as Spec | undefined)?.runAsUser === 0).map((c) => `container "${c.name}"`)];
+      if (rootUser.length) v.push(`runAsUser=0 (${rootUser.join(", ")} must not set runAsUser=0)`);
       const seccompOk = (c: Container) => {
         const t = (((c.securityContext as Spec | undefined)?.seccompProfile as Spec | undefined)?.type ?? (podSc.seccompProfile as Spec | undefined)?.type) as string | undefined;
         return t === "RuntimeDefault" || t === "Localhost";
@@ -315,17 +389,15 @@ export class Cluster {
 
   private admitPod(pod: K8sObject, warnings: string[]): void {
     const ns = pod.metadata.namespace ?? "default";
-    const labels = this.namespaceLabels(ns);
     const spec = (pod.spec ?? {}) as Spec;
-    const enforce = labels["pod-security.kubernetes.io/enforce"];
-    const warn = labels["pod-security.kubernetes.io/warn"];
+    const { enforce, warn, version } = this.podSecurityLevels(ns, spec.runtimeClassName as string | undefined);
     if (enforce) {
       const v = this.podSecurityViolations(spec, enforce);
-      if (v.length) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: violates PodSecurity "${enforce}:latest": ${v.join(", ")}`, 403);
+      if (v.length) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: violates PodSecurity "${enforce}:${version.enforce}": ${v.join(", ")}`, 403);
     }
     if (warn) {
       const v = this.podSecurityViolations(spec, warn);
-      if (v.length) warnings.push(`Warning: would violate PodSecurity "${warn}:latest": ${v.join(", ")}`);
+      if (v.length) warnings.push(`Warning: would violate PodSecurity "${warn}:${version.warn}": ${v.join(", ")}`);
     }
     const rc = spec.runtimeClassName as string | undefined;
     if (rc && !this.get("RuntimeClass", rc)) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: pod rejected: RuntimeClass "${rc}" not found`, 403);
@@ -354,6 +426,7 @@ export class Cluster {
           const s = clone((p.spec ?? {}) as Spec);
           for (const c of (s.containers as Container[]) ?? []) delete c.image;
           delete s.nodeName;
+          if ((s.serviceAccountName ?? "default") === "default") delete s.serviceAccountName;
           return s;
         };
         if (!deepEqual(strip(existing), strip(o))) {
@@ -362,15 +435,16 @@ export class Cluster {
       }
       this.admitPod(o, warnings);
     }
+    if (o.kind === "Namespace") warnings.push(...this.namespaceLabelWarnings(o, existing));
     if (o.kind === "Deployment" || o.kind === "DaemonSet" || o.kind === "StatefulSet") {
       const ns = o.metadata.namespace!;
-      const labels = this.namespaceLabels(ns);
       const tmplSpec = ((o.spec as Spec).template as Spec).spec as Spec;
-      for (const lvl of ["enforce", "warn"]) {
-        const level = labels[`pod-security.kubernetes.io/${lvl}`];
+      const levels = this.podSecurityLevels(ns, tmplSpec.runtimeClassName as string | undefined);
+      for (const lvl of ["enforce", "warn"] as const) {
+        const level = levels[lvl];
         if (!level) continue;
         const v = this.podSecurityViolations(tmplSpec, level);
-        if (v.length) warnings.push(`Warning: would violate PodSecurity "${level}:latest": ${v.join(", ")}`);
+        if (v.length) warnings.push(`Warning: would violate PodSecurity "${level}:${levels.version[lvl]}": ${v.join(", ")}`);
       }
     }
     if (existing) {
@@ -484,13 +558,14 @@ export class Cluster {
     const current = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
     const stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
     // Pod Security enforce blocks pod creation by the ReplicaSet controller.
-    const enforce = this.namespaceLabels(ns)["pod-security.kubernetes.io/enforce"];
+    const psa = this.podSecurityLevels(ns, tmpl.spec.runtimeClassName as string | undefined);
+    const enforce = psa.enforce;
     const violations = enforce ? this.podSecurityViolations(tmpl.spec, enforce) : [];
     if (violations.length) {
       this.state.objects = this.state.objects.filter((p) => !stale.includes(p));
       if (!current.length) {
         const already = this.eventsFor(w).some((e) => e.reason === "FailedCreate");
-        if (!already) this.event(w, "Warning", "FailedCreate", `Error creating: pods "${w.metadata.name}-${hash}-xxxxx" is forbidden: violates PodSecurity "${enforce}:latest": ${violations.join(", ")}`);
+        if (!already) this.event(w, "Warning", "FailedCreate", `Error creating: pods "${w.metadata.name}-${hash}-xxxxx" is forbidden: violates PodSecurity "${enforce}:${psa.version.enforce}": ${violations.join(", ")}`);
       }
       (w as Record<string, unknown>).status = { replicas: current.length, readyReplicas: current.length, availableReplicas: current.length };
       return;
@@ -574,11 +649,28 @@ export class Cluster {
           }
         }
       }
+      // runAsNonRoot is verified by the kubelet against the user the container will run as.
+      if ((sc.runAsNonRoot ?? podSc.runAsNonRoot) === true) {
+        const explicit = (sc.runAsUser ?? podSc.runAsUser) as number | undefined;
+        const podRef = `pod: "${pod.metadata.name}_${ns}(${pod.metadata.uid ?? ""})", container: ${c.name}`;
+        if (explicit === 0) problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container's runAsUser breaks non-root policy (${podRef})` });
+        else if (explicit === undefined) {
+          const u = imageUser(c.image ?? "");
+          if (u === "0" || u === "root") problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container has runAsNonRoot and image will run as root (${podRef})` });
+          else if (!/^\d+$/.test(u)) problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container has runAsNonRoot and image has non-numeric user (${u}), cannot verify user is non-root (${podRef})` });
+        }
+      }
       if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
         problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}"` });
       }
-      if (sc.readOnlyRootFilesystem === true && /nginx(?!.*unprivileged)/.test(c.image ?? "") && !((spec.volumes as Spec[]) ?? []).some((v) => v.emptyDir)) {
-        problems.push({ phase: "Running", reason: "CrashLoopBackOff", message: 'nginx: [emerg] mkdir() "/var/cache/nginx/client_temp" failed (30: Read-only file system)' });
+      if (sc.readOnlyRootFilesystem === true && /nginx/.test(c.image ?? "")) {
+        // nginx writes its cache and pid file at startup; those paths need a writable volume.
+        const vols = (spec.volumes as Spec[]) ?? [];
+        const mounts = ((c.volumeMounts as Spec[]) ?? []).filter((m) => m.readOnly !== true && vols.some((v) => v.name === m.name && (v.emptyDir || v.persistentVolumeClaim)));
+        const writable = (path: string) => mounts.some((m) => path === m.mountPath || path.startsWith(String(m.mountPath).replace(/\/$/, "") + "/"));
+        const need = /unprivileged/.test(c.image ?? "") ? [["/tmp/client_temp", 'nginx: [emerg] mkdir() "/tmp/client_temp" failed (30: Read-only file system)']] : [["/var/cache/nginx/client_temp", 'nginx: [emerg] mkdir() "/var/cache/nginx/client_temp" failed (30: Read-only file system)'], ["/var/run/nginx.pid", 'nginx: [emerg] open() "/var/run/nginx.pid" failed (30: Read-only file system)']];
+        const missing = need.find(([path]) => !writable(path) && !(path === "/var/run/nginx.pid" && writable("/run/nginx.pid")));
+        if (missing) problems.push({ phase: "Running", reason: "CrashLoopBackOff", message: missing[1] });
       }
     }
     const rc = spec.runtimeClassName as string | undefined;

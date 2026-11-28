@@ -805,6 +805,7 @@ const find: Command = (ctx) => {
   if (!roots.length) roots.push(".");
   const preds: ((p: string) => boolean)[] = [];
   let maxDepth = Infinity;
+  let exec: { cmd: string[]; batch: boolean } | undefined;
   for (; i < args.length; i++) {
     const a = args[i];
     const v = args[i + 1];
@@ -820,7 +821,7 @@ const find: Command = (ctx) => {
       i++;
     } else if (a === "-perm") {
       const raw = v.replace(/^[-/]/, "");
-      const sym: Record<string, string> = { "u=s": "4000", "g=s": "2000", "u+s": "4000", "g+s": "2000", "o=t": "1000", "+t": "1000" };
+      const sym: Record<string, string> = { "u=s": "4000", "g=s": "2000", "u+s": "4000", "g+s": "2000", "o=t": "1000", "+t": "1000", "o+w": "0002", "o=w": "0002", "g+w": "0020", "g=w": "0020", "o+x": "0001", "a+w": "0222" };
       const want = (sym[raw] ?? raw).padStart(4, "0").slice(-4);
       preds.push((p) => {
         const mode = ctx.rt.vfs.stat(p)!.mode.padStart(4, "0").slice(-4);
@@ -832,6 +833,18 @@ const find: Command = (ctx) => {
     } else if (a === "-user") {
       preds.push((p) => ctx.rt.vfs.stat(p)!.owner.split(":")[0] === v);
       i++;
+    } else if (a === "-group") {
+      preds.push((p) => ctx.rt.vfs.stat(p)!.owner.split(":")[1] === v);
+      i++;
+    } else if (a === "-nouser" || a === "-nogroup") {
+      const db = ctx.rt.vfs.isFile(a === "-nouser" ? "/etc/passwd" : "/etc/group") ? ctx.rt.vfs.read(a === "-nouser" ? "/etc/passwd" : "/etc/group") : "";
+      const names = new Set(db.split("\n").filter(Boolean).flatMap((l) => [l.split(":")[0], l.split(":")[2]]));
+      preds.push((p) => !names.has(ctx.rt.vfs.stat(p)!.owner.split(":")[a === "-nouser" ? 0 : 1]));
+    } else if (a === "-exec") {
+      const end = args.findIndex((x, k) => k > i && (x === ";" || x === "\\;" || x === "+"));
+      if (end < 0) return fail("find: missing argument to `-exec'");
+      exec = { cmd: args.slice(i + 1, end), batch: args[end] === "+" };
+      i = end;
     } else if (a === "-newer" || a === "-mmin" || a === "-mtime") {
       i++;
     }
@@ -846,6 +859,18 @@ const find: Command = (ctx) => {
       if (depth > maxDepth) continue;
       if (preds.every((f) => f(x))) out.push(r === "." ? (x === p ? "." : "." + x.slice(p === "/" ? 0 : p.length)) : p === "/" && r.startsWith("/") ? x : r.replace(/\/$/, "") + x.slice(p.length));
     }
+  }
+  if (exec) {
+    const q = (x: string) => (/[\s'"$]/.test(x) ? `'${x.replace(/'/g, "'\\''")}'` : x);
+    const runs = exec.batch ? [exec.cmd.flatMap((c) => (c === "{}" ? out : [c]))] : out.map((m) => exec!.cmd.map((c) => c.replace(/\{\}/g, m)));
+    let text = "";
+    let code = 0;
+    for (const argv of runs) {
+      const res = ctx.run(argv.map(q).join(" "));
+      text += res.output;
+      if (res.code) code = 1;
+    }
+    return { stdout: text, code };
   }
   return ok(joinLines(out));
 };

@@ -4,6 +4,7 @@ import type { K8sObject } from "./k8s";
 import { apparmorAllows, apparmorAllowsNetwork, parseApparmorProfile, type Access } from "./apparmor";
 import { COMMAND_SYSCALLS, parseSeccompProfile, RUNTIME_DEFAULT_BLOCKED, seccompAction, type SeccompOutcome } from "./seccomp";
 import { DEFAULT_SYSCTLS, isNamespacedSysctl } from "./host";
+import { imageUser } from "./images";
 
 type Spec = Record<string, unknown>;
 
@@ -17,6 +18,30 @@ export interface Confinement {
   file(path: string, access: Access): boolean;
   network(): boolean;
   sysctl(name: string): string | undefined;
+  /** Capability sets of the container's main process. */
+  caps: { bounding: string[]; effective: string[] };
+  noNewPrivs: boolean;
+  uid: number;
+}
+
+/** Linux capabilities by bit number. */
+export const CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE"];
+
+/** containerd's default capability set for unprivileged containers. */
+export const DEFAULT_CAPS = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID", "SETFCAP", "SETPCAP", "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE"];
+
+export function capHex(caps: string[]): string {
+  let n = 0n;
+  for (const c of caps) {
+    const i = CAPABILITIES.indexOf(c.replace(/^CAP_/, ""));
+    if (i >= 0) n |= 1n << BigInt(i);
+  }
+  return n.toString(16).padStart(16, "0");
+}
+
+export function capDecode(hex: string): string[] {
+  const n = BigInt("0x" + hex.replace(/^0x/, ""));
+  return CAPABILITIES.filter((_, i) => (n >> BigInt(i)) & 1n);
 }
 
 function rulesFor(rt: MockRuntime, profile: string): string[] | undefined {
@@ -55,7 +80,18 @@ export function confinementOf(rt: MockRuntime, pod: K8sObject, container: Spec):
   const localProfile = seccomp.path && rt.vfs.isFile(seccomp.path) ? parseSeccompProfile(rt.vfs.read(seccomp.path)).profile : undefined;
   const sysctls = Object.fromEntries((((podSc.sysctls as { name: string; value: string }[] | undefined) ?? []).map((s) => [s.name, String(s.value)])));
   const enforce = mode === "enforce" && !!rules;
+  const capSpec = (sc.capabilities ?? {}) as { add?: string[]; drop?: string[] };
+  const norm = (x: string) => x.replace(/^CAP_/, "").toUpperCase();
+  const drop = (capSpec.drop ?? []).map(norm);
+  let bounding = privileged ? [...CAPABILITIES] : DEFAULT_CAPS.filter((c) => !drop.includes("ALL") && !drop.includes(c));
+  if (!privileged) for (const c of (capSpec.add ?? []).map(norm)) if (CAPABILITIES.includes(c) && !bounding.includes(c)) bounding.push(c);
+  bounding = CAPABILITIES.filter((c) => bounding.includes(c));
+  const uid = Number(sc.runAsUser ?? podSc.runAsUser ?? imageUser(String(container.image ?? "")));
+  const noNewPrivs = !privileged && sc.allowPrivilegeEscalation === false;
   return {
+    caps: { bounding, effective: uid === 0 || Number.isNaN(uid) ? bounding : [] },
+    noNewPrivs,
+    uid: Number.isNaN(uid) ? 0 : uid,
     apparmor: { profile, mode, rules },
     seccomp,
     privileged,

@@ -9,9 +9,9 @@
 import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs, type VfsState, normalizePath } from "./vfs";
-import { Cluster, type ClusterState } from "./cluster";
+import { Cluster, type ClusterState, type PodSecurityDefaults } from "./cluster";
 import { BASE_APPARMOR_PROFILES, binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
-import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, normalizeSysctlValue, type UfwState } from "./host";
+import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, KUBELET_KERNEL_DEFAULTS, normalizeSysctlValue, type UfwState } from "./host";
 import { effectiveSshd, readSshdConfig } from "./sshd";
 import { parseApparmorProfile } from "./apparmor";
 import { CATALOG, defaultPackages, upstream, type InstalledPackage } from "./packages";
@@ -99,6 +99,7 @@ export class MockRuntime {
         readFile: (p) => (this.vfs.isFile(p) ? this.vfs.read(p) : undefined),
         encryptionProvider: () => this.encryptionProvider(),
         kubeletConfig: () => this.state.kubeletLoaded,
+        podSecurityDefaults: () => this.podSecurityDefaults(),
       },
       state.cluster,
     );
@@ -298,6 +299,11 @@ export class MockRuntime {
           if (bad >= 0) return `Error: loading audit policy file: invalid audit policy ${hostFile}: rules[${bad}].level: Unsupported value: "${(doc.rules as { level?: unknown }[])[bad]?.level ?? ""}": supported values: "None", "Metadata", "Request", "RequestResponse"`;
           if (doc.apiVersion !== "audit.k8s.io/v1") return `Error: loading audit policy file: failed decoding: no kind "Policy" is registered for version "${doc.apiVersion ?? ""}" in scheme "k8s.io/apiserver/pkg/apis/audit/install/install.go:29"`;
         }
+        if (flag === "admission-control-config-file") {
+          if (!["apiserver.config.k8s.io/v1", "apiserver.k8s.io/v1alpha1"].includes(String(doc.apiVersion))) return `Error: failed to read plugin config: no kind "AdmissionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
+          const err = this.readPodSecurityConfig(hostFile).error;
+          if (err) return err;
+        }
         if (flag === "encryption-provider-config" && doc.apiVersion !== "apiserver.config.k8s.io/v1") return `Error: error while parsing file: no kind "EncryptionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
       } catch (e) {
         return `Error: error loading ${flag} ${hostFile}: yaml: ${(e as Error).message.split("\n")[0]}`;
@@ -425,6 +431,47 @@ export class MockRuntime {
     status.nodeInfo = { ...((status.nodeInfo as Record<string, unknown>) ?? {}), kubeletVersion: v };
   }
 
+  /** PodSecurity defaults and exemptions from the API server's --admission-control-config-file. */
+  podSecurityDefaults(): PodSecurityDefaults | undefined {
+    const path = this.apiServerFlags().get("admission-control-config-file");
+    if (!path || !this.vfs.isFile(path)) return undefined;
+    const res = this.readPodSecurityConfig(path);
+    return res.error ? undefined : res.defaults;
+  }
+
+  readPodSecurityConfig(path: string): { defaults?: PodSecurityDefaults; error?: string } {
+    let doc: Record<string, unknown> | null;
+    try {
+      doc = YAML.parse(this.vfs.read(path)) as Record<string, unknown> | null;
+    } catch (e) {
+      return { error: `yaml: ${(e as Error).message.split("\n")[0]}` };
+    }
+    const plugin = ((doc?.plugins as Record<string, unknown>[] | undefined) ?? []).find((p) => p?.name === "PodSecurity");
+    if (!plugin) return {};
+    const fail = (msg: string) => ({ error: `Error: failed to initialize admission: couldn't init admission plugin "PodSecurity": ${msg}` });
+    let cfg = plugin.configuration as Record<string, unknown> | undefined;
+    if (!cfg && typeof plugin.path === "string") {
+      const p = plugin.path.startsWith("/") ? plugin.path : normalizePath(path.slice(0, path.lastIndexOf("/") + 1) + plugin.path);
+      if (!this.vfs.isFile(p)) return fail(`unable to read plugin config: open ${p}: no such file or directory`);
+      try {
+        cfg = YAML.parse(this.vfs.read(p)) as Record<string, unknown>;
+      } catch (e) {
+        return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+      }
+    }
+    if (!cfg) return {};
+    if (cfg.kind !== "PodSecurityConfiguration") return fail(`no kind "${cfg.kind ?? ""}" is registered for version "${cfg.apiVersion ?? ""}"`);
+    if (!["pod-security.admission.config.k8s.io/v1", "pod-security.admission.config.k8s.io/v1beta1"].includes(String(cfg.apiVersion))) return fail(`no kind "PodSecurityConfiguration" is registered for version "${cfg.apiVersion ?? ""}"`);
+    const d = (cfg.defaults ?? {}) as Record<string, string>;
+    for (const m of ["enforce", "audit", "warn"]) {
+      if (d[m] !== undefined && !["privileged", "baseline", "restricted"].includes(d[m])) return fail(`invalid configuration: defaults.${m}: Invalid value: "${d[m]}": must be one of privileged, baseline, restricted`);
+      const v = d[`${m}-version`];
+      if (v !== undefined && !/^(latest|v1\.\d+)$/.test(v)) return fail(`invalid configuration: defaults.${m}-version: Invalid value: "${v}": must be "latest" or "v1.x"`);
+    }
+    const ex = (cfg.exemptions ?? {}) as Record<string, string[]>;
+    return { defaults: { enforce: d.enforce, warn: d.warn, audit: d.audit, exemptNamespaces: ex.namespaces ?? [], exemptRuntimeClasses: ex.runtimeClasses ?? [], exemptUsernames: ex.usernames ?? [] } };
+  }
+
   apiServerFlags(): Map<string, string> {
     const path = MANIFEST_PATH["kube-apiserver"];
     if (!this.vfs.isFile(path)) return new Map();
@@ -463,6 +510,11 @@ export class MockRuntime {
     try {
       const doc = YAML.parse(this.vfs.read(path));
       if (!doc || typeof doc !== "object" || doc.kind !== "KubeletConfiguration") return { ok: false, error: `failed to load Kubelet config file ${path}: kind is not KubeletConfiguration` };
+      if (doc.protectKernelDefaults === true || doc.protectKernelDefaults === "true") {
+        // With protectKernelDefaults the kubelet refuses to start instead of tuning these itself.
+        const bad = Object.entries(KUBELET_KERNEL_DEFAULTS).filter(([k, v]) => (this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]) !== v);
+        if (bad.length) return { ok: false, error: `failed to run Kubelet: failed to start ContainerManager: [${bad.map(([k, v]) => `invalid kernel flag: ${k.replace(/\./g, "/")}, expected value: ${v}, actual value: ${this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]}`).join(", ")}]` };
+      }
       return { ok: true, config: doc };
     } catch (e) {
       return { ok: false, error: `failed to load Kubelet config file ${path}, error: yaml: ${(e as Error).message.split("\n")[0]}` };

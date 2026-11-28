@@ -4,6 +4,26 @@ import { abs, fail, ok, parseArgs } from "./util";
 import { DEFAULT_SYSCTLS, KERNEL_RELEASE, MODULES, modprobeConfig, modprobeLoad, normalizeSysctlValue, parseSysctlConf, sysctlFiles, validSysctlValue, type UfwRule } from "../host";
 import { readSshdConfig, renderSshdT } from "../sshd";
 import { NODE_IP } from "../control-plane";
+import { CAPABILITIES, capDecode } from "../confinement";
+
+// ---------------------------------------------------------------------------
+// capsh (libcap2-bin)
+// ---------------------------------------------------------------------------
+
+const capsh: Command = (ctx) => {
+  const dec = ctx.argv.find((x) => x.startsWith("--decode="));
+  if (dec) {
+    const hex = dec.slice("--decode=".length);
+    if (!/^(0x)?[0-9a-fA-F]{1,16}$/.test(hex)) return fail(`capsh: invalid capability set ${hex}`);
+    const names = capDecode(hex).map((c) => `cap_${c.toLowerCase()}`);
+    return ok(`0x${hex.replace(/^0x/, "").padStart(16, "0")}=${names.join(",")}\n`);
+  }
+  if (ctx.argv.includes("--print") || ctx.argv.length === 1) {
+    const all = CAPABILITIES.map((c) => `cap_${c.toLowerCase()}`).join(",");
+    return ok(`Current: =ep\nBounding set =${all}\nAmbient set =\nCurrent IAB: \nSecurebits: 00/0x0/1'b0 (no-new-privs=0)\n secure-noroot: no (unlocked)\n secure-no-suid-fixup: no (unlocked)\n secure-keep-caps: no (unlocked)\n secure-no-ambient-raise: no (unlocked)\nuid=0(root) euid=0(root)\ngid=0(root)\ngroups=0(root)\nGuessed mode: HYBRID (4)\n`);
+  }
+  return fail("usage: capsh [args ...]\n  --decode=xxx   decode a hex string to a list of caps\n  --print        display capability relevant state");
+};
 
 // ---------------------------------------------------------------------------
 // sysctl
@@ -1019,4 +1039,5 @@ export const HOST_COMMANDS: Record<string, Command> = {
   ssh,
   reboot,
   shutdown: reboot,
+  capsh,
 };

@@ -101,8 +101,24 @@ export const IMAGE_DB: Record<string, ImageInfo> = {
   "registry.k8s.io/ingress-nginx/controller:v1.11.2": { os: "alpine 3.20.2", size: "105MB", digest: "sha256:d5f8217feeac4887cb1ed21f27c2674e58be06bd8f5184cacea2a69abaf78dce", vulns: [] },
   "registry.k8s.io/coredns/coredns:v1.11.3": { os: "distroless", size: "61.8MB", digest: "sha256:9caabbf6238b189a65d0d6e6ac138de60d6a1c419e5a341fbbb7c78382559c6e", vulns: [] },
   "registry.k8s.io/kube-proxy:v1.31.2": { os: "debian 12", size: "92MB", digest: "sha256:62128d752eb4a9162074697aba46adea4abb8aab2a53c992f20881365b61a4fe", vulns: [] },
-  "curlimages/curl:8.10.1": { os: "alpine 3.20.3", size: "22MB", digest: "sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b", vulns: [] },
+  "curlimages/curl:8.10.1": { os: "alpine 3.20.3", size: "22MB", user: "100", digest: "sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b", vulns: [] },
+  "nginxinc/nginx-unprivileged:1.27": { os: "debian 12.8", size: "193MB", user: "101", digest: "sha256:8b5ef9e4a3f2c1d1b0b4e5f8a2e46d6d0e2a3c8c9b6f8f4e8d1a0c7b4f3e2d10", vulns: [] },
+  "nginxinc/nginx-unprivileged:1.27-alpine": { os: "alpine 3.20.3", size: "48MB", user: "101", digest: "sha256:4f5c2a9d1e7b3c8a6d0f2e4b9c1a7d3e5f8b0c2a4d6e8f1b3c5a7d9e0f2b4c61", vulns: [] },
+  "gcr.io/distroless/static-debian12:nonroot": { os: "distroless", size: "2MB", user: "65532", digest: "sha256:6ec5aa99dc335666e79dc64e4a6c8b89c33a543a1967f20d360922a80dd21f02", vulns: [] },
+  "bitnami/redis:7.4": { os: "debian 12.8", size: "112MB", user: "1001", digest: "sha256:1c3a5e7f9b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f41", vulns: [] },
 };
+
+/** The user an image runs as when the pod does not set runAsUser ("0" for root). */
+export function imageUser(ref: string): string {
+  const info = lookupImage(ref);
+  if (info?.user) return info.user;
+  const r = normalizeImage(ref);
+  if (/nginx-unprivileged/.test(r)) return "101";
+  if (/:nonroot$|distroless.*nonroot/.test(r)) return "65532";
+  if (/^bitnami\//.test(r)) return "1001";
+  if (/^curlimages\//.test(r)) return "100";
+  return "0";
+}
 
 export function normalizeImage(ref: string): string {
   let r = ref.trim();
