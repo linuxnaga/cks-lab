@@ -21,7 +21,7 @@ describe("content registry", () => {
   });
 
   test("CKA and CKAD sizes", () => {
-    const labs = { cka: 120, ckad: 100 };
+    const labs = { cka: 120, ckad: 120 };
     for (const cert of ["cka", "ckad"] as const) {
       expect(labsFor(cert)).toHaveLength(labs[cert]);
       expect(flashcardsFor(cert)).toHaveLength(30);
