@@ -151,6 +151,11 @@ export const IMAGE_DB: Record<string, ImageInfo> = {
   },
   "registry.corp.example.com/shop/frontend:1.4.0": { os: "alpine 3.20.3", size: "38MB", user: "101", digest: "sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35", vulns: [] },
   "registry.corp.example.com/shop/api:3.2.1": { os: "debian 12.8", size: "74MB", user: "10001", digest: "sha256:7a9c1e3b5d7f9a2c4e6b8d0f2a4c6e8b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a26", vulns: [] },
+  "registry.corp.example.com/shop/worker:2.0.0": { os: "debian 12.8", size: "71MB", user: "10001", digest: "sha256:e50e06957c87062fd594d66f2000deaf37431ba4230b2c7894c441e9186cb349", vulns: [] },
+  "registry.corp.example.com/shop/worker:1.9.3": { os: "debian 12.8", size: "70MB", user: "10001", digest: "sha256:220b0e90ec28a23718e5874527da7c21e7cdb852745ad37c7f62edac1bf95e87", vulns: [] },
+  "registry.k8s.io/kube-apiserver:v1.31.2": { os: "distroless", size: "28.1MB", digest: "sha256:0302796be34933c25954db76bee1f3f0409fd2bd261de7c37ead12d478a92893", vulns: [] },
+  "registry.corp.example.com/mirror/kube-apiserver:v1.31.2": { os: "distroless", size: "28.3MB", digest: "sha256:2dbb756b72e9a090af7023b291bd4b8c58b54502d22e6f353d4c69938fee6ff2", vulns: [] },
+  "registry.corp.example.com/tools/report:1.0.0": { os: "distroless", size: "21MB", user: "65532", digest: "sha256:5d93f25a503f7852317f351a017acc83da8a3cc33133fe6659567475ad550600", vulns: [] },
   "bitnami/redis:7.4": { os: "debian 12.8", size: "112MB", user: "1001", digest: "sha256:1c3a5e7f9b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f41", vulns: [] },
 };
 

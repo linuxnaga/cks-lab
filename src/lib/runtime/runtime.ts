@@ -15,6 +15,7 @@ import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS,
 import { effectiveSshd, readSshdConfig } from "./sshd";
 import { parseApparmorProfile } from "./apparmor";
 import { CATALOG, defaultPackages, upstream, type InstalledPackage } from "./packages";
+import type { CosignEntry } from "./sigstore";
 import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, K8S_VERSION, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
 import { clone, type K8sObject } from "./k8s";
 import { Shell, type ExecOutcome } from "./shell";
@@ -60,6 +61,8 @@ export interface RuntimeState {
   ufw?: UfwState;
   /** Rules of each loaded AppArmor profile, as the kernel enforces them. */
   apparmorRules?: Record<string, string[]>;
+  /** Signatures and attestations pushed with `cosign`, by image repo digest. */
+  signatures?: Record<string, CosignEntry[]>;
 }
 
 export interface ComponentHealth {
@@ -105,6 +108,7 @@ export class MockRuntime {
         kubeletConfig: () => this.state.kubeletLoaded,
         podSecurityDefaults: () => this.podSecurityDefaults(),
         imagePolicy: () => this.imagePolicy(),
+        admissionPlugins: () => (this.componentHealth("kube-apiserver").running ? (this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").filter(Boolean) : []),
         containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
       },
       state.cluster,
@@ -395,7 +399,7 @@ export class MockRuntime {
     const path = MANIFEST_PATH["kube-apiserver"];
     if (!this.vfs.isFile(path)) return K8S_VERSION;
     const doc = parseStaticPod(this.vfs.read(path)).doc as { spec?: { containers?: { image?: string }[] } } | undefined;
-    const tag = doc?.spec?.containers?.[0]?.image?.split(":").pop();
+    const tag = doc?.spec?.containers?.[0]?.image?.split("@")[0].split(":").pop();
     return tag && /^v\d+\.\d+\.\d+/.test(tag) ? tag : K8S_VERSION;
   }
 

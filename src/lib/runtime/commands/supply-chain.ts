@@ -5,6 +5,8 @@ import { abs, fail, ok, parseArgs } from "./util";
 import { imagePackages, imageRepoDigest, lookupImage, type Severity } from "../images";
 import { sha256 } from "../crypto";
 import { jq } from "./jq";
+import { cosign } from "./cosign";
+import { hadolint } from "./hadolint";
 
 type Spec = Record<string, unknown>;
 
@@ -297,5 +299,5 @@ export const kubesec: Command = (ctx: CmdCtx) => {
   return { stdout: json, code: results.some((r) => r.score < 0) ? 2 : 0 };
 };
 
-export const SUPPLY_CHAIN_COMMANDS: Record<string, Command> = { kubesec, jq };
+export const SUPPLY_CHAIN_COMMANDS: Record<string, Command> = { kubesec, jq, cosign, hadolint };
 

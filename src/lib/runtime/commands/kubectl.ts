@@ -13,6 +13,7 @@ import { curl, nc, wget } from "./net";
 import { canResolveDns, EXTERNAL_HOSTS } from "../network";
 import { capHex, confinementOf } from "../confinement";
 import { KERNEL_RELEASE } from "../host";
+import { lookupImage } from "../images";
 
 /** The OCI runtime handler a pod runs with (runc unless its RuntimeClass names another). */
 function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
@@ -1241,6 +1242,10 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
   if (podStatus(pod) !== "Running") return fail(`error: unable to upgrade connection: container not found ("${container.name}")`);
   const [bin, ...args] = cmd;
   if (!bin) return fail("error: you must specify at least one command for the container");
+  // Distroless and static images ship no shell or userland at all.
+  if (/(^|\/)distroless\/|cgr\.dev\/chainguard\/static|(^|\/)scratch(:|$)/.test(String(container.image ?? "")) || lookupImage(String(container.image ?? ""))?.os === "distroless") {
+    return fail(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${shortHash(bin, 8)}": OCI runtime exec failed: exec failed: unable to start container process: exec: "${bin}": executable file not found in $PATH: unknown`, 126);
+  }
   const spec = pod.spec as Spec;
   const sa = String(spec.serviceAccountName ?? "default");
   const saObj = ctx.rt.cluster.get("ServiceAccount", sa, pod.metadata.namespace);
@@ -1408,8 +1413,13 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       if (!kids.size) return fail(`ls: cannot access '${dir}': No such file or directory`, 2);
       return ok([...kids].sort().join("\n") + "\n");
     }
-    case "env":
     case "printenv":
+      if (args.length) {
+        const vals = args.filter((k) => k in env).map((k) => env[k]);
+        return vals.length === args.length ? ok(vals.join("\n") + "\n") : { stdout: vals.length ? vals.join("\n") + "\n" : "", code: 1 };
+      }
+      return ok(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    case "env":
       return ok(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
     case "id": {
       const name = (n: number) => (n === 0 ? "0(root)" : n === 101 && String(container.image).includes("nginx") ? "101(nginx)" : String(n));

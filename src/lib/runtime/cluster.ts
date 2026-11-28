@@ -73,6 +73,8 @@ export interface ClusterEnv {
   /** Cluster-wide Pod Security defaults and exemptions from the API server's AdmissionConfiguration. */
   podSecurityDefaults?(): PodSecurityDefaults | undefined;
   imagePolicy?(): ImagePolicy | undefined;
+  /** Admission plugins enabled with --enable-admission-plugins. */
+  admissionPlugins?(): string[];
   /** containerd configuration as the running containerd loaded it. */
   containerdConfig?(): string;
 }
@@ -456,6 +458,17 @@ export class Cluster {
     return v;
   }
 
+  /** The AlwaysPullImages admission plugin forces every new container to pull (and so authenticate). */
+  private alwaysPullImages(spec: Spec): void {
+    if (!(this.env.admissionPlugins?.() ?? []).includes("AlwaysPullImages")) return;
+    for (const c of [...(((spec.initContainers as Container[] | undefined) ?? [])), ...(((spec.containers as Container[] | undefined) ?? []))]) (c as Spec).imagePullPolicy = "Always";
+  }
+
+  /** Whether the node already has an image, because a running container uses it. */
+  private imageCached(image: string): boolean {
+    return this.list("Pod", null).some((p) => (((p as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined)?.some((cs) => cs.image === image && cs.imageID && (cs.state as Spec | undefined)?.running));
+  }
+
   private admitPod(pod: K8sObject, warnings: string[]): void {
     const ns = pod.metadata.namespace ?? "default";
     const spec = (pod.spec ?? {}) as Spec;
@@ -491,8 +504,11 @@ export class Cluster {
     const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
     if (existing && mode === "create") throw new ApiError(`${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${o.metadata.name}" already exists`, 409);
     if (!existing && mode === "replace") throw new ApiError(`${info.plural} "${o.metadata.name}" not found`, 404);
+    // The API server ignores status on create: it belongs to the controllers and the kubelet.
+    if (!existing && o.kind === "Pod") delete (o as Record<string, unknown>).status;
     if (o.kind === "Pod" && !existing && wantsSidecar(this, o.metadata.namespace!, o.metadata)) injectSidecar((o.spec ??= {}) as Spec);
     if (o.kind === "Pod" && !existing) applyLimitRanges(this, o.metadata.namespace!, (o.spec ??= {}) as Spec);
+    if (o.kind === "Pod" && !existing) this.alwaysPullImages(o.spec as Spec);
     if (o.kind === "Pod") {
       if (existing && mode !== "replace") {
         const strip = (p: K8sObject) => {
@@ -686,6 +702,7 @@ export class Cluster {
       if (!Object.keys(pod.metadata.annotations ?? {}).length) delete pod.metadata.annotations;
       if (wantsSidecar(this, ns, pod.metadata)) injectSidecar(pod.spec as Spec);
       applyLimitRanges(this, ns, pod.spec as Spec);
+      this.alwaysPullImages(pod.spec as Spec);
       try {
         const ipw = imagePolicyDenial(this, pod, this.env.imagePolicy?.());
         if (ipw) throw new AdmissionDenied(ipw);
@@ -774,7 +791,9 @@ export class Cluster {
       }
       const registry = imageRegistry(c.image ?? "");
       const want = PRIVATE_REGISTRIES[registry];
-      if (want && c.image) {
+      const pullPolicy = String((c as Spec).imagePullPolicy ?? (/:latest$/.test(c.image ?? "") || !/[:@]/.test((c.image ?? "").split("/").pop() ?? "") ? "Always" : "IfNotPresent"));
+      const alreadyRunning = ((status.containerStatuses as Spec[] | undefined) ?? []).some((cs) => cs.name === c.name && cs.image === c.image && (cs.state as Spec | undefined)?.running);
+      if (want && c.image && !alreadyRunning && !(pullPolicy !== "Always" && this.imageCached(c.image))) {
         const sa = this.get("ServiceAccount", String(spec.serviceAccountName ?? "default"), ns) as Spec | undefined;
         const refs = [...((spec.imagePullSecrets as { name?: string }[] | undefined) ?? []), ...((sa?.imagePullSecrets as { name?: string }[] | undefined) ?? [])].map((r) => String(r.name ?? ""));
         let found = false;

@@ -187,7 +187,7 @@ class P {
       } else if (this.peek(".") && this.t[this.i + 1]?.t === "id") {
         this.i++;
         const name = this.t[this.i++].v;
-        f = this.opt(compose(f, (x) => [field(x, name)]));
+        f = compose(f, this.opt((x) => [field(x, name)]));
       } else if (this.peek(".") && this.t[this.i + 1]?.t === "op" && this.t[this.i + 1].v === "[") {
         this.i++;
       } else return f;
@@ -210,15 +210,16 @@ class P {
     this.eat("[");
     if (this.peek("]")) {
       this.i++;
-      return this.opt(compose(base, (x) => {
+      const step: F = (x) => {
         if (Array.isArray(x)) return x;
         if (x && typeof x === "object") return Object.values(x);
         throw new JqError(`Cannot iterate over ${typeName(x)}`);
-      }));
+      };
+      return compose(base, this.opt(step));
     }
     const idx = this.pipe();
     this.eat("]");
-    return this.opt(compose(base, (x) =>
+    const step: F = (x) =>
       idx(x).map((k) => {
         if (typeof k === "number") {
           if (x === null) return null;
@@ -226,8 +227,8 @@ class P {
           return x[k < 0 ? x.length + k : k] ?? null;
         }
         return field(x, String(k));
-      }),
-    ));
+      });
+    return compose(base, this.opt(step));
   }
   primary(): F {
     const tk = this.t[this.i];
