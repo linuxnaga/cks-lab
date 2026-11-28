@@ -1,0 +1,2534 @@
+[
+  {
+    "id": "lab-041",
+    "number": 41,
+    "title": "Shut the Door on Anonymous API Requests",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "apiserver",
+      "authentication",
+      "rbac",
+      "cis"
+    ],
+    "summary": "Remove an RBAC grant to unauthenticated users and disable anonymous authentication.",
+    "scenario": "A penetration tester reported that `curl -k https://172.30.1.2:6443/api/v1/namespaces/default/pods` returns the pod list **without any credentials**.\n\n1. Find the ClusterRoleBinding that grants permissions to unauthenticated requests and delete it. Leave the ClusterRole in place.\n2. Disable anonymous authentication on the API server (`--anonymous-auth=false`).\n\nAfterwards an unauthenticated request must be rejected with `401 Unauthorized`, and the API server must be healthy.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: cluster-status-reader\nrules:\n- apiGroups: [\"\"]\n  resources: [pods, nodes, namespaces]\n  verbs: [get, list, watch]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: public-status\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-status-reader\nsubjects:\n- apiGroup: rbac.authorization.k8s.io\n  kind: Group\n  name: system:unauthenticated\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The binding for unauthenticated users is gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "public-status",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRole",
+            "name": "cluster-status-reader"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:anonymous",
+            "verb": "list",
+            "resource": "pods",
+            "expect": false,
+            "namespace": "default"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Anonymous authentication is disabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "anonymous-auth",
+            "value": "false"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.1",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Unauthenticated requests get 401 and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -sk https://172.30.1.2:6443/api/v1/namespaces/default/pods",
+            "contains": "Unauthorized"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get clusterrolebindings -o wide` lists the subjects. Anonymous requests carry the user `system:anonymous` and the group `system:unauthenticated`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl auth can-i list pods --as system:anonymous` tells you whether the RBAC grant is gone.",
+        "cost": 10
+      },
+      {
+        "text": "Add `- --anonymous-auth=false` to the command list in the API server manifest; the kubelet restarts the static pod when the file changes.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "curl -sk https://172.30.1.2:6443/api/v1/namespaces/default/pods",
+      "kubectl get clusterrolebindings -o wide | grep unauthenticated",
+      "kubectl delete clusterrolebinding public-status",
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i '/--advertise-address=/a\\    - --anonymous-auth=false' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "curl -sk https://172.30.1.2:6443/api/v1/namespaces/default/pods",
+      "kubectl get nodes"
+    ],
+    "explanation": "Every request that carries no credentials is authenticated as user `system:anonymous` in group `system:unauthenticated`. That is harmless only as long as RBAC grants those identities nothing, and a single careless binding like `public-status` turns the API server into a public read endpoint. Disabling anonymous authentication removes the whole class of mistakes: requests without credentials now fail authentication (401) before RBAC is even consulted.\n\nBe aware that kubeadm's liveness probe calls `/livez` anonymously. On v1.32+ prefer an `AuthenticationConfiguration` with `anonymous.conditions` that allows only `/livez`, `/readyz` and `/healthz`; on older versions make sure your probes still succeed.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/authentication/#anonymous-requests",
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/"
+    ]
+  },
+  {
+    "id": "lab-042",
+    "number": 42,
+    "title": "Turn Off Profiling on the Control Plane",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "apiserver",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Disable the pprof profiling endpoints on the API server, controller manager and scheduler.",
+    "scenario": "kube-bench reports that profiling is enabled on three control plane components. The `/debug/pprof` endpoints leak detailed information about the process and can be used to slow it down.\n\nSet `--profiling=false` on:\n\n- the kube-apiserver\n- the kube-controller-manager\n- the kube-scheduler\n\nAll components must keep running.",
+    "setup": {},
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Profiling is off on the API server",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.16",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Profiling is off on the controller manager and scheduler",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-controller-manager",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-scheduler",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.3.2,1.4.1",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The control plane is healthy",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n kube-system",
+            "notContains": "CrashLoopBackOff"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kube-bench run --targets master --check 1.2.16,1.3.2,1.4.1` shows the three findings and their remediation.",
+        "cost": 5
+      },
+      {
+        "text": "All three manifests live in `/etc/kubernetes/manifests/`. A `sed -i '/--leader-elect=true/a\\    - --profiling=false'` works for the controller manager and the scheduler.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "sed -i '/--authorization-mode=/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--leader-elect=true/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-controller-manager.yaml",
+      "sed -i '/--leader-elect=true/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-scheduler.yaml",
+      "kube-bench run --targets master --check 1.2.16,1.3.2,1.4.1",
+      "kubectl get pods -n kube-system"
+    ],
+    "explanation": "Profiling is enabled by default on all three components and exposes Go's pprof handlers. They reveal goroutine stacks, heap contents and timing details, and a CPU profile request keeps the process busy. You don't need them in production, so CIS 1.2.16, 1.3.2 and 1.4.1 ask you to switch them off. Indentation matters when you edit static pod manifests: the new list entry must line up with the other `- --flag` entries.",
+    "references": [
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/",
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-scheduler/"
+    ]
+  },
+  {
+    "id": "lab-043",
+    "number": 43,
+    "title": "Replace AlwaysAllow Authorization",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "apiserver",
+      "rbac",
+      "authorization",
+      "cis"
+    ],
+    "summary": "Find out why every user can do everything and restore Node and RBAC authorization.",
+    "scenario": "A new intern, user `intern`, has no RoleBindings at all, yet `kubectl delete node node01 --as intern --dry-run=server` would succeed. Someone \"temporarily\" switched the API server's authorizer during an outage.\n\n1. Restore the authorization mode to `Node,RBAC` on the API server.\n2. Make sure the API server is healthy and that `intern` can no longer read Secrets or delete nodes.\n\nDo not create any RBAC objects for `intern`.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "authorization-mode": "AlwaysAllow"
+          }
+        }
+      },
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: card-processor\n  namespace: payments\ntype: Opaque\nstringData:\n  api-key: sk_live_51Hx9\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The authorization mode is Node,RBAC",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "authorization-mode",
+            "value": "Node,RBAC"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.6,1.2.7,1.2.8",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "intern is back to having no permissions",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "intern",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "payments"
+          },
+          {
+            "type": "rbacCan",
+            "as": "intern",
+            "verb": "delete",
+            "resource": "nodes",
+            "expect": false
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Admins still work and the API server is healthy",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret card-processor -n payments",
+            "contains": "card-processor"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl auth can-i --list --as intern` returns rules only from RBAC, which is a hint that RBAC is not what is allowing the requests.",
+        "cost": 10
+      },
+      {
+        "text": "Look at `--authorization-mode` in `/etc/kubernetes/manifests/kube-apiserver.yaml`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl auth can-i get secrets -n payments --as intern",
+      "grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--authorization-mode=AlwaysAllow/--authorization-mode=Node,RBAC/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl auth can-i get secrets -n payments --as intern",
+      "kube-bench run --targets master --check 1.2.6,1.2.7,1.2.8"
+    ],
+    "explanation": "The API server asks each authorizer in `--authorization-mode` in order and stops at the first one that allows or denies. `AlwaysAllow` allows every request, so with it anywhere in the chain RBAC becomes decoration. `Node` authorizes kubelets to read only the objects for pods scheduled to their node, and `RBAC` handles everybody else. Keep `Node` first and never put `AlwaysAllow` in a production chain, not even after `RBAC`, because anything RBAC does not allow would then fall through to it.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/authorization/#authorization-modules",
+      "https://kubernetes.io/docs/reference/access-authn-authz/node/"
+    ]
+  },
+  {
+    "id": "lab-044",
+    "number": 44,
+    "title": "Bind Controller Manager and Scheduler to Localhost",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "apiserver",
+      "cis",
+      "kube-bench",
+      "network"
+    ],
+    "summary": "Stop the controller manager and scheduler from serving their secure ports on every interface.",
+    "scenario": "`ss -tlnp` on the control plane node shows that the kube-controller-manager (port 10257) and the kube-scheduler (port 10259) listen on all interfaces. Only local health checks need them.\n\n1. Set `--bind-address=127.0.0.1` on the kube-controller-manager.\n2. Set `--bind-address=127.0.0.1` on the kube-scheduler.\n\nBoth components must be running and listening on `127.0.0.1` afterwards.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-controller-manager": {
+          "set": {
+            "bind-address": "0.0.0.0"
+          }
+        },
+        "kube-scheduler": {
+          "set": {
+            "bind-address": "0.0.0.0"
+          }
+        }
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The controller manager listens on localhost only",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-controller-manager",
+            "flag": "bind-address",
+            "value": "127.0.0.1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "contains": "127.0.0.1:10257"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The scheduler listens on localhost only",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-scheduler",
+            "flag": "bind-address",
+            "value": "127.0.0.1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "contains": "127.0.0.1:10259"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench 1.3.7 and 1.4.2 pass",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.3.7,1.4.2",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n kube-system",
+            "notContains": "CrashLoopBackOff"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`ss -tlnp | grep -E '10257|10259'` shows the current listen addresses.",
+        "cost": 5
+      },
+      {
+        "text": "A `sed -i 's/--bind-address=0.0.0.0/--bind-address=127.0.0.1/'` on both manifests does it.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "ss -tlnp | grep -E '10257|10259'",
+      "sed -i 's/--bind-address=0.0.0.0/--bind-address=127.0.0.1/' /etc/kubernetes/manifests/kube-controller-manager.yaml",
+      "sed -i 's/--bind-address=0.0.0.0/--bind-address=127.0.0.1/' /etc/kubernetes/manifests/kube-scheduler.yaml",
+      "ss -tlnp | grep -E '10257|10259'",
+      "kube-bench run --targets master --check 1.3.7,1.4.2"
+    ],
+    "explanation": "The controller manager and scheduler expose `/healthz`, `/metrics` and (if enabled) profiling on their secure ports. Nothing outside the node needs to reach them in a kubeadm cluster, since the liveness probes connect to `127.0.0.1`. Binding to localhost removes them from the network attack surface entirely, which is cheaper and more reliable than firewalling them.",
+    "references": [
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/"
+    ]
+  },
+  {
+    "id": "lab-045",
+    "number": 45,
+    "title": "Require Client Certificates on etcd",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 18,
+    "tags": [
+      "etcd",
+      "tls",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Turn on mutual TLS for etcd clients and peers and disable self-signed auto TLS.",
+    "scenario": "etcd holds every Secret in the cluster. On this node it accepts any client that trusts its CA, with no client certificate at all:\n\n```\netcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt get /registry/secrets/payments/stripe-key\n```\n\nFix the etcd static pod (`/etc/kubernetes/manifests/etcd.yaml`):\n\n1. `--client-cert-auth=true`\n2. `--peer-client-cert-auth=true`\n3. Remove `--auto-tls` (etcd must use the kubeadm certificates, not self-signed ones).\n\nThe command above must then be rejected, while the API server (which presents its `apiserver-etcd-client` certificate) keeps working.",
+    "setup": {
+      "controlPlaneFlags": {
+        "etcd": {
+          "set": {
+            "client-cert-auth": "false",
+            "peer-client-cert-auth": "false",
+            "auto-tls": "true"
+          }
+        }
+      },
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: stripe-key\n  namespace: payments\ntype: Opaque\nstringData:\n  key: sk_live_9f8e7d6c\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "etcd requires client certificates",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "client-cert-auth",
+            "value": "true"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "peer-client-cert-auth",
+            "value": "true"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "etcd",
+            "flag": "auto-tls",
+            "absent": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets etcd --check 2.2,2.3,2.5",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "A client without a certificate is rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt get /registry/secrets/payments/stripe-key",
+            "contains": "bad certificate"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Authenticated clients and the API server still work",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/payments/stripe-key --keys-only",
+            "contains": "/registry/secrets/payments/stripe-key"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Try the `etcdctl` command from the task first so you can see the problem for yourself.",
+        "cost": 5
+      },
+      {
+        "text": "Careful with `sed`: `--client-cert-auth=false` is also a substring of `--peer-client-cert-auth=false`. Anchor the pattern on `- --client-cert-auth`.",
+        "cost": 15
+      },
+      {
+        "text": "`kube-bench run --targets etcd` lists the etcd checks (section 2).",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt get /registry/secrets/payments/stripe-key",
+      "sed -i 's/--peer-client-cert-auth=false/--peer-client-cert-auth=true/' /etc/kubernetes/manifests/etcd.yaml",
+      "sed -i 's/- --client-cert-auth=false/- --client-cert-auth=true/' /etc/kubernetes/manifests/etcd.yaml",
+      "sed -i '/--auto-tls=true/d' /etc/kubernetes/manifests/etcd.yaml",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt get /registry/secrets/payments/stripe-key",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/payments/stripe-key --keys-only",
+      "kube-bench run --targets etcd"
+    ],
+    "explanation": "Without `--client-cert-auth`, etcd only encrypts the connection; it does not check who is on the other end. Anyone who can reach port 2379 and has the (public) CA certificate can read and write every object in the cluster, including Secrets, while bypassing RBAC, admission and audit logging. With client certificate authentication, only holders of a certificate signed by the etcd CA, such as the API server's `apiserver-etcd-client` certificate, get in. `--auto-tls` makes etcd generate self-signed certificates that clients cannot verify, so it is removed as well (CIS 2.3 and 2.6).",
+    "references": [
+      "https://etcd.io/docs/v3.5/op-guide/security/",
+      "https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#securing-etcd-clusters"
+    ]
+  },
+  {
+    "id": "lab-046",
+    "number": 46,
+    "title": "Take a Protected etcd Backup",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "etcd",
+      "backup",
+      "file-permissions"
+    ],
+    "summary": "Snapshot etcd with mutual TLS and make sure the backup is not readable by other users.",
+    "scenario": "An etcd snapshot contains every Secret in plain text (unless encryption at rest is on), so backups need the same protection as etcd itself.\n\n1. Save an etcd snapshot to `/var/backups/etcd/etcd-snapshot.db`. Authenticate with the API server's etcd client certificate (`/etc/kubernetes/pki/apiserver-etcd-client.crt` and `.key`).\n2. Restrict `/var/backups/etcd` to mode `700` and make sure the snapshot is not readable by group or others.\n3. A previous admin left an old snapshot at `/tmp/etcd-backup-old.db`, readable by everyone. Delete it.\n4. Write the output of `etcdutl snapshot status /var/backups/etcd/etcd-snapshot.db -w table` to `/opt/course/46/status.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: stripe-key\n  namespace: payments\ntype: Opaque\nstringData:\n  key: sk_live_9f8e7d6c\n"
+      ],
+      "files": [
+        {
+          "path": "/var/backups/etcd/",
+          "content": "",
+          "mode": "755"
+        },
+        {
+          "path": "/opt/course/46/",
+          "content": ""
+        },
+        {
+          "path": "/tmp/etcd-backup-old.db",
+          "content": "etcd-snapshot v3.5.15 revision=9120\n/registry/secrets/payments/stripe-key\n",
+          "mode": "644"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A fresh snapshot exists",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/var/backups/etcd/etcd-snapshot.db",
+            "pattern": "^etcd-snapshot "
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "etcdctl .*snapshot save"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The backup location is private",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/var/backups/etcd",
+            "mode": "700",
+            "atMost": true
+          },
+          {
+            "type": "fileMode",
+            "path": "/var/backups/etcd/etcd-snapshot.db",
+            "mode": "600",
+            "atMost": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The world-readable old snapshot is gone",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/tmp/etcd-backup-old.db",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The snapshot status was recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/46/status.txt",
+            "pattern": "REVISION"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "etcdctl needs `--cacert`, `--cert` and `--key`. The CA is `/etc/kubernetes/pki/etcd/ca.crt`, not the cluster CA.",
+        "cost": 10
+      },
+      {
+        "text": "`etcdctl snapshot save` creates the file with mode 600, but the directory around it is still 755: fix it with `chmod 700`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key snapshot save /var/backups/etcd/etcd-snapshot.db",
+      "chmod 700 /var/backups/etcd",
+      "chmod 600 /var/backups/etcd/etcd-snapshot.db",
+      "rm /tmp/etcd-backup-old.db",
+      "etcdutl snapshot status /var/backups/etcd/etcd-snapshot.db -w table > /opt/course/46/status.txt",
+      "ls -ld /var/backups/etcd /var/backups/etcd/etcd-snapshot.db"
+    ],
+    "explanation": "A snapshot is a complete copy of the cluster state. If it sits in `/tmp` with mode 644, any local user, or any container with a hostPath mount, can read every Secret without touching the API server. Store snapshots in a root-only directory, copy them off the node over an encrypted channel, and enable encryption at rest so the Secrets inside are ciphertext. `etcdutl snapshot status` (the replacement for the deprecated `etcdctl snapshot status`) verifies that the file is a readable snapshot.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#backing-up-an-etcd-cluster"
+    ]
+  },
+  {
+    "id": "lab-047",
+    "number": 47,
+    "title": "Lock Down etcd Files on the Node",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "etcd",
+      "file-permissions",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Fix ownership and permissions of the etcd data directory and its static pod manifest.",
+    "scenario": "kube-bench reports failures for the etcd files on the control plane node.\n\n1. `/var/lib/etcd` must have mode `700` and be owned by `etcd:etcd` (recursively).\n2. `/etc/kubernetes/manifests/etcd.yaml` must have mode `600` and be owned by `root:root`.\n\nVerify with `kube-bench run --targets master --check 1.1.7,1.1.8,1.1.11,1.1.12`.",
+    "setup": {
+      "chmod": [
+        {
+          "path": "/var/lib/etcd",
+          "mode": "755"
+        },
+        {
+          "path": "/etc/kubernetes/manifests/etcd.yaml",
+          "mode": "644",
+          "owner": "candidate:candidate"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The etcd data directory is private to the etcd user",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/var/lib/etcd",
+            "mode": "700",
+            "atMost": true
+          },
+          {
+            "type": "fileOwner",
+            "path": "/var/lib/etcd",
+            "owner": "etcd:etcd"
+          },
+          {
+            "type": "fileOwner",
+            "path": "/var/lib/etcd/member/snap/db",
+            "owner": "etcd:etcd"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The etcd manifest is root-only",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/manifests/etcd.yaml",
+            "mode": "600",
+            "atMost": true
+          },
+          {
+            "type": "fileOwner",
+            "path": "/etc/kubernetes/manifests/etcd.yaml",
+            "owner": "root:root"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench passes and etcd is running",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.1.7,1.1.8,1.1.11,1.1.12",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`stat -c '%a %U:%G %n' /var/lib/etcd /etc/kubernetes/manifests/etcd.yaml` shows the current state.",
+        "cost": 5
+      },
+      {
+        "text": "`chown -R etcd:etcd /var/lib/etcd` changes the directory and everything inside it.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "stat -c '%a %U:%G %n' /var/lib/etcd /etc/kubernetes/manifests/etcd.yaml",
+      "chmod 700 /var/lib/etcd",
+      "chown -R etcd:etcd /var/lib/etcd",
+      "chmod 600 /etc/kubernetes/manifests/etcd.yaml",
+      "chown root:root /etc/kubernetes/manifests/etcd.yaml",
+      "kube-bench run --targets master --check 1.1.7,1.1.8,1.1.11,1.1.12"
+    ],
+    "explanation": "The etcd data directory holds the raw database: whoever can read it can reconstruct every object, and whoever can write it can corrupt the cluster. The static pod manifest decides which binary runs with which flags as root on the control plane, so a user who can edit it effectively owns the node. Owner `etcd:etcd` with mode 700 for the data and `root:root` with mode 600 for the manifest is what CIS 1.1.7, 1.1.8, 1.1.11 and 1.1.12 require.",
+    "references": [
+      "https://www.cisecurity.org/benchmark/kubernetes"
+    ]
+  },
+  {
+    "id": "lab-048",
+    "number": 48,
+    "title": "Grant Access to a Single ConfigMap",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "rbac",
+      "serviceaccount",
+      "least-privilege"
+    ],
+    "summary": "Use resourceNames to limit a ServiceAccount to exactly one ConfigMap.",
+    "scenario": "The `config-reloader` sidecar in namespace `shop` (ServiceAccount `config-reloader`) watches and updates the ConfigMap `app-config`. The namespace also holds the ConfigMap `payment-routing`, which the reloader must never see.\n\n1. Create a Role `app-config-editor` in `shop` that allows `get`, `update` and `patch` on the ConfigMap named `app-config` only.\n2. Bind it to ServiceAccount `shop/config-reloader` with RoleBinding `config-reloader`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: config-reloader\n  namespace: shop\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n  namespace: shop\ndata:\n  LOG_LEVEL: info\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: payment-routing\n  namespace: shop\ndata:\n  PRIMARY: acquirer-eu-1\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Role is limited to app-config",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Role",
+            "name": "app-config-editor",
+            "query": "rules[0].resourceNames",
+            "namespace": "shop",
+            "includes": "app-config"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "config-reloader",
+            "query": "subjects[0].name",
+            "namespace": "shop",
+            "equals": "config-reloader"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The reloader can read and update app-config",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:shop:config-reloader",
+            "verb": "get",
+            "resource": "configmaps",
+            "expect": true,
+            "namespace": "shop",
+            "name": "app-config"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:shop:config-reloader",
+            "verb": "patch",
+            "resource": "configmaps",
+            "expect": true,
+            "namespace": "shop",
+            "name": "app-config"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "It cannot touch other ConfigMaps",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:shop:config-reloader",
+            "verb": "get",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "shop",
+            "name": "payment-routing"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:shop:config-reloader",
+            "verb": "list",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "shop"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:shop:config-reloader",
+            "verb": "delete",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "shop",
+            "name": "app-config"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create role ... --resource=configmaps --resource-name=app-config`",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl auth can-i get configmaps/app-config -n shop --as system:serviceaccount:shop:config-reloader` checks one named object.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create role app-config-editor -n shop --verb=get,update,patch --resource=configmaps --resource-name=app-config",
+      "kubectl create rolebinding config-reloader -n shop --role=app-config-editor --serviceaccount=shop:config-reloader",
+      "kubectl auth can-i get configmaps/app-config -n shop --as system:serviceaccount:shop:config-reloader",
+      "kubectl auth can-i get configmaps/payment-routing -n shop --as system:serviceaccount:shop:config-reloader"
+    ],
+    "explanation": "`resourceNames` narrows a rule to specific objects. It works for verbs that address a single object (`get`, `update`, `patch`, `delete`) but not for `list`, `watch` without a field selector, or `create`, because those requests carry no object name when they are authorized. That is why the reloader cannot list ConfigMaps: listing would reveal `payment-routing` too. If a controller really needs to watch one object, it can watch with `fieldSelector=metadata.name=app-config`, which RBAC authorizes against the name.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources"
+    ]
+  },
+  {
+    "id": "lab-049",
+    "number": 49,
+    "title": "Take Exec and Secrets Away from Support",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "rbac",
+      "subresources",
+      "least-privilege"
+    ],
+    "summary": "Trim a Role so a support group keeps pod and log access but loses exec and Secrets.",
+    "scenario": "The `support-team` group troubleshoots workloads in namespace `payments` through Role `support` (bound by RoleBinding `support`). An audit found that the Role also lets them open a shell in any pod and read Secrets.\n\nChange Role `support` so members of `support-team`:\n\n- can still `get`, `list` and `watch` pods and `get` pod logs\n- can **not** `create` `pods/exec` (or `pods/attach`)\n- can **not** read `secrets`\n\nDo not change the RoleBinding.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: checkout\n  namespace: payments\n  labels:\n    app: checkout\nspec:\n  containers:\n  - name: checkout\n    image: nginx:1.27\n    ports:\n    - containerPort: 8080\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: support\n  namespace: payments\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n- apiGroups: [\"\"]\n  resources: [\"pods/exec\", \"pods/attach\"]\n  verbs: [\"create\", \"get\"]\n- apiGroups: [\"\"]\n  resources: [\"secrets\"]\n  verbs: [\"get\", \"list\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: support\n  namespace: payments\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: support\nsubjects:\n- apiGroup: rbac.authorization.k8s.io\n  kind: Group\n  name: support-team\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Support can still read pods and logs",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "dana",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "payments"
+          },
+          {
+            "type": "rbacCan",
+            "as": "dana",
+            "verb": "get",
+            "resource": "pods/log",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "payments"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Exec and attach are gone",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "dana",
+            "verb": "create",
+            "resource": "pods/exec",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "payments"
+          },
+          {
+            "type": "rbacCan",
+            "as": "dana",
+            "verb": "create",
+            "resource": "pods/attach",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "payments"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Secrets are no longer readable and the binding is unchanged",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "dana",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "payments"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "support",
+            "query": "subjects[0].name",
+            "namespace": "payments",
+            "equals": "support-team"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl exec` is authorized as `create` on the `pods/exec` subresource. Access to `pods` does not include it.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl edit role support -n payments` and delete the last two rules, or apply a new definition.",
+        "cost": 10
+      },
+      {
+        "text": "Test as a group member: `kubectl auth can-i create pods/exec -n payments --as dana --as-group support-team`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl auth can-i create pods/exec -n payments --as dana --as-group support-team",
+      "cat <<EOF > /root/support-role.yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: support\n  namespace: payments\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\"]\n  verbs: [\"get\", \"list\", \"watch\"]\nEOF",
+      "kubectl apply -f /root/support-role.yaml",
+      "kubectl auth can-i create pods/exec -n payments --as dana --as-group support-team",
+      "kubectl auth can-i get pods/log -n payments --as dana --as-group support-team"
+    ],
+    "explanation": "Subresources such as `pods/exec`, `pods/attach`, `pods/portforward` and `pods/log` are authorized separately from the parent resource. `exec` and `attach` are effectively remote code execution inside the container, with all of its mounted Secrets and ServiceAccount tokens, so a read-only support role should never include them. Logs (`pods/log`) are usually what support needs, and they are read-only.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources",
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/#exec"
+    ]
+  },
+  {
+    "id": "lab-050",
+    "number": 50,
+    "title": "Close RBAC Privilege Escalation Paths",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "rbac",
+      "privilege-escalation",
+      "impersonation"
+    ],
+    "summary": "Remove escalate, bind and impersonate from a team-lead ClusterRole without breaking role management.",
+    "scenario": "Members of group `team-leads` manage RBAC for their teams through ClusterRole `team-lead` (bound cluster-wide by ClusterRoleBinding `team-leads`). The Role was written with wildcards and grants three privilege escalation paths:\n\n- `escalate`: create Roles with more permissions than they hold\n- `bind`: bind any Role or ClusterRole, including `cluster-admin`\n- `impersonate`: act as any user, group or ServiceAccount\n\nRewrite ClusterRole `team-lead` so team leads can still `get`, `list`, `watch`, `create`, `update`, `patch` and `delete` `roles` and `rolebindings`, and keep full access (same verbs) to `pods`, `services`, `configmaps` and `deployments`, but have none of the three escalation verbs.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: team-lead\nrules:\n- apiGroups: [\"rbac.authorization.k8s.io\"]\n  resources: [\"roles\", \"rolebindings\", \"clusterroles\"]\n  verbs: [\"*\"]\n- apiGroups: [\"\"]\n  resources: [\"users\", \"groups\", \"serviceaccounts\"]\n  verbs: [\"impersonate\"]\n- apiGroups: [\"\", \"apps\"]\n  resources: [\"pods\", \"services\", \"configmaps\", \"deployments\"]\n  verbs: [\"get\", \"list\", \"watch\", \"create\", \"update\", \"patch\", \"delete\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: team-leads\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: team-lead\nsubjects:\n- kind: Group\n  name: team-leads\n  apiGroup: rbac.authorization.k8s.io\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Team leads can still manage Roles and RoleBindings",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "create",
+            "resource": "rolebindings",
+            "expect": true,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "update",
+            "resource": "roles",
+            "expect": true,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "delete",
+            "resource": "deployments",
+            "expect": true,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No escalate or bind",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "escalate",
+            "resource": "roles",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "bind",
+            "resource": "clusterroles",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ]
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "bind",
+            "resource": "roles",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "No impersonation",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "impersonate",
+            "resource": "users",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ]
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "impersonate",
+            "resource": "serviceaccounts",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ],
+            "namespace": "team-a"
+          },
+          {
+            "type": "rbacCan",
+            "as": "lee",
+            "verb": "impersonate",
+            "resource": "groups",
+            "expect": false,
+            "groups": [
+              "team-leads"
+            ]
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`*` in `verbs` includes `escalate` and `bind`. Spell out the verbs instead.",
+        "cost": 15
+      },
+      {
+        "text": "Team leads don't need `clusterroles` at all: RoleBindings in their namespace can still reference existing ClusterRoles they already hold.",
+        "cost": 15
+      },
+      {
+        "text": "Check with `kubectl auth can-i bind clusterroles --as lee --as-group team-leads`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl auth can-i bind clusterroles --as lee --as-group team-leads",
+      "cat <<EOF > /root/team-lead.yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: team-lead\nrules:\n- apiGroups: [\"rbac.authorization.k8s.io\"]\n  resources: [\"roles\", \"rolebindings\"]\n  verbs: [\"get\", \"list\", \"watch\", \"create\", \"update\", \"patch\", \"delete\"]\n- apiGroups: [\"\", \"apps\"]\n  resources: [\"pods\", \"services\", \"configmaps\", \"deployments\"]\n  verbs: [\"get\", \"list\", \"watch\", \"create\", \"update\", \"patch\", \"delete\"]\nEOF",
+      "kubectl apply -f /root/team-lead.yaml",
+      "kubectl auth can-i bind clusterroles --as lee --as-group team-leads",
+      "kubectl auth can-i impersonate users --as lee --as-group team-leads",
+      "kubectl auth can-i create rolebindings -n team-a --as lee --as-group team-leads"
+    ],
+    "explanation": "RBAC prevents privilege escalation on its own: you can only create a Role whose rules you already hold, and you can only bind a Role whose permissions you already have. The `escalate` and `bind` verbs switch those protections off, and `impersonate` lets the holder send requests as anyone, `system:masters` included. All three are covered by `verbs: [\"*\"]`, which is why wildcards on RBAC resources are dangerous. With explicit verbs, team leads can still delegate the permissions they hold, which is exactly what they need.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#privilege-escalation-prevention-and-bootstrapping",
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/#escalate-verb"
+    ]
+  },
+  {
+    "id": "lab-051",
+    "number": 51,
+    "title": "Onboard a Developer with a Client Certificate",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "rbac",
+      "certificates",
+      "authentication",
+      "kubeconfig"
+    ],
+    "summary": "Issue a user certificate through the CertificateSigningRequest API and give it a kubeconfig context.",
+    "scenario": "New developer **alice** joins the `developers` group and needs read access to pods in namespace `dev`. Kubernetes has no user objects: users are whoever presents a certificate signed by the cluster CA.\n\n1. Generate a private key `/root/alice/alice.key` and a CSR `/root/alice/alice.csr` with subject `CN=alice` and `O=developers`.\n2. Submit it as CertificateSigningRequest `alice` (signer `kubernetes.io/kube-apiserver-client`, usage `client auth`, valid for one day) and approve it.\n3. Save the issued certificate as `/root/alice/alice.crt`.\n4. Add user `alice` and context `alice@kubernetes` (cluster `kubernetes`, namespace `dev`) to `/root/.kube/config`, embedding the certificate and key. Keep the admin context as the current one.\n5. Create RoleBinding `developers-pod-reader` in `dev` that binds the existing Role `pod-reader` to **group** `developers`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: dev\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db-password\n  namespace: dev\ntype: Opaque\nstringData:\n  password: hunter2\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: pod-reader\n  namespace: dev\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n"
+      ],
+      "files": [
+        {
+          "path": "/root/alice/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The CSR was approved for the client signer",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "CertificateSigningRequest",
+            "name": "alice",
+            "query": "status.conditions[*].type",
+            "includes": "Approved"
+          },
+          {
+            "type": "resourceField",
+            "kind": "CertificateSigningRequest",
+            "name": "alice",
+            "query": "spec.signerName",
+            "equals": "kubernetes.io/kube-apiserver-client"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "alice's certificate carries her user and group",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "openssl x509 -in /root/alice/alice.crt -noout -subject -issuer",
+            "contains": "CN = alice, O = developers"
+          },
+          {
+            "type": "commandOutput",
+            "command": "openssl x509 -in /root/alice/alice.crt -noout -subject -issuer",
+            "contains": "issuer=CN = kubernetes"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The group is bound to pod-reader",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "developers-pod-reader",
+            "query": "subjects[0].kind",
+            "namespace": "dev",
+            "equals": "Group"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "developers-pod-reader",
+            "query": "subjects[0].name",
+            "namespace": "dev",
+            "equals": "developers"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The alice context works with exactly the intended access",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl --context alice@kubernetes get pods",
+            "contains": "web"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl --context alice@kubernetes get secrets",
+            "contains": "Forbidden"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl config current-context",
+            "contains": "kubernetes-admin@kubernetes"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`openssl genrsa -out /root/alice/alice.key 2048`, then `openssl req -new -key ... -subj '/CN=alice/O=developers' -out ...`",
+        "cost": 10
+      },
+      {
+        "text": "`spec.request` is the base64-encoded CSR on one line: `$(base64 -w0 /root/alice/alice.csr)`. After `kubectl certificate approve alice` the certificate is in `.status.certificate`.",
+        "cost": 15
+      },
+      {
+        "text": "`kubectl config set-credentials alice --client-key=... --client-certificate=... --embed-certs` and `kubectl config set-context alice@kubernetes --cluster=kubernetes --user=alice --namespace=dev`",
+        "cost": 15
+      },
+      {
+        "text": "Test with `kubectl --context alice@kubernetes auth whoami`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "openssl genrsa -out /root/alice/alice.key 2048",
+      "openssl req -new -key /root/alice/alice.key -subj '/CN=alice/O=developers' -out /root/alice/alice.csr",
+      "cat <<EOF > /root/alice/csr.yaml\napiVersion: certificates.k8s.io/v1\nkind: CertificateSigningRequest\nmetadata:\n  name: alice\nspec:\n  request: $(base64 -w0 /root/alice/alice.csr)\n  signerName: kubernetes.io/kube-apiserver-client\n  expirationSeconds: 86400\n  usages:\n  - client auth\nEOF",
+      "kubectl apply -f /root/alice/csr.yaml",
+      "kubectl certificate approve alice",
+      "kubectl get csr alice -o jsonpath='{.status.certificate}' | base64 -d > /root/alice/alice.crt",
+      "kubectl create rolebinding developers-pod-reader -n dev --role=pod-reader --group=developers",
+      "kubectl config set-credentials alice --client-key=/root/alice/alice.key --client-certificate=/root/alice/alice.crt --embed-certs=true",
+      "kubectl config set-context alice@kubernetes --cluster=kubernetes --user=alice --namespace=dev",
+      "kubectl --context alice@kubernetes auth whoami",
+      "kubectl --context alice@kubernetes get pods"
+    ],
+    "explanation": "The API server maps a client certificate's Common Name to the username and each Organization to a group. Binding RBAC to the **group** rather than the individual user means the next developer only needs a certificate with `O=developers`, not a new RoleBinding. Set a short `expirationSeconds`: Kubernetes cannot revoke a certificate, so a leaked one stays valid until it expires (or the CA is rotated). Never use `O=system:masters` for humans, because that group bypasses RBAC completely. For larger teams, OIDC with short-lived tokens scales better than certificates.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/#normal-user",
+      "https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates"
+    ]
+  },
+  {
+    "id": "lab-052",
+    "number": 52,
+    "title": "Give a Workload Its Own ServiceAccount",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "serviceaccount",
+      "rbac",
+      "least-privilege"
+    ],
+    "summary": "Move a Deployment off the default ServiceAccount and strip the permissions that were granted to it.",
+    "scenario": "In namespace `billing`, Deployment `invoice` runs as the `default` ServiceAccount, and someone bound the `edit` ClusterRole to that account (RoleBinding `default-edit`) so the app could read its settings. Every pod in the namespace now gets those permissions.\n\n1. Create ServiceAccount `invoice` in `billing`.\n2. Create Role `invoice-config-reader` (get, list, watch on `configmaps`) and RoleBinding `invoice-config-reader` for it.\n3. Make Deployment `invoice` use ServiceAccount `invoice`.\n4. Delete RoleBinding `default-edit` and set `automountServiceAccountToken: false` on the `default` ServiceAccount in `billing`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: billing\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: billing\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: invoice\n  namespace: billing\n  labels:\n    app: invoice\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: invoice\n  template:\n    metadata:\n      labels:\n        app: invoice\n    spec:\n      containers:\n      - name: invoice\n        image: nginx:1.27\n        ports:\n        - containerPort: 8080\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: invoice-settings\n  namespace: billing\ndata:\n  CURRENCY: EUR\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: stripe\n  namespace: billing\ntype: Opaque\nstringData:\n  key: sk_live_11aa\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: default-edit\n  namespace: billing\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: edit\nsubjects:\n- kind: ServiceAccount\n  name: default\n  namespace: billing\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "invoice runs as its own ServiceAccount",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ServiceAccount",
+            "name": "invoice",
+            "namespace": "billing"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "invoice",
+            "query": "spec.template.spec.serviceAccountName",
+            "namespace": "billing",
+            "equals": "invoice"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The invoice ServiceAccount can read ConfigMaps and nothing else",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoice",
+            "verb": "list",
+            "resource": "configmaps",
+            "expect": true,
+            "namespace": "billing"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoice",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "billing"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoice",
+            "verb": "update",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "billing"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The default ServiceAccount is powerless",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "RoleBinding",
+            "name": "default-edit",
+            "namespace": "billing",
+            "negate": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:default",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "billing"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "default",
+            "query": "automountServiceAccountToken",
+            "namespace": "billing",
+            "equals": false
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl set serviceaccount deployment invoice invoice -n billing` updates the pod template.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl patch sa default -n billing -p '{\"automountServiceAccountToken\": false}'`",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create serviceaccount invoice -n billing",
+      "kubectl create role invoice-config-reader -n billing --verb=get,list,watch --resource=configmaps",
+      "kubectl create rolebinding invoice-config-reader -n billing --role=invoice-config-reader --serviceaccount=billing:invoice",
+      "kubectl set serviceaccount deployment invoice invoice -n billing",
+      "kubectl delete rolebinding default-edit -n billing",
+      "kubectl patch serviceaccount default -n billing -p '{\"automountServiceAccountToken\": false}'",
+      "kubectl auth can-i get secrets -n billing --as system:serviceaccount:billing:default"
+    ],
+    "explanation": "Every pod that does not name a ServiceAccount runs as `default`, so permissions granted to `default` are granted to every workload in the namespace, including whatever an attacker manages to deploy there. Give each application its own ServiceAccount with only the permissions it needs, and leave `default` with none (and without an automounted token). The `edit` ClusterRole was also far more than the app needed: it includes reading Secrets and `pods/exec`.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/service-accounts/#default-service-accounts",
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/#least-privilege"
+    ]
+  },
+  {
+    "id": "lab-053",
+    "number": 53,
+    "title": "Mount a Short-Lived, Audience-Bound Token",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 18,
+    "tags": [
+      "serviceaccount",
+      "tokens",
+      "projected-volume"
+    ],
+    "summary": "Replace an automounted API token with a projected token that only Vault accepts.",
+    "scenario": "Pod `vault-agent` in namespace `secrets-mgmt` logs in to HashiCorp Vault with its ServiceAccount token. It currently uses the `default` ServiceAccount and the automounted token, which is valid for the Kubernetes API and lives for a year.\n\nRecreate pod `vault-agent` so that it:\n\n1. runs as ServiceAccount `vault-auth`\n2. does **not** automount the regular API token\n3. gets a projected ServiceAccount token from volume `vault-token` with audience `vault`, `expirationSeconds: 600` and path `token`\n4. mounts it read-only at `/var/run/secrets/vault`\n\nKeep the container name `agent`, the image and the command.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: secrets-mgmt\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: vault-auth\n  namespace: secrets-mgmt\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: vault-agent\n  namespace: secrets-mgmt\n  labels:\n    app: vault-agent\nspec:\n  containers:\n  - name: agent\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pod uses vault-auth without an automounted token",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.serviceAccountName",
+            "namespace": "secrets-mgmt",
+            "equals": "vault-auth"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.automountServiceAccountToken",
+            "namespace": "secrets-mgmt",
+            "equals": false
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The projected token is bound to Vault and short-lived",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.volumes[*].projected.sources[*].serviceAccountToken.audience",
+            "namespace": "secrets-mgmt",
+            "equals": "vault"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.volumes[*].projected.sources[*].serviceAccountToken.expirationSeconds",
+            "namespace": "secrets-mgmt",
+            "equals": 600
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.volumes[*].projected.sources[*].serviceAccountToken.path",
+            "namespace": "secrets-mgmt",
+            "equals": "token"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The token is mounted read-only at /var/run/secrets/vault",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.containers[0].volumeMounts[*].mountPath",
+            "namespace": "secrets-mgmt",
+            "equals": "/var/run/secrets/vault"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.containers[0].volumeMounts[*].readOnly",
+            "namespace": "secrets-mgmt",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vault-agent",
+            "query": "spec.containers[0].name",
+            "namespace": "secrets-mgmt",
+            "equals": "agent"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Start from `kubectl get pod vault-agent -n secrets-mgmt -o yaml > /root/vault-agent.yaml`, edit it, then `kubectl replace --force -f`.",
+        "cost": 10
+      },
+      {
+        "text": "The volume type is `projected` with a `sources` list containing one `serviceAccountToken` entry.",
+        "cost": 15
+      },
+      {
+        "text": "600 seconds is the minimum `expirationSeconds` the API server accepts.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/vault-agent.yaml\napiVersion: v1\nkind: Pod\nmetadata:\n  name: vault-agent\n  namespace: secrets-mgmt\n  labels:\n    app: vault-agent\nspec:\n  serviceAccountName: vault-auth\n  automountServiceAccountToken: false\n  containers:\n  - name: agent\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    volumeMounts:\n    - name: vault-token\n      mountPath: /var/run/secrets/vault\n      readOnly: true\n  volumes:\n  - name: vault-token\n    projected:\n      sources:\n      - serviceAccountToken:\n          audience: vault\n          expirationSeconds: 600\n          path: token\nEOF",
+      "kubectl replace --force -f /root/vault-agent.yaml",
+      "kubectl get pod vault-agent -n secrets-mgmt -o jsonpath='{.spec.volumes[0].projected.sources[0].serviceAccountToken}'"
+    ],
+    "explanation": "The `audience` claim makes the token useless anywhere except Vault: the Kubernetes API server rejects tokens whose audience is not its own, and Vault rejects tokens without its audience. A short `expirationSeconds` limits the damage of a leaked token; the kubelet refreshes projected tokens automatically when 80% of their lifetime has passed, so the application just re-reads the file. Turning off automounting removes the general-purpose API token that the agent never needed.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection"
+    ]
+  },
+  {
+    "id": "lab-054",
+    "number": 54,
+    "title": "Stop the Audit Log from Leaking Secrets",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "audit",
+      "apiserver",
+      "secrets"
+    ],
+    "summary": "Rewrite an audit policy so Secrets are logged without their content and noise is dropped.",
+    "scenario": "Audit logging is enabled with policy `/etc/kubernetes/audit/policy.yaml`, which logs **everything** at `RequestResponse`. The log now contains every Secret value in clear text and grows by gigabytes per day.\n\nRewrite the policy (keep `apiVersion: audit.k8s.io/v1`, `kind: Policy`) so that:\n\n1. the `RequestReceived` stage is omitted\n2. `events` (core group) are not logged at all\n3. `secrets` and `configmaps` (core group) and `tokenreviews` (group `authentication.k8s.io`) are logged at `Metadata` only\n4. `create`, `update`, `patch` and `delete` of `deployments` (group `apps`) in namespace `prod` are logged at `RequestResponse`\n5. everything else is logged at `Metadata`\n\nThe API server picks up the policy when it restarts; it must be healthy afterwards.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --audit-log-maxage=30\n    - --audit-log-maxbackup=10\n    - --audit-log-maxsize=100\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /var/log/kubernetes/audit\n      name: audit-log\n    - mountPath: /etc/kubernetes/audit\n      name: audit-policy\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /var/log/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-log\n  - hostPath:\n      path: /etc/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-policy\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/audit/policy.yaml",
+          "content": "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: RequestResponse\n"
+        },
+        {
+          "path": "/var/log/kubernetes/audit/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Secrets, ConfigMaps and TokenReviews are logged at Metadata",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "get",
+            "expect": "Metadata",
+            "resource": "secrets",
+            "namespace": "prod"
+          },
+          {
+            "type": "auditLevel",
+            "user": "system:serviceaccount:ci:deployer",
+            "verb": "update",
+            "expect": "Metadata",
+            "resource": "configmaps",
+            "namespace": "dev"
+          },
+          {
+            "type": "auditLevel",
+            "user": "system:kube-apiserver",
+            "verb": "create",
+            "expect": "Metadata",
+            "resource": "tokenreviews",
+            "group": "authentication.k8s.io"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Events are dropped and RequestReceived is omitted",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "system:node:controlplane",
+            "verb": "create",
+            "expect": "None",
+            "resource": "events",
+            "namespace": "default"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "omitStages",
+            "includes": "RequestReceived"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Deployment changes in prod keep full detail",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "patch",
+            "expect": "RequestResponse",
+            "resource": "deployments",
+            "namespace": "prod",
+            "group": "apps"
+          },
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "get",
+            "expect": "Metadata",
+            "resource": "deployments",
+            "namespace": "prod",
+            "group": "apps"
+          },
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "patch",
+            "expect": "Metadata",
+            "resource": "deployments",
+            "namespace": "dev",
+            "group": "apps"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Everything else is Metadata and the API server is healthy",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "jane",
+            "verb": "list",
+            "expect": "Metadata",
+            "resource": "pods",
+            "namespace": "default"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Rules are evaluated top to bottom and the first match wins. Put `None` and the specific rules before the catch-all.",
+        "cost": 15
+      },
+      {
+        "text": "A rule can combine `verbs`, `namespaces` and `resources`; all of them must match.",
+        "cost": 10
+      },
+      {
+        "text": "The core API group is written as `group: \"\"`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/audit/policy.yaml /root/policy.yaml.bak",
+      "cat <<EOF > /etc/kubernetes/audit/policy.yaml\napiVersion: audit.k8s.io/v1\nkind: Policy\nomitStages:\n- RequestReceived\nrules:\n- level: None\n  resources:\n  - group: \"\"\n    resources: [\"events\"]\n- level: Metadata\n  resources:\n  - group: \"\"\n    resources: [\"secrets\", \"configmaps\"]\n  - group: \"authentication.k8s.io\"\n    resources: [\"tokenreviews\"]\n- level: RequestResponse\n  verbs: [\"create\", \"update\", \"patch\", \"delete\"]\n  namespaces: [\"prod\"]\n  resources:\n  - group: \"apps\"\n    resources: [\"deployments\"]\n- level: Metadata\nEOF",
+      "kubectl get nodes"
+    ],
+    "explanation": "`RequestResponse` on Secrets writes the Secret data into the audit log, which turns the log into a second, unencrypted secret store that many more people and systems can read. `Metadata` still records who accessed which Secret and when, which is all an investigation needs. Dropping `events` and the `RequestReceived` stage removes the noisiest entries. Detailed logging is reserved for the changes you actually want to review, such as Deployment updates in production.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/#audit-policy"
+    ]
+  },
+  {
+    "id": "lab-055",
+    "number": 55,
+    "title": "Find Who Deleted a Secret",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "audit",
+      "rbac",
+      "forensics"
+    ],
+    "summary": "Search the API server audit log for a deletion, record the culprit and revoke their access.",
+    "scenario": "Last night the Secret `payment-gateway` in namespace `prod` disappeared and payments failed until it was recreated. Audit logging (JSON lines) is written to `/var/log/kubernetes/audit/audit.log`.\n\n1. Find out which user deleted `prod/payment-gateway`. Write only the username to `/opt/course/55/user.txt`.\n2. Write the source IP address of that request to `/opt/course/55/ip.txt`.\n3. Revoke that user's write access to `prod` by deleting the RoleBinding that grants it. Do not change access for anybody else.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: payment-gateway\n  namespace: prod\ntype: Opaque\nstringData:\n  key: pk_live_88\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: mark-edit\n  namespace: prod\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: edit\nsubjects:\n- kind: User\n  name: mark\n  apiGroup: rbac.authorization.k8s.io\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: kim-edit\n  namespace: dev\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: edit\nsubjects:\n- kind: User\n  name: kim\n  apiGroup: rbac.authorization.k8s.io\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: jane-view\n  namespace: prod\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: view\nsubjects:\n- kind: User\n  name: jane\n  apiGroup: rbac.authorization.k8s.io\n"
+      ],
+      "files": [
+        {
+          "path": "/var/log/kubernetes/audit/audit.log",
+          "content": "{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0001-7d2e-4f31-9a6b-0c8d1e2f0001\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/pods\",\"verb\":\"list\",\"user\":{\"username\":\"system:serviceaccount:monitoring:agent\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:monitoring\",\"system:authenticated\"]},\"sourceIPs\":[\"10.244.1.12\"],\"userAgent\":\"prometheus/2.54\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"prod\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:11:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:11:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0002-7d2e-4f31-9a6b-0c8d1e2f0002\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/dev/secrets/api-token\",\"verb\":\"get\",\"user\":{\"username\":\"kim\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.22\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"dev\",\"apiVersion\":\"v1\",\"name\":\"api-token\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:12:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:12:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0003-7d2e-4f31-9a6b-0c8d1e2f0003\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/secrets\",\"verb\":\"list\",\"user\":{\"username\":\"mark\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.17\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"prod\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:13:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:13:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0004-7d2e-4f31-9a6b-0c8d1e2f0004\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/secrets/payment-gateway\",\"verb\":\"get\",\"user\":{\"username\":\"mark\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.17\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"prod\",\"apiVersion\":\"v1\",\"name\":\"payment-gateway\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:14:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:14:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0005-7d2e-4f31-9a6b-0c8d1e2f0005\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/dev/secrets/api-token\",\"verb\":\"delete\",\"user\":{\"username\":\"kim\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.22\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"dev\",\"apiVersion\":\"v1\",\"name\":\"api-token\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:15:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:15:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0006-7d2e-4f31-9a6b-0c8d1e2f0006\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/secrets/payment-gateway\",\"verb\":\"get\",\"user\":{\"username\":\"jane\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.30\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"prod\",\"apiVersion\":\"v1\",\"name\":\"payment-gateway\"},\"responseStatus\":{\"metadata\":{},\"code\":403},\"requestReceivedTimestamp\":\"2026-01-14T22:16:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:16:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0007-7d2e-4f31-9a6b-0c8d1e2f0007\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/secrets/payment-gateway\",\"verb\":\"delete\",\"user\":{\"username\":\"mark\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.17\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"prod\",\"apiVersion\":\"v1\",\"name\":\"payment-gateway\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:17:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:17:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0008-7d2e-4f31-9a6b-0c8d1e2f0008\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/pods/checkout-7d9f8\",\"verb\":\"get\",\"user\":{\"username\":\"kubernetes-admin\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"172.30.1.2\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"prod\",\"apiVersion\":\"v1\",\"name\":\"checkout-7d9f8\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:18:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:18:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0009-7d2e-4f31-9a6b-0c8d1e2f0009\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/configmaps/checkout-config\",\"verb\":\"patch\",\"user\":{\"username\":\"system:serviceaccount:ci:deployer\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:ci\",\"system:authenticated\"]},\"sourceIPs\":[\"10.244.2.7\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"configmaps\",\"namespace\":\"prod\",\"apiVersion\":\"v1\",\"name\":\"checkout-config\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T22:19:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:19:03.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"5b1c0010-7d2e-4f31-9a6b-0c8d1e2f0010\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/prod/secrets\",\"verb\":\"create\",\"user\":{\"username\":\"mark\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.17\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"prod\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":201},\"requestReceivedTimestamp\":\"2026-01-14T22:20:03.120000Z\",\"stageTimestamp\":\"2026-01-14T22:20:03.141000Z\"}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/opt/course/55/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The right user and source IP are recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/55/user.txt",
+            "pattern": "^\\s*mark\\s*$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/opt/course/55/ip.txt",
+            "pattern": "^\\s*10\\.0\\.4\\.17\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "mark can no longer change prod",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "RoleBinding",
+            "name": "mark-edit",
+            "namespace": "prod",
+            "negate": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "mark",
+            "verb": "delete",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "prod"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Nobody else lost access",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "kim",
+            "verb": "delete",
+            "resource": "secrets",
+            "expect": true,
+            "namespace": "dev"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "prod"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Each line is one JSON event. Filter for the object first: `grep payment-gateway /var/log/kubernetes/audit/audit.log`.",
+        "cost": 10
+      },
+      {
+        "text": "Then narrow it to deletions with a second `grep '\"verb\":\"delete\"'`. The user is in `user.username`, the address in `sourceIPs`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl get rolebindings -n prod -o wide` shows which binding belongs to the user.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "grep payment-gateway /var/log/kubernetes/audit/audit.log | grep '\"verb\":\"delete\"'",
+      "echo mark > /opt/course/55/user.txt",
+      "echo 10.0.4.17 > /opt/course/55/ip.txt",
+      "kubectl get rolebindings -n prod -o wide",
+      "kubectl delete rolebinding mark-edit -n prod"
+    ],
+    "explanation": "Audit events record the authenticated user, groups, source IPs, user agent, verb and object for every request, which is exactly what you need to reconstruct an incident. Note the distractors: `kim` deleted a Secret too, but in `dev`, and `jane` tried to read `payment-gateway` and got a 403. In a real investigation you would ship audit logs off the node (webhook backend or a log collector) so that an attacker with node access cannot edit them, and you would rotate the deleted credential rather than just restoring it.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/"
+    ]
+  },
+  {
+    "id": "lab-056",
+    "number": 56,
+    "title": "Recover an API Server Broken by an Audit Change",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "audit",
+      "apiserver",
+      "troubleshooting"
+    ],
+    "summary": "Read the crash logs and fix every problem in a half-finished audit logging setup.",
+    "scenario": "A colleague started enabling audit logging and went home. The API server is now crash-looping and `kubectl` cannot connect.\n\nGet the API server running again **with audit logging enabled**:\n\n- keep `--audit-policy-file=/etc/kubernetes/audit/policy.yaml` and `--audit-log-path=/var/log/kubernetes/audit/audit.log`\n- keep the intent of the policy: Secrets at `Metadata`, Deployments at `RequestResponse`, everything else at `Metadata`\n\nThere is more than one problem. Fix them one by one using the container logs.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --audit-log-maxage=30\n    - --audit-log-maxbackup=10\n    - --audit-log-maxsize=100\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /etc/kubernetes/audit\n      name: audit-policy\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /etc/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-policy\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/audit/policy.yaml",
+          "content": "apiVersion: audit.k8s.io/v1beta1\nkind: Policy\nomitStages:\n- RequestReceived\nrules:\n- level: Info\n  resources:\n  - group: \"\"\n    resources: [\"secrets\"]\n- level: RequestResponse\n  resources:\n  - group: \"apps\"\n    resources: [\"deployments\"]\n- level: Metadata\n"
+        },
+        {
+          "path": "/var/log/kubernetes/audit/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The API server is running again",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get nodes",
+            "contains": "controlplane"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Audit logging is still configured",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-policy-file",
+            "value": "/etc/kubernetes/audit/policy.yaml"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-log-path",
+            "value": "/var/log/kubernetes/audit/audit.log"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.volumes[*].hostPath.path",
+            "equals": "/var/log/kubernetes/audit"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The policy is valid and keeps its intent",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "apiVersion",
+            "equals": "audit.k8s.io/v1"
+          },
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "get",
+            "expect": "Metadata",
+            "resource": "secrets",
+            "namespace": "prod"
+          },
+          {
+            "type": "auditLevel",
+            "user": "kubernetes-admin",
+            "verb": "update",
+            "expect": "RequestResponse",
+            "resource": "deployments",
+            "namespace": "prod",
+            "group": "apps"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`crictl ps -a | grep kube-apiserver` and `crictl logs <container-id>` show why it exits.",
+        "cost": 10
+      },
+      {
+        "text": "`audit.k8s.io/v1beta1` was removed in v1.24, and the only audit levels are None, Metadata, Request and RequestResponse.",
+        "cost": 15
+      },
+      {
+        "text": "The log directory must be mounted into the pod as a writable hostPath, just like the policy directory already is.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "crictl ps -a | grep kube-apiserver",
+      "crictl logs $(crictl ps -a --name kube-apiserver -q | head -1)",
+      "sed -i 's#audit.k8s.io/v1beta1#audit.k8s.io/v1#' /etc/kubernetes/audit/policy.yaml",
+      "sed -i 's/level: Info/level: Metadata/' /etc/kubernetes/audit/policy.yaml",
+      "crictl logs $(crictl ps -a --name kube-apiserver -q | head -1)",
+      "sed -i '/^    volumeMounts:/a\\      name: audit-log' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /var/log/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: audit-log' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /var/log/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes"
+    ],
+    "explanation": "When a static pod crashes there is no API server to ask, so you debug from the node: `crictl ps -a` shows exited containers and `crictl logs` shows the last error. The API server validates the audit policy strictly at startup (API version, kind and every level), and it opens the log file before serving, so a missing mount stops it too. Fix one error, wait for the kubelet to restart the pod, read the next error. Always keep a backup of a working manifest outside `/etc/kubernetes/manifests` before editing it.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/#log-backend",
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/"
+    ]
+  },
+  {
+    "id": "lab-057",
+    "number": 57,
+    "title": "Fix an Encryption Config That Encrypts Nothing",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 18,
+    "tags": [
+      "etcd",
+      "encryption",
+      "secrets",
+      "apiserver"
+    ],
+    "summary": "Diagnose why Secrets are still stored in plain text despite an EncryptionConfiguration.",
+    "scenario": "The API server runs with `--encryption-provider-config=/etc/kubernetes/enc/enc.yaml`, and the file contains an `aescbc` key. Yet `etcdctl` shows the Secret `finance/bank-api` in plain text.\n\n1. Fix `/etc/kubernetes/enc/enc.yaml` so that new writes are encrypted with `aescbc` key `key1`, while data that is still unencrypted stays readable.\n2. Re-encrypt **all** existing Secrets.\n3. Verify `finance/bank-api` and `hr/payroll-db` with `etcdctl`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /etc/kubernetes/enc\n      name: enc\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /etc/kubernetes/enc\n      type: DirectoryOrCreate\n    name: enc\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/enc/enc.yaml",
+          "content": "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - identity: {}\n  - aescbc:\n      keys:\n      - name: key1\n        secret: azhzLWxhYi1yb3RhdGlvbi1rZXktbnVtYmVyLTAwMDE=\n",
+          "mode": "600"
+        }
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: finance\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: hr\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: bank-api\n  namespace: finance\ntype: Opaque\nstringData:\n  token: bk_live_7731\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: payroll-db\n  namespace: hr\ntype: Opaque\nstringData:\n  password: Pa55-hr-2026\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "aescbc encrypts new writes, identity is the read fallback",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[0].aescbc.keys[0].name",
+            "equals": "key1"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[1].identity",
+            "exists": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "All Secrets are encrypted in etcd",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/finance/bank-api",
+            "contains": "k8s:enc:aescbc:v1:key1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/hr/payroll-db",
+            "contains": "k8s:enc:aescbc:v1:key1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/hr/payroll-db",
+            "notContains": "Pa55-hr-2026"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Secrets are readable and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secrets -A",
+            "notContains": "InternalError"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Only the **first** provider in the list is used to encrypt. The others are only tried when reading.",
+        "cost": 15
+      },
+      {
+        "text": "Swapping the order is enough; keep the key exactly as it is.",
+        "cost": 10
+      },
+      {
+        "text": "Encryption happens on write: `kubectl get secrets -A -o json | kubectl replace -f -`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/finance/bank-api",
+      "cat <<EOF > /etc/kubernetes/enc/enc.yaml\napiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - aescbc:\n      keys:\n      - name: key1\n        secret: azhzLWxhYi1yb3RhdGlvbi1rZXktbnVtYmVyLTAwMDE=\n  - identity: {}\nEOF",
+      "kubectl get secrets -A -o json | kubectl replace -f -",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/finance/bank-api",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/hr/payroll-db"
+    ],
+    "explanation": "This misconfiguration is easy to miss because everything looks right: the flag is set, the file is valid and contains a key. But `identity` is first, and the first provider is the one that writes, so the API server keeps storing Secrets as plain text and only ever uses `aescbc` to read. Put the real encryption provider first and keep `identity` last so old, unencrypted data can still be read until you have rewritten it.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/#understanding-the-encryption-at-rest-configuration"
+    ]
+  },
+  {
+    "id": "lab-058",
+    "number": 58,
+    "title": "Rotate the Encryption Key for Secrets",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "etcd",
+      "encryption",
+      "secrets",
+      "key-rotation"
+    ],
+    "summary": "Introduce a new aescbc key, re-encrypt every Secret with it and retire the old key without losing data.",
+    "scenario": "Secrets are encrypted at rest with aescbc key `key1`, which was copied into a ticket and must be considered compromised. A new key is in `/opt/course/58/key2.b64`.\n\n1. Make `key2` the key used for new writes while `key1` can still decrypt existing data.\n2. Re-encrypt all Secrets with `key2`.\n3. Remove `key1` from the configuration. Keep the `identity` fallback.\n\nEvery Secret must still be readable at the end. If you remove `key1` too early, the API server can no longer decrypt Secrets written with it.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /etc/kubernetes/enc\n      name: enc\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /etc/kubernetes/enc\n      type: DirectoryOrCreate\n    name: enc\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/enc/enc.yaml",
+          "content": "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - aescbc:\n      keys:\n      - name: key1\n        secret: azhzLWxhYi1yb3RhdGlvbi1rZXktbnVtYmVyLTAwMDE=\n  - identity: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/opt/course/58/key2.b64",
+          "content": "azhzLWxhYi1yb3RhdGlvbi1rZXktbnVtYmVyLTAwMDI=\n",
+          "mode": "600"
+        }
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: finance\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: hr\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: bank-api\n  namespace: finance\ntype: Opaque\nstringData:\n  token: bk_live_7731\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: payroll-db\n  namespace: hr\ntype: Opaque\nstringData:\n  password: Pa55-hr-2026\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "key2 is the only aescbc key",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[0].aescbc.keys[0].name",
+            "equals": "key2"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[0].aescbc.keys[*].name",
+            "notEquals": "key1"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[*].identity",
+            "exists": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Secrets are encrypted with key2",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/finance/bank-api",
+            "contains": "k8s:enc:aescbc:v1:key2"
+          },
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/hr/payroll-db",
+            "contains": "k8s:enc:aescbc:v1:key2"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Every Secret is still readable",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secrets -A",
+            "notContains": "InternalError"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret bank-api -n finance -o jsonpath='{.data.token}'",
+            "contains": "YmtfbGl2ZV83NzMx"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A provider can list several keys. The first key encrypts, all keys are tried for decryption.",
+        "cost": 15
+      },
+      {
+        "text": "The order is: add key2 in front of key1, rewrite all Secrets, then remove key1. On a multi-node control plane you would first add key2 as the *second* key on every API server.",
+        "cost": 20
+      },
+      {
+        "text": "Rewrite all Secrets with `kubectl get secrets -A -o json | kubectl replace -f -`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/enc/enc.yaml /root/enc.yaml.bak",
+      "cat <<EOF > /etc/kubernetes/enc/enc.yaml\napiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - aescbc:\n      keys:\n      - name: key2\n        secret: $(cat /opt/course/58/key2.b64)\n      - name: key1\n        secret: azhzLWxhYi1yb3RhdGlvbi1rZXktbnVtYmVyLTAwMDE=\n  - identity: {}\nEOF",
+      "kubectl get secrets -A -o json | kubectl replace -f -",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/finance/bank-api",
+      "cat <<EOF > /etc/kubernetes/enc/enc.yaml\napiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - aescbc:\n      keys:\n      - name: key2\n        secret: $(cat /opt/course/58/key2.b64)\n  - identity: {}\nEOF",
+      "kubectl get secrets -A"
+    ],
+    "explanation": "Key rotation is a three-step dance because encrypted data records which key wrote it (`k8s:enc:aescbc:v1:<key name>:`). First make the new key the writer while the old one can still read, then rewrite every Secret so nothing references the old key, and only then remove it. Removing a key that still protects data makes those Secrets unreadable through the API (`unable to transform key`), and the only way back is the old key. In HA control planes, roll the config out to every API server at each step before moving on.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/#rotating-a-decryption-key"
+    ]
+  },
+  {
+    "id": "lab-059",
+    "number": 59,
+    "title": "Patch the Control Plane to v1.31.4",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "upgrade",
+      "kubeadm",
+      "apiserver"
+    ],
+    "summary": "Upgrade a kubeadm control plane and its kubelet to the latest patch release.",
+    "scenario": "The cluster runs Kubernetes **v1.31.2**. A security advisory requires the latest v1.31 patch release, **v1.31.4**. Upgrade the control plane node `controlplane`:\n\n1. Upgrade `kubeadm` to `1.31.4-1.1` and upgrade the control plane with it.\n2. Drain `controlplane` (ignore DaemonSets), upgrade `kubelet` and `kubectl` to `1.31.4-1.1`, restart the kubelet and uncordon the node.\n3. Keep `kubeadm`, `kubelet` and `kubectl` on hold afterwards so routine `apt upgrade` runs cannot change them.\n\nLeave the worker node `node01` alone.",
+    "setup": {},
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The control plane runs v1.31.4",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.containers[0].image",
+            "equals": "registry.k8s.io/kube-apiserver:v1.31.4"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-controller-manager.yaml",
+            "query": "spec.containers[0].image",
+            "equals": "registry.k8s.io/kube-controller-manager:v1.31.4"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-scheduler.yaml",
+            "query": "spec.containers[0].image",
+            "equals": "registry.k8s.io/kube-scheduler:v1.31.4"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The kubelet on controlplane reports v1.31.4",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Node",
+            "name": "controlplane",
+            "query": "status.nodeInfo.kubeletVersion",
+            "equals": "v1.31.4"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl version",
+            "contains": "Client Version: v1.31.4"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The node was drained and is schedulable again",
+        "checks": [
+          {
+            "type": "historyMatches",
+            "pattern": "kubectl drain controlplane"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Node",
+            "name": "controlplane",
+            "query": "spec.unschedulable",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The Kubernetes packages are held at 1.31.4",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l 'kube*'",
+            "matches": "^hi\\s+kubeadm\\s+1\\.31\\.4-1\\.1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l 'kube*'",
+            "matches": "^hi\\s+kubelet\\s+1\\.31\\.4-1\\.1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l 'kube*'",
+            "matches": "^hi\\s+kubectl\\s+1\\.31\\.4-1\\.1"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Node",
+            "name": "node01",
+            "query": "status.nodeInfo.kubeletVersion",
+            "equals": "v1.31.2"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`apt-cache madison kubeadm` lists the available versions. The packages are on hold, so `apt-mark unhold` them first (or use `--allow-change-held-packages`).",
+        "cost": 10
+      },
+      {
+        "text": "`kubeadm upgrade plan` shows what will change; `kubeadm upgrade apply v1.31.4 -y` performs it.",
+        "cost": 15
+      },
+      {
+        "text": "A new kubelet binary only takes effect after `systemctl daemon-reload && systemctl restart kubelet`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "apt-mark unhold kubeadm",
+      "apt-get update",
+      "apt-get install -y kubeadm=1.31.4-1.1",
+      "apt-mark hold kubeadm",
+      "kubeadm upgrade plan",
+      "kubeadm upgrade apply v1.31.4 -y",
+      "kubectl drain controlplane --ignore-daemonsets",
+      "apt-mark unhold kubelet kubectl",
+      "apt-get install -y kubelet=1.31.4-1.1 kubectl=1.31.4-1.1",
+      "apt-mark hold kubelet kubectl",
+      "systemctl daemon-reload",
+      "systemctl restart kubelet",
+      "kubectl uncordon controlplane",
+      "kubectl get nodes"
+    ],
+    "explanation": "Patch releases are where Kubernetes ships fixes for security vulnerabilities, and only the three most recent minor versions receive them, so staying current is a security control in its own right (it is part of the CKS curriculum for that reason). The kubeadm order matters: kubeadm first, then `kubeadm upgrade apply` on the first control plane node, then the kubelet after draining the node. Holding the packages stops unattended upgrades from moving a node to a version the control plane does not expect.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/",
+      "https://kubernetes.io/releases/version-skew-policy/"
+    ]
+  },
+  {
+    "id": "lab-060",
+    "number": 60,
+    "title": "Capstone: Harden the API Server to CIS",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "apiserver",
+      "cis",
+      "kube-bench",
+      "capstone"
+    ],
+    "summary": "Fix seven insecure API server settings until the kube-bench API server checks pass.",
+    "scenario": "An inherited cluster's API server fails a whole block of CIS checks. Remediate them **without** breaking the API server:\n\n| CIS | Requirement |\n|---|---|\n| 1.2.1 | `--anonymous-auth=false` |\n| 1.2.2 | no `--token-auth-file`; also delete `/etc/kubernetes/pki/tokens.csv` |\n| 1.2.5 | `--kubelet-certificate-authority=/etc/kubernetes/pki/ca.crt` |\n| 1.2.6–1.2.8 | `--authorization-mode=Node,RBAC` |\n| 1.2.10, 1.2.15 | `--enable-admission-plugins=NodeRestriction` (no `AlwaysAdmit`) |\n| 1.2.16 | `--profiling=false` |\n| 1.2.22 | `--service-account-lookup=true` |\n\nVerify with `kube-bench run --targets master --check 1.2.1,1.2.2,1.2.5,1.2.6,1.2.7,1.2.8,1.2.10,1.2.15,1.2.16,1.2.22`.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "anonymous-auth": "true",
+            "token-auth-file": "/etc/kubernetes/pki/tokens.csv",
+            "authorization-mode": "Node,RBAC,AlwaysAllow",
+            "enable-admission-plugins": "AlwaysAdmit",
+            "profiling": "true",
+            "service-account-lookup": "false"
+          }
+        }
+      },
+      "files": [
+        {
+          "path": "/etc/kubernetes/pki/tokens.csv",
+          "content": "9c1e5f0a7b3d2e84,ops-bot,1002,\"system:masters\"\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Authentication is hardened",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "anonymous-auth",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "token-auth-file",
+            "absent": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/kubernetes/pki/tokens.csv",
+            "negate": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -sk https://172.30.1.2:6443/api/v1/namespaces",
+            "contains": "Unauthorized"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Authorization and admission are hardened",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "authorization-mode",
+            "value": "Node,RBAC"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "excludes": "AlwaysAdmit"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "NodeRestriction"
+          },
+          {
+            "type": "rbacCan",
+            "as": "eve",
+            "verb": "delete",
+            "resource": "nodes",
+            "expect": false
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Kubelet verification, profiling and token lookup",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "kubelet-certificate-authority",
+            "value": "/etc/kubernetes/pki/ca.crt"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "service-account-lookup",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "kube-bench passes and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.1,1.2.2,1.2.5,1.2.6,1.2.7,1.2.8,1.2.10,1.2.15,1.2.16,1.2.22",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Back up the manifest to `/root` first, then change one flag at a time and check `kubectl get nodes` after each edit.",
+        "cost": 10
+      },
+      {
+        "text": "`kube-bench ... --check 1.2.1,...` prints the remediation for each failing check.",
+        "cost": 10
+      },
+      {
+        "text": "Remove the `--token-auth-file` flag **before** deleting the file, or the API server crashes until you do.",
+        "cost": 15
+      },
+      {
+        "text": "`sed -i 's/--flag=old/--flag=new/'` for existing flags, and `sed -i '/--authorization-mode=/a\\    - --new-flag=value'` to add one.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i 's/--anonymous-auth=true/--anonymous-auth=false/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--token-auth-file=/d' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "rm /etc/kubernetes/pki/tokens.csv",
+      "sed -i '/--kubelet-client-key=/a\\    - --kubelet-certificate-authority=/etc/kubernetes/pki/ca.crt' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--authorization-mode=Node,RBAC,AlwaysAllow/--authorization-mode=Node,RBAC/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--enable-admission-plugins=AlwaysAdmit/--enable-admission-plugins=NodeRestriction/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--profiling=true/--profiling=false/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--service-account-lookup=false/--service-account-lookup=true/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kube-bench run --targets master --check 1.2.1,1.2.2,1.2.5,1.2.6,1.2.7,1.2.8,1.2.10,1.2.15,1.2.16,1.2.22",
+      "kubectl get nodes"
+    ],
+    "explanation": "Each of these settings closes a different door. Anonymous auth and static tokens are authentication backdoors (that token was in `system:masters`). `AlwaysAllow` at the end of the chain silently allows whatever RBAC does not, and `AlwaysAdmit` without `NodeRestriction` lets a compromised kubelet modify other nodes and pods. Without `--kubelet-certificate-authority` the API server cannot tell a real kubelet from an impostor when it streams logs and exec sessions. `--service-account-lookup=true` makes the API server reject tokens of deleted ServiceAccounts. Working one flag at a time with a backup at hand is how you do this safely on a live control plane.",
+    "references": [
+      "https://www.cisecurity.org/benchmark/kubernetes",
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/"
+    ]
+  }
+]

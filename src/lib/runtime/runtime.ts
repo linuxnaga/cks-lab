@@ -10,11 +10,13 @@ import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs, type VfsState, normalizePath } from "./vfs";
 import { Cluster, type ClusterState } from "./cluster";
-import { buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
-import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
+import { binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
+import { CATALOG, defaultPackages, upstream, type InstalledPackage } from "./packages";
+import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, K8S_VERSION, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
 import { clone, type K8sObject } from "./k8s";
 import { Shell, type ExecOutcome } from "./shell";
 import type { FalcoEvent } from "./falco";
+import { authorizeChain, parseSubject, type CanResult, type Subject } from "./rbac";
 
 export interface ServiceState {
   active: boolean;
@@ -42,6 +44,8 @@ export interface RuntimeState {
   falcoLoadedRules: string[];
   falcoEvents: FalcoEvent[];
   startedAt: number;
+  /** Installed Debian packages (absent in snapshots taken before packages existed). */
+  packages?: Record<string, InstalledPackage>;
 }
 
 export interface ComponentHealth {
@@ -68,6 +72,7 @@ export class MockRuntime {
 
   private constructor(state: RuntimeState, clock: () => number) {
     this.state = state;
+    state.packages ??= defaultPackages();
     this.clock = clock;
     this.vfs = new Vfs(state.vfs, clock);
     this.cluster = new Cluster(
@@ -108,7 +113,16 @@ export class MockRuntime {
       startedAt: clock(),
     };
     const rt = new MockRuntime(state, clock);
+    for (const [name, version] of Object.entries(setup.packages ?? {})) {
+      if (version === null) {
+        rt.removePackage(name);
+        continue;
+      }
+      rt.state.packages![name] = { ...(rt.state.packages![name] ?? {}), version };
+      for (const [path, label] of Object.entries(CATALOG[name]?.binaries ?? {})) rt.vfs.write(path, binaryContent(label(version)), { mode: "755" });
+    }
     for (const doc of base.resources) rt.cluster.seed(doc);
+    rt.syncKubeletVersion();
     rt.state.falcoLoadedRules = rt.loadFalcoRules().rules;
     return rt;
   }
@@ -253,6 +267,12 @@ export class MockRuntime {
         };
         if (!expected[flag].includes(String(doc.kind))) return `Error: error loading ${flag} ${hostFile}: no kind "${doc.kind}" is registered`;
         if (flag === "audit-policy-file" && !Array.isArray(doc.rules)) return `Error: loading audit policy file: failed decoding: rules: Required value`;
+        if (flag === "audit-policy-file") {
+          const bad = (doc.rules as { level?: unknown }[]).findIndex((r) => !["None", "Metadata", "Request", "RequestResponse"].includes(String(r?.level)));
+          if (bad >= 0) return `Error: loading audit policy file: invalid audit policy ${hostFile}: rules[${bad}].level: Unsupported value: "${(doc.rules as { level?: unknown }[])[bad]?.level ?? ""}": supported values: "None", "Metadata", "Request", "RequestResponse"`;
+          if (doc.apiVersion !== "audit.k8s.io/v1") return `Error: loading audit policy file: failed decoding: no kind "Policy" is registered for version "${doc.apiVersion ?? ""}" in scheme "k8s.io/apiserver/pkg/apis/audit/install/install.go:29"`;
+        }
+        if (flag === "encryption-provider-config" && doc.apiVersion !== "apiserver.config.k8s.io/v1") return `Error: error while parsing file: no kind "EncryptionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
       } catch (e) {
         return `Error: error loading ${flag} ${hostFile}: yaml: ${(e as Error).message.split("\n")[0]}`;
       }
@@ -264,6 +284,43 @@ export class MockRuntime {
     const etcd = this.componentHealth("etcd");
     if (!etcd.running) return { component: "kube-apiserver", running: false, error: `etcd is not running: ${etcd.error}` };
     return this.componentHealth("kube-apiserver");
+  }
+
+  /** Every stored-data prefix the API server can still decrypt (identity is plain text). */
+  readableProviders(): string[] {
+    const path = this.apiServerFlags().get("encryption-provider-config");
+    if (!path || !this.vfs.isFile(path)) return ["identity"];
+    try {
+      const cfg = YAML.parse(this.vfs.read(path)) as { resources?: { resources?: string[]; providers?: Record<string, { keys?: { name: string }[] }>[] }[] };
+      const entry = (cfg.resources ?? []).find((r) => (r.resources ?? []).some((x) => x === "secrets" || x === "*.*"));
+      if (!entry) return ["identity"];
+      return (entry.providers ?? []).flatMap((p) => {
+        const name = Object.keys(p)[0];
+        if (name === "identity") return ["identity"];
+        const keys = p[name]?.keys ?? [];
+        return keys.length ? keys.map((k) => `${name}:v1:${k.name}`) : [`${name}:v1`];
+      });
+    } catch {
+      return ["identity"];
+    }
+  }
+
+  /** Error the API server returns when a stored Secret was written with a key it no longer has. */
+  secretReadError(namespace: string, name: string): string | undefined {
+    const stored = this.cluster.state.storage?.[`Secret/${namespace}/${name}`] ?? "identity";
+    if (this.readableProviders().includes(stored)) return undefined;
+    return `Error from server (InternalError): Internal error occurred: unable to transform key "/registry/secrets/${namespace}/${name}": ${stored === "identity" ? "identity transformer tried to read encrypted data" : "no matching prefix found"}`;
+  }
+
+  /** Maps a path inside a control plane container to the host path through its hostPath mounts. */
+  hostPathFor(component: ControlPlaneComponent, containerPath: string): string | undefined {
+    const path = MANIFEST_PATH[component];
+    if (!this.vfs.isFile(path)) return undefined;
+    const parsed = parseStaticPod(this.vfs.read(path));
+    const mount = parsed.mounts.find((m) => containerPath === m.mountPath || containerPath.startsWith(m.mountPath.replace(/\/$/, "") + "/"));
+    const vol = mount && parsed.volumes.find((v) => v.name === mount.name);
+    if (!mount || !vol?.hostPath) return undefined;
+    return normalizePath(vol.hostPath.path + containerPath.slice(mount.mountPath.replace(/\/$/, "").length));
   }
 
   /** Provider used to store new Secrets in etcd, per --encryption-provider-config. */
@@ -281,6 +338,49 @@ export class MockRuntime {
     } catch {
       return "identity";
     }
+  }
+
+  /** Authorizes a request the way the running API server would (honours --authorization-mode). */
+  authorize(subject: Subject | string, verb: string, resourceToken: string, namespace: string | undefined, name?: string): CanResult {
+    const sub = typeof subject === "string" ? parseSubject(subject) : subject;
+    const modes = (this.apiServerFlags().get("authorization-mode") ?? "AlwaysAllow").split(",").filter(Boolean);
+    return authorizeChain(modes, this.cluster, sub, verb, resourceToken, namespace, name);
+  }
+
+  /** Version of the running kube-apiserver, taken from the static pod image tag. */
+  apiServerVersion(): string {
+    const path = MANIFEST_PATH["kube-apiserver"];
+    if (!this.vfs.isFile(path)) return K8S_VERSION;
+    const doc = parseStaticPod(this.vfs.read(path)).doc as { spec?: { containers?: { image?: string }[] } } | undefined;
+    const tag = doc?.spec?.containers?.[0]?.image?.split(":").pop();
+    return tag && /^v\d+\.\d+\.\d+/.test(tag) ? tag : K8S_VERSION;
+  }
+
+  /** Upstream version (vX.Y.Z) of an installed package, if installed. */
+  packageVersion(name: string): string | undefined {
+    const p = this.state.packages?.[name];
+    return p ? `v${upstream(p.version)}` : undefined;
+  }
+
+  /** Removes a package with its binaries and systemd unit. */
+  removePackage(name: string): boolean {
+    const pkgs = (this.state.packages ??= defaultPackages());
+    if (!pkgs[name]) return false;
+    delete pkgs[name];
+    const entry = CATALOG[name];
+    for (const path of Object.keys(entry?.binaries ?? {})) if (this.vfs.exists(path)) this.vfs.remove(path);
+    const svc = entry?.service ?? (this.state.services[name] ? name : undefined);
+    if (svc && this.state.services[svc]) delete this.state.services[svc];
+    return true;
+  }
+
+  /** The kubelet reports the version it was started with on its Node object. */
+  syncKubeletVersion(): void {
+    const node = this.cluster.get("Node", this.state.hostname) ?? this.cluster.get("Node", "controlplane");
+    const v = this.packageVersion("kubelet");
+    if (!node || !v) return;
+    const status = ((node as Record<string, unknown>).status ??= {}) as Record<string, unknown>;
+    status.nodeInfo = { ...((status.nodeInfo as Record<string, unknown>) ?? {}), kubeletVersion: v };
   }
 
   apiServerFlags(): Map<string, string> {
@@ -341,6 +441,7 @@ export class MockRuntime {
       svc.active = true;
       svc.error = undefined;
       this.state.kubeletLoaded = res.config ?? clone(DEFAULT_KUBELET_CONFIG);
+      this.syncKubeletVersion();
       return { ok: true };
     }
     if (name === "falco") {

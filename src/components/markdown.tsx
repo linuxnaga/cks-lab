@@ -47,6 +47,35 @@ export function Markdown({ text, className }: { text: string; className?: string
       );
       continue;
     }
+    if (line.trim().startsWith("|") && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1] ?? "")) {
+      const cells = (l: string) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const head = cells(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(cells(lines[i++]));
+      const tk = b++;
+      blocks.push(
+        <table key={tk}>
+          <thead>
+            <tr>
+              {head.map((h, j) => (
+                <th key={j}>{inline(h, `t${tk}-h${j}`)}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, ri) => (
+              <tr key={ri}>
+                {r.map((c, j) => (
+                  <td key={j}>{inline(c, `t${tk}-${ri}-${j}`)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>,
+      );
+      continue;
+    }
     if (/^\s*[-*] /.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*] /, ""));
@@ -76,7 +105,7 @@ export function Markdown({ text, className }: { text: string; className?: string
       continue;
     }
     const para: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*([-*]|\d+\.) /.test(lines[i]) && !lines[i].startsWith("```")) para.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^\s*([-*]|\d+\.) /.test(lines[i]) && !lines[i].startsWith("```") && !lines[i].trim().startsWith("|")) para.push(lines[i++]);
     blocks.push(<p key={b++}>{inline(para.join(" "), `p${b}`)}</p>);
   }
   return <div className={`prose-lab text-sm ${className ?? ""}`}>{blocks}</div>;

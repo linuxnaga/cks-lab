@@ -62,17 +62,20 @@ tests/                      Vitest suites
 
 - **Filesystem**: an in-memory VFS with modes and owners. It is seeded with `/etc/kubernetes/manifests`, `/etc/kubernetes/pki` (simulated PEM certificates and keys), kubeconfigs, `/var/lib/kubelet/config.yaml`, `/etc/falco`, `/etc/apparmor.d`, `/var/lib/etcd`, seccomp profiles and the Kubernetes binaries.
 - **Control plane**: static pod manifests are parsed on every change. An unknown flag, an invalid boolean, a missing or unmounted file, or broken YAML takes the component down exactly like the real kubelet would. While the API server is down, kubectl answers `connection refused` and `crictl ps -a` shows the crashed container.
-- **Cluster API**: objects with validation, Pod Security Admission, RBAC, NetworkPolicy evaluation (pod/namespace selectors, ipBlock, ports, named ports, DNS), Services, Ingress with TLS, Secrets with encryption-at-rest tracking, Deployments/ReplicaSets/DaemonSets reconciling to pods, RuntimeClass, AppArmor and seccomp.
+- **Cluster API**: objects with validation, Pod Security Admission, RBAC behind the API server's `--authorization-mode` chain (Node, RBAC, AlwaysAllow, AlwaysDeny), NetworkPolicy evaluation (pod/namespace selectors, ipBlock, ports, named ports, DNS), Services, Ingress with TLS, Secrets with encryption-at-rest tracking (a Secret written with a key that is no longer configured becomes unreadable), Deployments/ReplicaSets/DaemonSets reconciling to pods, RuntimeClass, AppArmor and seccomp.
+- **Identity**: kubectl authenticates with the current kubeconfig context. Client certificates map CN to the user and O to groups, ServiceAccount tokens map to their ServiceAccount, `--as` requires `impersonate` for non-admins, and CertificateSigningRequests are signed by the cluster CA on `kubectl certificate approve`. Anonymous `curl` requests to the API server are authorized as `system:anonymous` unless `--anonymous-auth=false`.
+- **Packages**: `apt`/`apt-get`/`apt-cache`/`apt-mark`/`dpkg` manage a package database with holds; `kubeadm upgrade plan|apply` rewrites the control plane images and the kubelet reports its new version after a restart. `kubectl drain`/`cordon`/`uncordon` mark nodes unschedulable.
+- **etcd**: `etcdctl` enforces mutual TLS when `--client-cert-auth=true` (the CA and client certificate must be issued by the etcd CA), `snapshot save` writes a 0600 file, and `etcdutl snapshot status|restore` inspect and restore it.
 - **Shell**: pipes, `&&`, `||`, `;`, redirects, heredocs (expanded unless the delimiter is quoted), `for` loops, variables, `$( )`, globs, aliases (`k=kubectl`, `$do`), history and tab completion.
-- **Commands**: `kubectl` (get, describe, apply, create, delete, edit, patch, label, run, expose, exec, logs, auth can-i, rollout, set image, scale and more), `kube-bench` (CIS 1.9 subset evaluated against live state), `trivy`, `falco`, `apparmor_parser`, `aa-status`, `openssl`, `crictl`, `systemctl`, `journalctl`, `etcdctl`, `kubeadm`, `curl`, `wget`, `nc`, `ss`, `ps`, `sha256sum`, `sha512sum`, `vi`, `nano` and the usual coreutils (`cat`, `grep`, `sed`, `awk`, `find`, ...).
+- **Commands**: `kubectl` (get, describe, apply, create, delete, edit, patch, label, run, expose, exec, logs, auth can-i/whoami, config, certificate approve, drain, rollout, set image/serviceaccount, scale and more), `kube-bench` (CIS 1.9 subset evaluated against live state), `trivy`, `falco`, `apparmor_parser`, `aa-status`, `openssl`, `crictl`, `systemctl`, `journalctl`, `etcdctl`, `etcdutl`, `kubeadm`, `apt`, `dpkg`, `curl`, `wget`, `nc`, `ss`, `ps`, `sha256sum`, `sha512sum`, `vi`, `nano` and the usual coreutils (`cat`, `grep`, `sed`, `awk`, `find`, ...).
 
 `systemctl restart kubelet` reloads the kubelet configuration, so labs can check the file and the running config separately.
 
 ## Authoring labs
 
-Labs are JSON. Every lab has a `setup` (files, removed files, chmod/chown, Kubernetes manifests, control plane flag patches, kubelet config overrides, loaded AppArmor profiles, Falco events), `objectives` made of machine-checked `checks`, XP-priced `hints`, a reference `solution` and an `explanation`.
+Labs are JSON. Every lab has a `setup` (files, removed files, chmod/chown, Kubernetes manifests, control plane flag patches, kubelet config overrides, loaded AppArmor profiles, installed or removed packages, Falco events), `objectives` made of machine-checked `checks`, XP-priced `hints`, a reference `solution` and an `explanation`.
 
-Check types: `fileExists`, `fileContains`, `fileMode`, `fileOwner`, `yamlPath`, `staticPodFlag`, `resourceExists`, `resourceField`, `connectivity`, `commandOutput`, `historyMatches`, `kubeletLoaded`, `apparmorLoaded`, `serviceRestarted`, `apiServerHealthy` and `rbacCan`. `resourceField` and `yamlPath` take a query such as `spec.egress[*].to[*].ipBlock.except` plus a comparator (`equals`, `notEquals`, `contains`, `notContains`, `matches`, `exists`, `absent`, `includes`, `gte`, `lte`).
+Check types: `fileExists`, `fileContains`, `fileMode`, `fileOwner`, `yamlPath`, `staticPodFlag`, `resourceExists`, `resourceField`, `connectivity`, `commandOutput`, `historyMatches`, `kubeletLoaded`, `apparmorLoaded`, `serviceRestarted`, `apiServerHealthy`, `rbacCan` (optionally with `groups` and a resource `name`) and `auditLevel` (the level the API server's audit policy assigns to a request). `resourceField` and `yamlPath` take a query such as `spec.egress[*].to[*].ipBlock.except` plus a comparator (`equals`, `notEquals`, `contains`, `notContains`, `matches`, `exists`, `absent`, `includes`, `gte`, `lte`).
 
 File content can use templates that are rendered at setup time: `{{cert:CN=shop.example.com;days=365;key=shop}}`, `{{key:shop}}`, `{{binary:<label>}}`, `{{sha256:<path or label>}}` and `{{sha512:<path or label>}}`.
 
@@ -96,7 +99,7 @@ Levels follow `50 · L · (L − 1)` XP. Ranks unlock at 0, 2,000, 7,500, 20,000
 | Domain | Weight | Planned labs | Available |
 | --- | --- | --- | --- |
 | 1 Cluster Setup | 15% | 001–030 | 001–030 |
-| 2 Cluster Hardening | 15% | 031–060 | 031–040 |
+| 2 Cluster Hardening | 15% | 031–060 | 031–060 |
 | 3 System Hardening | 15% | 061–090 | |
 | 4 Minimize Microservice Vulnerabilities | 20% | 091–130 | |
 | 5 Supply Chain Security | 20% | 131–170 | |

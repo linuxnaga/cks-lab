@@ -10,7 +10,8 @@ import { MANIFEST_PATH, parseStaticPod } from "../runtime/control-plane";
 import { deepEqual, queryAll, resolveKind } from "../runtime/k8s";
 import { normalizePath } from "../runtime/vfs";
 import { probe } from "../runtime/commands/net";
-import { can, parseSubject } from "../runtime/rbac";
+import { parseSubject } from "../runtime/rbac";
+import { auditLevelFor, parseAuditPolicy } from "../runtime/audit";
 import { stripAnsi } from "../runtime/commands/util";
 
 export interface CheckResult {
@@ -186,9 +187,22 @@ export function runCheck(rt: MockRuntime, check: Check): CheckResult {
       const h = rt.apiServerHealth();
       return r(h.running, h.running ? "kube-apiserver is running" : `kube-apiserver is not running: ${h.error}`);
     }
+    case "auditLevel": {
+      const flag = rt.apiServerFlags().get("audit-policy-file");
+      if (!flag) return r(false, "the API server has no --audit-policy-file");
+      const host = rt.hostPathFor("kube-apiserver", flag) ?? flag;
+      if (!vfs.isFile(host)) return r(false, `audit policy ${flag} not found`);
+      const policy = parseAuditPolicy(vfs.read(host));
+      if ("error" in policy) return r(false, `audit policy ${flag}: ${policy.error}`);
+      const res = auditLevelFor(policy, { user: check.user, groups: parseSubject(check.user, check.groups ?? []).groups, verb: check.verb, resource: check.resource, group: check.group, namespace: check.namespace, name: check.name, path: check.path });
+      const what = `${check.user} ${check.verb} ${check.path ?? `${check.group ? check.group + "/" : ""}${check.resource}${check.name ? `/${check.name}` : ""}`}${check.namespace ? ` in ${check.namespace}` : ""}`;
+      return r(res.level === check.expect, `${what} is logged at ${res.level}${res.rule !== undefined ? ` (rule ${res.rule + 1})` : " (no rule matches)"}${res.level === check.expect ? "" : `, expected ${check.expect}`}`);
+    }
     case "rbacCan": {
-      const res = can(rt.cluster, parseSubject(check.as), check.verb, check.resource, check.namespace);
-      return r(res.allowed === check.expect, `${check.as} ${res.allowed ? "can" : "cannot"} ${check.verb} ${check.resource}${check.namespace ? ` in ${check.namespace}` : ""} (expected ${check.expect ? "allowed" : "denied"})`);
+      const res = rt.authorize(parseSubject(check.as, check.groups ?? []), check.verb, check.resource, check.namespace, check.name);
+      const who = `${check.as}${check.groups?.length ? ` (groups ${check.groups.join(",")})` : ""}`;
+      const what = `${check.verb} ${check.resource}${check.name ? `/${check.name}` : ""}${check.namespace ? ` in ${check.namespace}` : ""}`;
+      return r(res.allowed === check.expect, `${who} ${res.allowed ? "can" : "cannot"} ${what} (expected ${check.expect ? "allowed" : "denied"})`);
     }
   }
 }

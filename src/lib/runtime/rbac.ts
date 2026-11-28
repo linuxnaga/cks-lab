@@ -17,8 +17,10 @@ export function parseSubject(as: string, groups: string[] = []): Subject {
   if (m) {
     return { user: as, groups: ["system:serviceaccounts", `system:serviceaccounts:${m[1]}`, "system:authenticated", ...groups], serviceAccount: { namespace: m[1], name: m[2] } };
   }
+  if (as === "system:anonymous") return { user: as, groups: [...groups, "system:unauthenticated"] };
+  const node = as.startsWith("system:node:") ? ["system:nodes"] : [];
   const base = as === "kubernetes-admin" ? ["kubeadm:cluster-admins"] : [];
-  return { user: as, groups: [...base, ...groups, "system:authenticated"] };
+  return { user: as, groups: [...base, ...node, ...groups, "system:authenticated"] };
 }
 
 function subjectMatches(subjects: Spec[] | undefined, s: Subject, bindingNs?: string): boolean {
@@ -83,6 +85,22 @@ export function can(cluster: Cluster, subject: Subject, verb: string, resourceTo
       const b = rb as Spec;
       if (!subjectMatches(b.subjects as Spec[], subject, namespace)) continue;
       if (rulesOf(cluster, b.roleRef as Spec, namespace).some((r) => ruleMatches(r, verb, apiGroup, resource, subresource, name))) return { allowed: true, via: `RoleBinding/${namespace}/${rb.metadata.name}` };
+    }
+  }
+  return { allowed: false };
+}
+
+/**
+ * Runs the API server's authorizer chain (--authorization-mode, evaluated in order).
+ * Node and Webhook have no opinion here; RBAC allows or passes; AlwaysAllow/AlwaysDeny decide.
+ */
+export function authorizeChain(modes: string[], cluster: Cluster, subject: Subject, verb: string, resourceToken: string, namespace: string | undefined, name?: string): CanResult {
+  for (const mode of modes) {
+    if (mode === "AlwaysAllow") return { allowed: true, via: "AlwaysAllow" };
+    if (mode === "AlwaysDeny") return { allowed: false, via: "AlwaysDeny" };
+    if (mode === "RBAC") {
+      const res = can(cluster, subject, verb, resourceToken, namespace, name);
+      if (res.allowed) return res;
     }
   }
   return { allowed: false };

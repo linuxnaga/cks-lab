@@ -1,7 +1,7 @@
 /** curl / wget / nc from the node or from inside a pod (kubectl exec). */
 import type { MockRuntime } from "../runtime";
 import type { CmdResult } from "../shell";
-import type { K8sObject } from "../k8s";
+import { resolveKind, type K8sObject } from "../k8s";
 import { canResolveDns, evaluateConnectivity, podListens, resolveTarget } from "../network";
 import { decodePem, formatSubject } from "../crypto";
 import { fromBase64 } from "../crypto";
@@ -129,11 +129,34 @@ export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "
       const body = METADATA[url.path] ?? METADATA[url.path.replace(/\/$/, "")];
       return body !== undefined ? { ok: true, status: 200, body: body.endsWith("\n") ? body : body + "\n", ip: ep.ip } : { ok: true, status: 404, body: "404 - Not Found\n", ip: ep.ip };
     }
-    if (ep.ip === NODE_IP && target.port === 6443) return { ok: true, status: 403, body: JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: 'forbidden: User "system:anonymous" cannot get path "/"', reason: "Forbidden", code: 403 }, null, 2) + "\n", ip: ep.ip };
+    if (ep.ip === NODE_IP && target.port === 6443) return apiServerResponse(rt, url.path, ep.ip);
     return { ok: true, status: 200, body: `<!doctype html><html><head><title>${url.host}</title></head><body>${url.host}</body></html>\n`, ip: ep.ip };
   }
   if (ep.pod && !podListens(ep.pod, target.port)) return { ok: false, kind: "refused", ip: ep.ip };
   return { ok: true, status: 200, body: httpBody(ep.pod, url.path), ip: ep.ip };
+}
+
+/** Response of the API server to an unauthenticated (anonymous) HTTPS request. */
+function apiServerResponse(rt: MockRuntime, path: string, ip: string): Probe {
+  const flags = rt.apiServerFlags();
+  const status = (code: number, reason: string, message: string) => JSON.stringify({ kind: "Status", apiVersion: "v1", metadata: {}, status: "Failure", message, reason, code }, null, 2) + "\n";
+  if (flags.get("anonymous-auth") === "false") return { ok: true, status: 401, body: status(401, "Unauthorized", "Unauthorized"), ip };
+  const p = path || "/";
+  if (["/healthz", "/livez", "/readyz", "/version"].includes(p)) {
+    return { ok: true, status: 200, body: p === "/version" ? JSON.stringify({ major: "1", minor: "31", gitVersion: rt.apiServerVersion(), platform: "linux/amd64" }, null, 2) + "\n" : "ok\n", ip };
+  }
+  const modes = (flags.get("authorization-mode") ?? "AlwaysAllow").split(",");
+  const allowAll = modes.includes("AlwaysAllow");
+  const resource = p.match(/^\/api\/v1\/(?:namespaces\/([^/]+)\/)?([a-z]+)(?:\/([^/?]+))?/);
+  if (resource) {
+    const [, ns, plural, name] = resource;
+    const res = rt.authorize("system:anonymous", name ? "get" : "list", plural, ns, name);
+    if (!res.allowed) return { ok: true, status: 403, body: status(403, "Forbidden", `${plural}${name ? ` "${name}"` : ""} is forbidden: User "system:anonymous" cannot ${name ? "get" : "list"} resource "${plural}" in API group ""${ns ? ` in the namespace "${ns}"` : " at the cluster scope"}`), ip };
+    const items = rt.cluster.list(resolveKind(plural)?.kind ?? "", ns ?? null).filter((o) => !name || o.metadata.name === name);
+    return { ok: true, status: 200, body: JSON.stringify(name ? items[0] ?? {} : { kind: "List", apiVersion: "v1", items: items.map((o) => ({ metadata: { name: o.metadata.name, namespace: o.metadata.namespace } })) }, null, 2) + "\n", ip };
+  }
+  if (allowAll) return { ok: true, status: 200, body: JSON.stringify({ paths: ["/api", "/api/v1", "/apis", "/healthz", "/livez", "/metrics", "/readyz", "/version"] }, null, 2) + "\n", ip };
+  return { ok: true, status: 403, body: status(403, "Forbidden", `forbidden: User "system:anonymous" cannot get path "${p}"`), ip };
 }
 
 export function curl(rt: MockRuntime, argv: string[], src: Source): CmdResult {
