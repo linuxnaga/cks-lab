@@ -290,6 +290,7 @@ export const BOOL_FLAGS = new Set([
 export const KNOWN_FLAGS: Record<ControlPlaneComponent, Set<string>> = {
   "kube-apiserver": new Set([
     ...DEFAULT_FLAGS["kube-apiserver"].map(([k]) => k),
+    "service-node-port-range",
     "anonymous-auth",
     "profiling",
     "kubelet-certificate-authority",

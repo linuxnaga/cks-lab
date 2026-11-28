@@ -441,6 +441,21 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
   return [header, ...body];
 }
 
+function resolvConf(pod: K8sObject): string {
+  const spec = (pod.spec as Spec) ?? {};
+  const cfg = (spec.dnsConfig as Spec | undefined) ?? {};
+  const none = spec.dnsPolicy === "None";
+  const search = [...(none ? [] : [`${pod.metadata.namespace}.svc.cluster.local`, "svc.cluster.local", "cluster.local"]), ...(((cfg.searches as string[]) ?? []))];
+  const servers = [...(none ? [] : ["10.96.0.10"]), ...((cfg.nameservers as string[]) ?? [])];
+  const opts = new Map<string, string | undefined>(none ? [] : [["ndots", "5"]]);
+  for (const o of (cfg.options as Spec[]) ?? []) opts.set(String(o.name), o.value === undefined ? undefined : String(o.value));
+  const lines: string[] = [];
+  if (search.length) lines.push(`search ${search.join(" ")}`);
+  for (const n of servers) lines.push(`nameserver ${n}`);
+  if (opts.size) lines.push(`options ${[...opts].map(([k, v]) => (v === undefined ? k : `${k}:${v}`)).join(" ")}`);
+  return lines.join("\n") + "\n";
+}
+
 function printObjects(ctx: CmdCtx, objs: K8sObject[], output: string | undefined, info: KindInfo | undefined, opts: { single?: boolean; withNs?: boolean; showLabels?: boolean; noHeaders?: boolean; dryRun?: boolean }): string {
   const clean = (o: K8sObject) => {
     const c = clone(o);
@@ -1785,7 +1800,7 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     "/etc/hostname": `${pod.metadata.name}\n`,
     "/etc/os-release": 'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n',
     "/etc/passwd": "root:x:0:0:root:/root:/bin/sh\nnginx:x:101:101:nginx user:/nonexistent:/bin/false\n",
-    "/etc/resolv.conf": `search ${pod.metadata.namespace}.svc.cluster.local svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5\n`,
+    "/etc/resolv.conf": resolvConf(pod),
   };
   if (automount !== false) {
     files["/var/run/secrets/kubernetes.io/serviceaccount/token"] = `eyJhbGciOiJSUzI1NiIsImtpZCI6Ik${shortHash(sa, 20)}.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6${toBase64(`${pod.metadata.namespace}:${sa}`).replace(/=+$/, "")}.${shortHash(pod.metadata.name, 40)}`;
@@ -2212,11 +2227,13 @@ function kScale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 }
 
 function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
-  const [what, target, ...pairs] = a.positional;
+  const [what, target, ...rest] = a.positional;
   if (what === "serviceaccount" || what === "sa") return kSetServiceAccount(ctx, a);
   if (what === "resources" || what === "env") return kSetContainers(ctx, a, what);
   if (what !== "image") return fail(`error: unknown command "${what}" for "kubectl set"`);
-  const [t, n] = (target ?? "").split("/");
+  const typeName = !(target ?? "").includes("/") && rest.length && !rest[0].includes("=");
+  const [t, n] = typeName ? [target, rest[0]] : (target ?? "").split("/");
+  const pairs = typeName ? rest.slice(1) : rest;
   const info = resolveKind(t);
   if (!info) return fail(`error: the server doesn't have a resource type "${t}"`);
   const o = ctx.rt.cluster.get(info.kind, n, nsOf(a));

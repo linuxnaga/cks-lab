@@ -25,6 +25,7 @@ import ckaLabs081 from "@/data/cka/labs/labs-081-100.json";
 import ckaLabs101 from "@/data/cka/labs/labs-101-120.json";
 import ckaLabs121 from "@/data/cka/labs/labs-121-140.json";
 import ckaLabs141 from "@/data/cka/labs/labs-141-160.json";
+import ckaLabs161 from "@/data/cka/labs/labs-161-180.json";
 import ckaFlashcards from "@/data/cka/flashcards.json";
 import ckaQuestions from "@/data/cka/questions.json";
 import ckadLabs001 from "@/data/ckad/labs/labs-001-020.json";
@@ -40,7 +41,7 @@ import ckadQuestions from "@/data/ckad/questions.json";
 
 const LAB_BATCHES: Record<CertId, unknown[][]> = {
   cks: [labs001, labs021, labs041, labs061, labs081, labs101, labs121, labs141, labs161, labs181],
-  cka: [ckaLabs001, ckaLabs021, ckaLabs041, ckaLabs061, ckaLabs081, ckaLabs101, ckaLabs121, ckaLabs141],
+  cka: [ckaLabs001, ckaLabs021, ckaLabs041, ckaLabs061, ckaLabs081, ckaLabs101, ckaLabs121, ckaLabs141, ckaLabs161],
   ckad: [ckadLabs001, ckadLabs021, ckadLabs041, ckadLabs061, ckadLabs081, ckadLabs101, ckadLabs121, ckadLabs141],
 };
 const FLASHCARD_DATA: Record<CertId, unknown[]> = { cks: flashcardData, cka: ckaFlashcards, ckad: ckadFlashcards };

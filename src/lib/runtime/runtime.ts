@@ -112,6 +112,10 @@ export class MockRuntime {
         podSecurityDefaults: () => this.podSecurityDefaults(),
         imagePolicy: () => this.imagePolicy(),
         admissionPlugins: () => (this.componentHealth("kube-apiserver").running ? (this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").filter(Boolean) : []),
+        nodePortRange: () => {
+          const m = (this.apiServerFlags().get("service-node-port-range") ?? "").match(/^(\d+)-(\d+)$/);
+          return m ? [Number(m[1]), Number(m[2])] : [30000, 32767];
+        },
         containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
         schedulerRunning: () => this.componentHealth("kube-scheduler").running && this.apiServerHealth().running,
         controllerManagerRunning: () => this.componentHealth("kube-controller-manager").running && this.apiServerHealth().running,

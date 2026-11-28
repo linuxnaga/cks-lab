@@ -84,6 +84,8 @@ export interface ClusterEnv {
   imagePolicy?(): ImagePolicy | undefined;
   /** Admission plugins enabled with --enable-admission-plugins. */
   admissionPlugins?(): string[];
+  /** The API server's --service-node-port-range. */
+  nodePortRange?(): [number, number];
   /** containerd configuration as the running containerd loaded it. */
   containerdConfig?(): string;
   /** Whether the kube-scheduler static pod is running (pods stay Pending otherwise). */
@@ -402,7 +404,8 @@ export class Cluster {
         const type = (spec.type as string | undefined) ?? "ClusterIP";
         ((spec.ports as Spec[]) ?? []).forEach((p, i) => {
           if (p.nodePort !== undefined && type === "ClusterIP") throw invalid(`spec.ports[${i}].nodePort`, "Forbidden: may not be used when `type` is 'ClusterIP'");
-          if (p.nodePort !== undefined && (Number(p.nodePort) < 30000 || Number(p.nodePort) > 32767)) throw invalid(`spec.ports[${i}].nodePort`, `Invalid value: ${p.nodePort}: provided port is not in the valid range. The range of valid ports is 30000-32767`);
+          const [lo, hi] = this.nodePortRange();
+          if (p.nodePort !== undefined && (Number(p.nodePort) < lo || Number(p.nodePort) > hi)) throw invalid(`spec.ports[${i}].nodePort`, `Invalid value: ${p.nodePort}: provided port is not in the valid range. The range of valid ports is ${lo}-${hi}`);
           if (p.port === undefined) throw invalid(`spec.ports[${i}].port`, "Required value");
           if (!["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"].includes(type)) throw invalid("spec.type", `Unsupported value: "${type}": supported values: "ClusterIP", "ExternalName", "LoadBalancer", "NodePort"`);
           if (p.nodePort !== undefined) {
@@ -763,6 +766,11 @@ export class Cluster {
   }
 
   /** ClusterIP and NodePort allocation (kept across updates, released when the type changes back). */
+  private nodePortRange(): [number, number] {
+    const m = (this.env.nodePortRange?.() ?? [30000, 32767]) as [number, number];
+    return m[0] > 0 && m[1] >= m[0] ? m : [30000, 32767];
+  }
+
   private allocateServicePorts(o: K8sObject, existing: K8sObject | undefined): void {
     const spec = ((o.spec ??= {}) as Spec);
     const old = (existing?.spec ?? {}) as Spec;
@@ -783,8 +791,9 @@ export class Cluster {
       if (prev && !used.has(Number(prev))) {
         p.nodePort = prev;
       } else {
-        let n = 30000 + (parseInt(shortHash(`${o.metadata.namespace}/${o.metadata.name}/${i}`, 4), 36) % 2768);
-        while (used.has(n)) n = n >= 32767 ? 30000 : n + 1;
+        const [lo, hi] = this.nodePortRange();
+        let n = lo + (parseInt(shortHash(`${o.metadata.namespace}/${o.metadata.name}/${i}`, 4), 36) % (hi - lo + 1));
+        while (used.has(n)) n = n >= hi ? lo : n + 1;
         p.nodePort = n;
       }
       used.add(Number(p.nodePort));
