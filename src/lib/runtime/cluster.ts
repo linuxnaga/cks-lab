@@ -15,7 +15,7 @@ import { AdmissionDenied, parseQuantity, applyLimitRanges, checkCountQuota, chec
 import { evictNoExecute, matchesNodeSelection, nodeTaints, schedulePod, tolerates, type Toleration } from "./scheduler";
 import { admitClaim, checkStorageClassUpdate, deleteClaim, reconcileStorage, StorageError, validateStorageClass, validateVolume } from "./storage";
 import { ControllerError, defaultJob, jobLabels, reconcileCronJob, reconcileEndpoints, reconcileHpa, reconcileJob, recordRevision, type Revision, validateCronJob, validateHpa, validateJob } from "./controllers";
-import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, undefinedMount, volumeProblem } from "./lifecycle";
+import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, scriptOutput, undefinedMount, volumeProblem } from "./lifecycle";
 import { workloadUtilization } from "./metrics";
 import { reconcileGateways } from "./gateway";
 import { aggregatedRules } from "./rbac";
@@ -1325,7 +1325,9 @@ export class Cluster {
         return { ...base, ready: false, started: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated } };
       }
       if (out.kind === "exit") {
-        const terminated = { exitCode: out.code, reason: out.code === 128 ? "StartError" : out.reason, ...(out.message ? { message: out.message } : {}), startedAt, finishedAt: startedAt };
+        const fallback = !out.message && out.code !== 0 && (c as Spec).terminationMessagePolicy === "FallbackToLogsOnError" ? scriptOutput(c as Spec).split("\n").slice(-80).join("\n").slice(-2048) : "";
+        const message = out.message ?? (fallback || undefined);
+        const terminated = { exitCode: out.code, reason: out.code === 128 ? "StartError" : out.reason, ...(message ? { message } : {}), startedAt, finishedAt: startedAt };
         const restarts = sidecar || restartPolicy === "Always" || (restartPolicy === "OnFailure" && out.code !== 0);
         if (restarts) return { ...base, ready: false, started: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff", message: backoff } }, lastState: { terminated } };
         return { ...base, ready: false, started: false, restartCount: 0, state: { terminated } };

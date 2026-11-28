@@ -441,6 +441,17 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
   return [header, ...body];
 }
 
+function hostsFile(pod: K8sObject): string {
+  const spec = (pod.spec as Spec) ?? {};
+  const ip = String(((pod as Spec).status as Spec | undefined)?.podIP ?? "10.244.1.10");
+  const host = String(spec.hostname ?? pod.metadata.name);
+  const fqdn = spec.subdomain ? `${host}.${spec.subdomain}.${pod.metadata.namespace}.svc.cluster.local\t` : "";
+  let out = `# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n${ip}\t${fqdn}${host}\n`;
+  const aliases = (spec.hostAliases as Spec[] | undefined) ?? [];
+  if (aliases.length) out += "\n# Entries added by HostAliases.\n" + aliases.map((h) => `${h.ip}\t${((h.hostnames as string[]) ?? []).join("\t")}\n`).join("");
+  return out;
+}
+
 function resolvConf(pod: K8sObject): string {
   const spec = (pod.spec as Spec) ?? {};
   const cfg = (spec.dnsConfig as Spec | undefined) ?? {};
@@ -1801,6 +1812,7 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     "/etc/os-release": 'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n',
     "/etc/passwd": "root:x:0:0:root:/root:/bin/sh\nnginx:x:101:101:nginx user:/nonexistent:/bin/false\n",
     "/etc/resolv.conf": resolvConf(pod),
+    "/etc/hosts": hostsFile(pod),
   };
   if (automount !== false) {
     files["/var/run/secrets/kubernetes.io/serviceaccount/token"] = `eyJhbGciOiJSUzI1NiIsImtpZCI6Ik${shortHash(sa, 20)}.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6${toBase64(`${pod.metadata.namespace}:${sa}`).replace(/=+$/, "")}.${shortHash(pod.metadata.name, 40)}`;
