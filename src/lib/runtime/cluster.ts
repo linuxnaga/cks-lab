@@ -276,6 +276,7 @@ export class Cluster {
       if (o.kind === "Pod") this.admitPriority(o);
       const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
       if (existing) this.state.objects = this.state.objects.filter((x) => x !== existing);
+      if (o.kind === "Service") this.allocateServicePorts(o, existing);
       // Seeding a Deployment twice leaves a rollout history, as two applies would.
       if (o.kind === "Deployment") recordRevision(this, o, existing);
       this.state.objects.push(o);
