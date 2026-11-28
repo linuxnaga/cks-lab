@@ -1,12 +1,9 @@
 import { describe, expect, test } from "vitest";
-import labs001 from "@/data/labs/labs-001-020.json";
-import type { Lab } from "@/lib/types";
-import { validateLab } from "@/lib/content/validate";
+import { LABS } from "@/lib/content";
 import { MockRuntime } from "@/lib/runtime/runtime";
 import { verifyLab } from "@/lib/verify/engine";
 import { stripAnsi } from "@/lib/runtime/commands/util";
 
-const LABS = (labs001 as unknown as Lab[]).map(validateLab);
 const clock = () => Date.UTC(2026, 0, 15, 10, 0, 0);
 
 function failing(report: ReturnType<typeof verifyLab>): string {

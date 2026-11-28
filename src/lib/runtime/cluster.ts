@@ -361,7 +361,15 @@ export class Cluster {
         if (c.kind === "Secret") this.normalizeSecret(c);
         return c;
       };
-      if (deepEqual(comparable(existing), comparable(o))) return { action: "unchanged", object: existing, warnings };
+      if (deepEqual(comparable(existing), comparable(o))) {
+        // A replace is always a write, even with identical content: storage is re-encoded
+        // with the current encryption provider (this is how Secrets get re-encrypted).
+        if (mode === "replace" && existing.kind === "Secret") {
+          (this.state.storage ??= {})[`Secret/${existing.metadata.namespace}/${existing.metadata.name}`] = this.env.encryptionProvider?.() ?? "identity";
+          return { action: "replaced", object: existing, warnings };
+        }
+        return { action: "unchanged", object: existing, warnings };
+      }
       o.metadata.uid = existing.metadata.uid;
       o.metadata.creationTimestamp = existing.metadata.creationTimestamp;
       if (o.kind === "Pod" && (existing as Record<string, unknown>).status) (o as Record<string, unknown>).status = (existing as Record<string, unknown>).status;

@@ -39,7 +39,7 @@ src/
     skills/                 SkillTree
     gamification/           XP bar, toasts, level-up modal, badge icons
   data/
-    labs/labs-001-020.json  Lab batches (20 labs per file)
+    labs/labs-001-020.json  Lab batches (20 labs per file: labs-001-020, labs-021-040, ...)
     flashcards/flashcards.json
     questions/questions.json
   lib/
@@ -63,7 +63,7 @@ tests/                      Vitest suites
 - **Filesystem**: an in-memory VFS with modes and owners. It is seeded with `/etc/kubernetes/manifests`, `/etc/kubernetes/pki` (simulated PEM certificates and keys), kubeconfigs, `/var/lib/kubelet/config.yaml`, `/etc/falco`, `/etc/apparmor.d`, `/var/lib/etcd`, seccomp profiles and the Kubernetes binaries.
 - **Control plane**: static pod manifests are parsed on every change. An unknown flag, an invalid boolean, a missing or unmounted file, or broken YAML takes the component down exactly like the real kubelet would. While the API server is down, kubectl answers `connection refused` and `crictl ps -a` shows the crashed container.
 - **Cluster API**: objects with validation, Pod Security Admission, RBAC, NetworkPolicy evaluation (pod/namespace selectors, ipBlock, ports, named ports, DNS), Services, Ingress with TLS, Secrets with encryption-at-rest tracking, Deployments/ReplicaSets/DaemonSets reconciling to pods, RuntimeClass, AppArmor and seccomp.
-- **Shell**: pipes, `&&`, `||`, `;`, redirects, heredocs, variables, `$( )`, globs, aliases (`k=kubectl`, `$do`), history and tab completion.
+- **Shell**: pipes, `&&`, `||`, `;`, redirects, heredocs (expanded unless the delimiter is quoted), `for` loops, variables, `$( )`, globs, aliases (`k=kubectl`, `$do`), history and tab completion.
 - **Commands**: `kubectl` (get, describe, apply, create, delete, edit, patch, label, run, expose, exec, logs, auth can-i, rollout, set image, scale and more), `kube-bench` (CIS 1.9 subset evaluated against live state), `trivy`, `falco`, `apparmor_parser`, `aa-status`, `openssl`, `crictl`, `systemctl`, `journalctl`, `etcdctl`, `kubeadm`, `curl`, `wget`, `nc`, `ss`, `ps`, `sha256sum`, `sha512sum`, `vi`, `nano` and the usual coreutils (`cat`, `grep`, `sed`, `awk`, `find`, ...).
 
 `systemctl restart kubelet` reloads the kubelet configuration, so labs can check the file and the running config separately.
@@ -95,8 +95,8 @@ Levels follow `50 · L · (L − 1)` XP. Ranks unlock at 0, 2,000, 7,500, 20,000
 
 | Domain | Weight | Planned labs | Available |
 | --- | --- | --- | --- |
-| 1 Cluster Setup | 15% | 001–030 | 001–020 |
-| 2 Cluster Hardening | 15% | 031–060 | next batches |
+| 1 Cluster Setup | 15% | 001–030 | 001–030 |
+| 2 Cluster Hardening | 15% | 031–060 | 031–040 |
 | 3 System Hardening | 15% | 061–090 | |
 | 4 Minimize Microservice Vulnerabilities | 20% | 091–130 | |
 | 5 Supply Chain Security | 20% | 131–170 | |

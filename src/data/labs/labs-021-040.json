@@ -1,0 +1,2170 @@
+[
+  {
+    "id": "lab-021",
+    "number": 21,
+    "title": "Allow Egress Only to an Approved CIDR",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "networkpolicy",
+      "egress",
+      "ipblock"
+    ],
+    "summary": "Restrict a workload's outbound traffic to a single external network and port.",
+    "scenario": "The `uploader` pod in namespace `reports` pushes nightly reports to the company's Git server, which lives in `140.82.121.0/24`. Nothing else should be reachable from it.\n\nCreate NetworkPolicy `uploader-egress` in namespace `reports` that applies only to pods labelled `app=uploader` and:\n- allows egress to `140.82.121.0/24` on **TCP 443** only\n- allows DNS (UDP and TCP 53)\n- blocks every other outbound connection, including port 80 on the allowed network",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: reports\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: uploader\n  namespace: reports\n  labels:\n    app: uploader\nspec:\n  containers:\n  - name: uploader\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: viewer\n  namespace: reports\n  labels:\n    app: viewer\nspec:\n  containers:\n  - name: viewer\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy selects only the uploader and isolates egress",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "uploader-egress",
+            "query": "spec.podSelector.matchLabels.app",
+            "namespace": "reports",
+            "equals": "uploader"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "uploader-egress",
+            "query": "spec.egress[*].to[*].ipBlock.cidr",
+            "namespace": "reports",
+            "equals": "140.82.121.0/24"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "HTTPS to the approved network works",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "uploader"
+            },
+            "to": "140.82.121.4",
+            "port": 443,
+            "expect": "allow"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n reports uploader -- nslookup github.com",
+            "contains": "Address"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Everything else is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "uploader"
+            },
+            "to": "140.82.121.4",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "uploader"
+            },
+            "to": "142.250.74.46",
+            "port": 443,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "uploader"
+            },
+            "to": "reports/viewer",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Use one egress rule with an `ipBlock` and `ports: [{protocol: TCP, port: 443}]`.",
+        "cost": 10
+      },
+      {
+        "text": "Add a second egress rule that only has `ports` for 53/UDP and 53/TCP so DNS keeps working.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/uploader-egress.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: uploader-egress\n  namespace: reports\nspec:\n  podSelector:\n    matchLabels:\n      app: uploader\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - ipBlock:\n        cidr: 140.82.121.0/24\n    ports:\n    - protocol: TCP\n      port: 443\n  - ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl apply -f /root/uploader-egress.yaml"
+    ],
+    "explanation": "`ipBlock` peers are the only way to express external destinations in a NetworkPolicy. Combining the peer and the port in the **same** rule means \"this network on this port\"; putting them in separate rules would open port 443 everywhere and the whole network on every port. Always remember DNS when you restrict egress, otherwise the application fails with confusing name-resolution errors instead of connection errors.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-resource"
+    ]
+  },
+  {
+    "id": "lab-022",
+    "number": 22,
+    "title": "Isolate a Namespace to In-Namespace Traffic",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "networkpolicy",
+      "namespace-isolation"
+    ],
+    "summary": "Allow pods to talk to each other inside a namespace but not from outside.",
+    "scenario": "Team A wants its namespace to behave like a private network.\n\nCreate NetworkPolicy `allow-same-namespace` in namespace `team-a` that:\n- selects all pods in `team-a`\n- allows ingress from **any pod in `team-a`**\n- denies ingress from every other namespace\n\nPods `team-a/web`, `team-a/api` and `team-b/probe` exist for testing.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-b\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: team-a\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: team-a\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: probe\n  namespace: team-b\n  labels:\n    app: probe\nspec:\n  containers:\n  - name: probe\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy selects every pod and allows only same-namespace peers",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-same-namespace",
+            "query": "spec.podSelector",
+            "namespace": "team-a",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-same-namespace",
+            "query": "spec.ingress[0].from[0].podSelector",
+            "namespace": "team-a",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-same-namespace",
+            "query": "spec.ingress[0].from[0].namespaceSelector",
+            "namespace": "team-a",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pods in team-a can talk to each other",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "team-a",
+              "pod": "api"
+            },
+            "to": "team-a/web",
+            "port": 80,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other namespaces are blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "team-b",
+              "pod": "probe"
+            },
+            "to": "team-a/web",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A `from` peer with an empty `podSelector: {}` and no `namespaceSelector` means every pod in the policy's own namespace.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/allow-same-namespace.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-same-namespace\n  namespace: team-a\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - podSelector: {}\nEOF",
+      "kubectl apply -f /root/allow-same-namespace.yaml"
+    ],
+    "explanation": "`podSelector: {}` inside `from` matches every pod in the policy's namespace, and only that namespace. A `namespaceSelector: {}` would mean the opposite: every pod in every namespace. This single policy is the most common building block for multi-tenant clusters where each team gets its own namespace.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/"
+    ]
+  },
+  {
+    "id": "lab-023",
+    "number": 23,
+    "title": "Select Namespaces with matchExpressions",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "networkpolicy",
+      "namespaceselector",
+      "matchexpressions"
+    ],
+    "summary": "Admit traffic from several environments with one set-based selector.",
+    "scenario": "The payment gateway in namespace `gateway` must accept traffic from the `prod` and `staging` environments only. Namespaces carry an `env` label (`prod`, `staging`, `dev`).\n\nCreate NetworkPolicy `allow-prod-staging` in namespace `gateway` that selects pod `app=gateway` and allows ingress on TCP 80 **only** from namespaces whose `env` label is `prod` or `staging`. Use a single `matchExpressions` rule.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: gateway\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop-prod\n  labels:\n    env: \"prod\"\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop-staging\n  labels:\n    env: \"staging\"\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop-dev\n  labels:\n    env: \"dev\"\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: gateway\n  namespace: gateway\n  labels:\n    app: gateway\nspec:\n  containers:\n  - name: gateway\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: client\n  namespace: shop-prod\n  labels:\n    app: client\nspec:\n  containers:\n  - name: client\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: client\n  namespace: shop-staging\n  labels:\n    app: client\nspec:\n  containers:\n  - name: client\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: client\n  namespace: shop-dev\n  labels:\n    app: client\nspec:\n  containers:\n  - name: client\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy uses matchExpressions with the In operator",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-prod-staging",
+            "query": "spec.ingress[*].from[*].namespaceSelector.matchExpressions[0].operator",
+            "namespace": "gateway",
+            "equals": "In"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "allow-prod-staging",
+            "query": "spec.ingress[*].from[*].namespaceSelector.matchExpressions[0].values",
+            "namespace": "gateway",
+            "includes": "staging"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "prod and staging can reach the gateway",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop-prod",
+              "pod": "client"
+            },
+            "to": "gateway/gateway",
+            "port": 80,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop-staging",
+              "pod": "client"
+            },
+            "to": "gateway/gateway",
+            "port": 80,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "dev cannot",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "shop-dev",
+              "pod": "client"
+            },
+            "to": "gateway/gateway",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get ns --show-labels` shows the env labels.",
+        "cost": 5
+      },
+      {
+        "text": "`matchExpressions: [{key: env, operator: In, values: [prod, staging]}]`",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/allow-prod-staging.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-prod-staging\n  namespace: gateway\nspec:\n  podSelector:\n    matchLabels:\n      app: gateway\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchExpressions:\n        - key: env\n          operator: In\n          values:\n          - prod\n          - staging\n    ports:\n    - protocol: TCP\n      port: 80\nEOF",
+      "kubectl apply -f /root/allow-prod-staging.yaml"
+    ],
+    "explanation": "Set-based selectors (`In`, `NotIn`, `Exists`, `DoesNotExist`) keep policies short when several namespaces share a role. They also make new environments safe by default: a namespace labelled `env=qa` gets nothing until someone deliberately adds it to the list.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#set-based-requirement"
+    ]
+  },
+  {
+    "id": "lab-024",
+    "number": 24,
+    "title": "Kubelet Certificate Rotation and iptables Chains",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "kubelet",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Fix kubelet settings for certificate rotation, iptables chains and idle streaming timeouts.",
+    "scenario": "kube-bench reports kubelet failures on `controlplane`. Edit `/var/lib/kubelet/config.yaml` so that:\n- **4.2.7** `makeIPTablesUtilChains` is `true`\n- **4.2.10** `rotateCertificates` is `true`\n- **4.2.5** `streamingConnectionIdleTimeout` is `4h` (it is currently `0`, which keeps `kubectl exec` sessions open forever)\n\nRestart the kubelet afterwards so the running process uses the new values.",
+    "setup": {
+      "kubeletConfig": {
+        "makeIPTablesUtilChains": false,
+        "rotateCertificates": false,
+        "streamingConnectionIdleTimeout": "0"
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The config file is fixed",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "makeIPTablesUtilChains",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "rotateCertificates",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "streamingConnectionIdleTimeout",
+            "equals": "4h"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The running kubelet uses the new settings",
+        "checks": [
+          {
+            "type": "kubeletLoaded",
+            "query": "rotateCertificates",
+            "equals": true
+          },
+          {
+            "type": "kubeletLoaded",
+            "query": "streamingConnectionIdleTimeout",
+            "equals": "4h"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets node --check 4.2.7,4.2.10",
+            "notContains": "[FAIL]"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`grep -nE 'rotate|IPTables|streaming' /var/lib/kubelet/config.yaml`",
+        "cost": 5
+      },
+      {
+        "text": "Quote-free values are fine in YAML: `streamingConnectionIdleTimeout: 4h`. Then `systemctl restart kubelet`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "sed -i 's/makeIPTablesUtilChains: false/makeIPTablesUtilChains: true/; s/rotateCertificates: false/rotateCertificates: true/' /var/lib/kubelet/config.yaml",
+      "sed -i 's/streamingConnectionIdleTimeout: .*/streamingConnectionIdleTimeout: 4h/' /var/lib/kubelet/config.yaml",
+      "systemctl restart kubelet",
+      "kube-bench run --targets node --check 4.2.5,4.2.7,4.2.10"
+    ],
+    "explanation": "Certificate rotation lets the kubelet renew its client certificate before it expires, so you never end up with an expired identity or a long-lived manual certificate. `makeIPTablesUtilChains` keeps the kubelet's iptables chains in sync with network settings. An idle timeout of `0` disables the timeout for streaming connections (`exec`, `attach`, `port-forward`), so a forgotten session stays open indefinitely and can be hijacked or exhaust resources.",
+    "references": [
+      "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
+    ]
+  },
+  {
+    "id": "lab-025",
+    "number": 25,
+    "title": "Restore HTTPS Redirects on an Ingress",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "ingress",
+      "tls",
+      "annotations"
+    ],
+    "summary": "Remove an annotation that silently disabled the HTTP to HTTPS redirect.",
+    "scenario": "Ingress `portal` in namespace `hr` serves `hr.example.com` with TLS, but users can still log in over plain HTTP. Somebody added an annotation that turns the NGINX redirect off.\n\nFix Ingress `portal` so that plain HTTP requests to `hr.example.com` are redirected to HTTPS again. Keep TLS and the existing rules unchanged.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: hr\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: portal\n  namespace: hr\n  labels:\n    app: portal\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: portal\n  template:\n    metadata:\n      labels:\n        app: portal\n    spec:\n      containers:\n      - name: portal\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: portal\n  namespace: hr\nspec:\n  clusterIP: 10.96.72.10\n  selector:\n    app: portal\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: portal\n  namespace: hr\n  annotations:\n    nginx.ingress.kubernetes.io/ssl-redirect: \"false\"\nspec:\n  ingressClassName: nginx\n  tls:\n  - hosts:\n    - hr.example.com\n    secretName: hr-tls\n  rules:\n  - host: hr.example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend:\n          service:\n            name: portal\n            port:\n              number: 80\n"
+      ],
+      "files": [
+        {
+          "path": "/root/hr/hr.crt",
+          "content": "{{cert:CN=hr.example.com;days=365;key=hr;issuer=CN=Example Corp Issuing CA;san=hr.example.com}}\n"
+        },
+        {
+          "path": "/root/hr/hr.key",
+          "content": "{{key:hr}}\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The ssl-redirect override is gone",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "portal",
+            "query": "metadata.annotations[\"nginx.ingress.kubernetes.io/ssl-redirect\"]",
+            "namespace": "hr",
+            "notEquals": "false"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "HTTP is redirected and TLS is still configured",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -v http://hr.example.com",
+            "contains": "308"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "portal",
+            "query": "spec.tls[*].secretName",
+            "namespace": "hr",
+            "equals": "hr-tls"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get ingress portal -n hr -o yaml` and look at `metadata.annotations`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl annotate <resource> <key>-` removes an annotation.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl annotate ingress portal -n hr nginx.ingress.kubernetes.io/ssl-redirect-",
+      "curl -v http://hr.example.com"
+    ],
+    "explanation": "The NGINX ingress controller redirects HTTP to HTTPS (status 308) for every host listed in `spec.tls`, unless `nginx.ingress.kubernetes.io/ssl-redirect: \"false\"` turns it off. Annotations are easy to overlook in reviews, so check them whenever an Ingress behaves differently than its spec suggests. (The `hr-tls` secret is optional for this task; without it the controller serves its default certificate.)",
+    "references": [
+      "https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#server-side-https-enforcement-through-redirect"
+    ]
+  },
+  {
+    "id": "lab-026",
+    "number": 26,
+    "title": "Find an Expired Certificate",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "tls",
+      "openssl",
+      "certificates"
+    ],
+    "summary": "Inspect certificate validity dates with openssl.",
+    "scenario": "An internal service keeps failing TLS handshakes. Its operators dumped the three candidate certificates into `/opt/course/26/`: `alpha.crt`, `bravo.crt` and `charlie.crt`.\n\n1. Use `openssl` to inspect the validity period of each certificate.\n2. Write the file name of the certificate that is **already expired** (for example `alpha.crt`) into `/opt/course/26/expired.txt`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/opt/course/26/alpha.crt",
+          "content": "{{cert:CN=alpha.internal;days=365;key=alpha;issuer=CN=Example Corp Issuing CA;offset=-30}}\n"
+        },
+        {
+          "path": "/opt/course/26/bravo.crt",
+          "content": "{{cert:CN=bravo.internal;days=90;key=bravo;issuer=CN=Example Corp Issuing CA;offset=-200}}\n"
+        },
+        {
+          "path": "/opt/course/26/charlie.crt",
+          "content": "{{cert:CN=charlie.internal;days=730;key=charlie;issuer=CN=Example Corp Issuing CA;offset=-400}}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The expired certificate is identified",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/26/expired.txt",
+            "pattern": "^\\s*bravo\\.crt\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "You checked the dates with openssl",
+        "checks": [
+          {
+            "type": "historyMatches",
+            "pattern": "openssl x509.*-(enddate|dates|text|checkend)"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`openssl x509 -in <file> -noout -enddate` prints `notAfter`.",
+        "cost": 5
+      },
+      {
+        "text": "Loop over all three: `for c in /opt/course/26/*.crt; do echo $c; openssl x509 -in $c -noout -dates; done`",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "for c in /opt/course/26/*.crt; do echo $c; openssl x509 -in $c -noout -dates; done",
+      "echo bravo.crt > /opt/course/26/expired.txt"
+    ],
+    "explanation": "Expired certificates are a classic outage cause, and the control plane is no exception: kubeadm certificates last one year unless you upgrade or renew them (`kubeadm certs check-expiration`, `kubeadm certs renew all`). `openssl x509 -noout -dates` shows `notBefore` and `notAfter`; `-checkend 0` returns a non-zero exit code for an expired certificate, which is handy in scripts.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/"
+    ]
+  },
+  {
+    "id": "lab-027",
+    "number": 27,
+    "title": "Lock Down Kubeconfig and Key File Permissions",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "cis",
+      "kube-bench",
+      "permissions"
+    ],
+    "summary": "Restrict permissions of component kubeconfigs and the cluster CA key.",
+    "scenario": "kube-bench flags several readable credential files on `controlplane`. Fix them so that each of these files has mode **600** (or stricter) and stays owned by `root:root`:\n\n- `/etc/kubernetes/scheduler.conf` (1.1.15)\n- `/etc/kubernetes/controller-manager.conf` (1.1.17)\n- `/etc/kubernetes/kubelet.conf` (4.1.5)\n- `/etc/kubernetes/pki/ca.key` (1.1.21)",
+    "setup": {
+      "chmod": [
+        {
+          "path": "/etc/kubernetes/scheduler.conf",
+          "mode": "644"
+        },
+        {
+          "path": "/etc/kubernetes/controller-manager.conf",
+          "mode": "644"
+        },
+        {
+          "path": "/etc/kubernetes/kubelet.conf",
+          "mode": "644"
+        },
+        {
+          "path": "/etc/kubernetes/pki/ca.key",
+          "mode": "644"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Component kubeconfigs are 600",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/scheduler.conf",
+            "mode": "600",
+            "atMost": true
+          },
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/controller-manager.conf",
+            "mode": "600",
+            "atMost": true
+          },
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/kubelet.conf",
+            "mode": "600",
+            "atMost": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The CA private key is 600 and owned by root",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/etc/kubernetes/pki/ca.key",
+            "mode": "600",
+            "atMost": true
+          },
+          {
+            "type": "fileOwner",
+            "path": "/etc/kubernetes/pki/ca.key",
+            "owner": "root:root"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench agrees",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master,node --check 1.1.15,1.1.17,4.1.5",
+            "notContains": "[FAIL]"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`ls -l /etc/kubernetes /etc/kubernetes/pki` shows the current modes.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "chmod 600 /etc/kubernetes/scheduler.conf /etc/kubernetes/controller-manager.conf /etc/kubernetes/kubelet.conf",
+      "chmod 600 /etc/kubernetes/pki/ca.key",
+      "kube-bench run --targets master,node --check 1.1.15,1.1.17,1.1.21,4.1.5"
+    ],
+    "explanation": "Component kubeconfigs embed client certificates with powerful identities (`system:kube-scheduler`, `system:kube-controller-manager`, `system:node:<name>`). The CA private key is even more sensitive: whoever has it can mint a certificate for any user, including members of `system:masters`. None of these files should be readable by non-root users on the node.",
+    "references": [
+      "https://www.cisecurity.org/benchmark/kubernetes"
+    ]
+  },
+  {
+    "id": "lab-028",
+    "number": 28,
+    "title": "Admission Plugins and Kubelet CA Verification",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "cis",
+      "kube-bench",
+      "apiserver",
+      "admission"
+    ],
+    "summary": "Replace AlwaysAdmit with NodeRestriction and make the API server verify kubelet certificates.",
+    "scenario": "The API server on `controlplane` was reconfigured during a migration. kube-bench now fails:\n\n- **1.2.10** the `AlwaysAdmit` admission plugin must not be enabled\n- **1.2.15** the `NodeRestriction` admission plugin must be enabled\n- **1.2.5** `--kubelet-certificate-authority` must be set (use the cluster CA `/etc/kubernetes/pki/ca.crt`)\n\nEdit `/etc/kubernetes/manifests/kube-apiserver.yaml` accordingly. The API server must be healthy afterwards.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "enable-admission-plugins": "AlwaysAdmit"
+          }
+        }
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Admission plugins are fixed",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "NodeRestriction"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "excludes": "AlwaysAdmit"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server verifies kubelet serving certificates",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "kubelet-certificate-authority",
+            "value": "/etc/kubernetes/pki/ca.crt"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench passes and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.5,1.2.10,1.2.15",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`--enable-admission-plugins` is a comma-separated list. kubeadm's default is `NodeRestriction`.",
+        "cost": 10
+      },
+      {
+        "text": "The CA file is already mounted into the pod through the `k8s-certs` volume.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "sed -i 's/--enable-admission-plugins=AlwaysAdmit/--enable-admission-plugins=NodeRestriction/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--kubelet-client-key=/a\\    - --kubelet-certificate-authority=/etc/kubernetes/pki/ca.crt' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kube-bench run --targets master --check 1.2.5,1.2.10,1.2.15"
+    ],
+    "explanation": "`AlwaysAdmit` disables admission control entirely. `NodeRestriction` limits what a kubelet may modify to its own Node object and pods bound to it, which contains a compromised node. `--kubelet-certificate-authority` makes the API server verify the kubelet's serving certificate when it connects for `exec`, `logs` and `port-forward`; without it those connections are open to man-in-the-middle attacks.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#noderestriction"
+    ]
+  },
+  {
+    "id": "lab-029",
+    "number": 29,
+    "title": "Cross-Namespace Egress to a Database",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "egress",
+      "namespaceselector",
+      "dns"
+    ],
+    "summary": "Allow an app to reach exactly one database in another namespace, plus DNS.",
+    "scenario": "Pod `app` (label `app=app`) in namespace `web` needs PostgreSQL in namespace `data`, and nothing else.\n\nCreate NetworkPolicy `app-egress` in namespace `web` that applies to `app=app` pods and:\n- allows egress to pods labelled `app=postgres` in namespace `data` on TCP 5432\n- allows DNS (UDP/TCP 53) to the `kube-dns` pods in `kube-system`\n- blocks all other egress (for example `data/redis` on 6379 and the internet)",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: data\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: web\n  labels:\n    app: app\nspec:\n  containers:\n  - name: app\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: postgres\n  namespace: data\n  labels:\n    app: postgres\nspec:\n  containers:\n  - name: postgres\n    image: postgres:16-alpine\n    ports:\n    - containerPort: 5432\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: redis\n  namespace: data\n  labels:\n    app: redis\nspec:\n  containers:\n  - name: redis\n    image: redis:7.4-alpine\n    ports:\n    - containerPort: 6379\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: postgres\n  namespace: data\nspec:\n  clusterIP: 10.96.73.10\n  selector:\n    app: postgres\n  ports:\n  - port: 5432\n    targetPort: 5432\n    protocol: TCP\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy combines namespace and pod selectors for the database",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "app-egress",
+            "query": "spec.podSelector.matchLabels.app",
+            "namespace": "web",
+            "equals": "app"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "app-egress",
+            "query": "spec.egress[*].to[*].podSelector.matchLabels.app",
+            "namespace": "web",
+            "equals": "postgres"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The database and DNS are reachable",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "app"
+            },
+            "to": "data/postgres",
+            "port": 5432,
+            "expect": "allow"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n web app -- nslookup postgres.data",
+            "contains": "Address"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Everything else is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "app"
+            },
+            "to": "data/redis",
+            "port": 6379,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "web",
+              "pod": "app"
+            },
+            "to": "93.184.215.14",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Every namespace carries `kubernetes.io/metadata.name=<name>`.",
+        "cost": 10
+      },
+      {
+        "text": "Put `namespaceSelector` and `podSelector` in the same `to` element for each destination.",
+        "cost": 20
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/app-egress.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: app-egress\n  namespace: web\nspec:\n  podSelector:\n    matchLabels:\n      app: app\n  policyTypes:\n  - Egress\n  egress:\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: data\n      podSelector:\n        matchLabels:\n          app: postgres\n    ports:\n    - protocol: TCP\n      port: 5432\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: kube-system\n      podSelector:\n        matchLabels:\n          k8s-app: kube-dns\n    ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl apply -f /root/app-egress.yaml"
+    ],
+    "explanation": "NetworkPolicies evaluate the **pod** IPs behind a Service, not the Service's ClusterIP, which is why the rule selects `app=postgres` pods rather than the `postgres` Service. Each destination is one `to` element with both selectors, so the rule reads \"postgres pods in data\". This is the exam-standard way to wire an application to a dependency in another namespace.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors"
+    ]
+  },
+  {
+    "id": "lab-030",
+    "number": 30,
+    "title": "Capstone: Fix a Failing CIS Audit",
+    "domain": 1,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "cis",
+      "kube-bench",
+      "kubelet",
+      "apiserver",
+      "etcd",
+      "capstone"
+    ],
+    "summary": "Remediate API server, kubelet and etcd findings from one kube-bench report.",
+    "scenario": "A fresh kube-bench run on `controlplane` shows failures across three components. Fix **all** of the following without breaking the cluster:\n\n- **1.2.1** API server `--anonymous-auth=false`\n- **1.2.16** API server `--profiling=false`\n- **1.1.11** etcd data directory `/var/lib/etcd` mode `700`\n- **4.2.1** kubelet anonymous authentication disabled\n- **4.2.2** kubelet authorization mode `Webhook`\n\nRemember that kubelet changes need a restart, and that the API server restarts on its own when its manifest changes.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "anonymous-auth": "true"
+          }
+        }
+      },
+      "kubeletConfig": {
+        "authentication": {
+          "anonymous": {
+            "enabled": true
+          }
+        },
+        "authorization": {
+          "mode": "AlwaysAllow"
+        }
+      },
+      "chmod": [
+        {
+          "path": "/var/lib/etcd",
+          "mode": "755"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "API server findings are fixed",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "anonymous-auth",
+            "value": "false"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "profiling",
+            "value": "false"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "etcd data directory is protected",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/var/lib/etcd",
+            "mode": "700",
+            "atMost": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The running kubelet is hardened",
+        "checks": [
+          {
+            "type": "kubeletLoaded",
+            "query": "authentication.anonymous.enabled",
+            "equals": false
+          },
+          {
+            "type": "kubeletLoaded",
+            "query": "authorization.mode",
+            "equals": "Webhook"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "kube-bench reports no failures for these checks",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master,node --check 1.1.11,1.2.1,1.2.16,4.2.1,4.2.2",
+            "notContains": "[FAIL]"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Start with `kube-bench run --targets master,node --check 1.1.11,1.2.1,1.2.16,4.2.1,4.2.2` and work through each remediation.",
+        "cost": 10
+      },
+      {
+        "text": "For the kubelet, only change the `enabled:` under `anonymous:`. A sed range like `/anonymous:/,/enabled:/` does that.",
+        "cost": 20
+      },
+      {
+        "text": "Run `systemctl restart kubelet` and wait for the API server before re-running kube-bench.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "sed -i 's/--anonymous-auth=true/--anonymous-auth=false/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--anonymous-auth=false/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "chmod 700 /var/lib/etcd",
+      "sed -i '/anonymous:/,/enabled:/ s/enabled: true/enabled: false/; s/mode: AlwaysAllow/mode: Webhook/' /var/lib/kubelet/config.yaml",
+      "systemctl restart kubelet",
+      "kube-bench run --targets master,node --check 1.1.11,1.2.1,1.2.16,4.2.1,4.2.2"
+    ],
+    "explanation": "Real CIS remediation is about working through a report methodically and verifying after each change. Static pod edits apply on their own, kubelet edits need a restart, and file permissions apply immediately. Re-running kube-bench with `--check` keeps the feedback loop short and is much faster than reading the whole report each time.",
+    "references": [
+      "https://github.com/aquasecurity/kube-bench",
+      "https://www.cisecurity.org/benchmark/kubernetes"
+    ]
+  },
+  {
+    "id": "lab-031",
+    "number": 31,
+    "title": "Read-Only Pod Access for a Developer",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 8,
+    "tags": [
+      "rbac",
+      "role",
+      "rolebinding"
+    ],
+    "summary": "Grant a user least-privilege, namespace-scoped access with a Role and RoleBinding.",
+    "scenario": "Developer `jane` needs to look at pods in namespace `dev`, nothing more.\n\n1. Create a Role `pod-reader` in namespace `dev` that allows `get`, `list` and `watch` on `pods`.\n2. Bind it to user `jane` with a RoleBinding named `jane-pod-reader` in namespace `dev`.\n\nJane must not be able to delete pods, read secrets, or see pods in other namespaces.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: dev\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Role and RoleBinding exist",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Role",
+            "name": "pod-reader",
+            "query": "rules[0].verbs",
+            "namespace": "dev",
+            "includes": "list"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "jane-pod-reader",
+            "query": "subjects[0].name",
+            "namespace": "dev",
+            "equals": "jane"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "jane-pod-reader",
+            "query": "roleRef.name",
+            "namespace": "dev",
+            "equals": "pod-reader"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Jane can read pods in dev",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "dev"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "watch",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "dev"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Jane can do nothing else",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "delete",
+            "resource": "pods",
+            "expect": false,
+            "namespace": "dev"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "dev"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "list",
+            "resource": "pods",
+            "expect": false,
+            "namespace": "prod"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create role --help` and `kubectl create rolebinding --help` show the flags.",
+        "cost": 5
+      },
+      {
+        "text": "Test with `kubectl auth can-i list pods -n dev --as jane`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create role pod-reader -n dev --verb=get,list,watch --resource=pods",
+      "kubectl create rolebinding jane-pod-reader -n dev --role=pod-reader --user=jane",
+      "kubectl auth can-i list pods -n dev --as jane",
+      "kubectl auth can-i delete pods -n dev --as jane"
+    ],
+    "explanation": "Roles are namespaced and grant nothing outside their namespace. RBAC is purely additive, so a subject without bindings can do nothing; every permission you grant should be the smallest verb and resource set that does the job. `kubectl auth can-i --as` lets you verify the result from the subject's point of view without needing their credentials.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#role-and-clusterrole"
+    ]
+  },
+  {
+    "id": "lab-032",
+    "number": 32,
+    "title": "Cross-Namespace Deploy Rights for a CI ServiceAccount",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "rbac",
+      "serviceaccount",
+      "rolebinding"
+    ],
+    "summary": "Let a ServiceAccount from one namespace manage Deployments in another.",
+    "scenario": "The CI system runs as ServiceAccount `deployer` in namespace `ci`. It must roll out new versions to namespace `staging`.\n\n1. Create a Role `deploy-manager` in namespace `staging` that allows `get`, `list`, `create`, `update` and `patch` on `deployments` (API group `apps`).\n2. Create a RoleBinding `ci-deployer` in namespace `staging` that binds this Role to ServiceAccount `ci/deployer`.\n\nThe ServiceAccount must not be able to delete deployments, touch secrets, or deploy to `prod`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ci\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: staging\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: deployer\n  namespace: ci\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n  namespace: staging\n  labels:\n    app: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    metadata:\n      labels:\n        app: shop\n    spec:\n      containers:\n      - name: shop\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n  namespace: prod\n  labels:\n    app: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    metadata:\n      labels:\n        app: shop\n    spec:\n      containers:\n      - name: shop\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Role targets apps/deployments",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Role",
+            "name": "deploy-manager",
+            "query": "rules[0].apiGroups",
+            "namespace": "staging",
+            "includes": "apps"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Role",
+            "name": "deploy-manager",
+            "query": "rules[0].resources",
+            "namespace": "staging",
+            "includes": "deployments"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The RoleBinding references the ci/deployer ServiceAccount",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "ci-deployer",
+            "query": "subjects[0].kind",
+            "namespace": "staging",
+            "equals": "ServiceAccount"
+          },
+          {
+            "type": "resourceField",
+            "kind": "RoleBinding",
+            "name": "ci-deployer",
+            "query": "subjects[0].namespace",
+            "namespace": "staging",
+            "equals": "ci"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "deployer can roll out to staging",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:deployer",
+            "verb": "patch",
+            "resource": "deployments",
+            "expect": true,
+            "namespace": "staging"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:deployer",
+            "verb": "create",
+            "resource": "deployments",
+            "expect": true,
+            "namespace": "staging"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "deployer is limited to that",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:deployer",
+            "verb": "delete",
+            "resource": "deployments",
+            "expect": false,
+            "namespace": "staging"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:deployer",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "staging"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:deployer",
+            "verb": "patch",
+            "resource": "deployments",
+            "expect": false,
+            "namespace": "prod"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A RoleBinding can reference a ServiceAccount from any namespace: `--serviceaccount=ci:deployer`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl create role` infers the `apps` API group from `--resource=deployments`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create role deploy-manager -n staging --verb=get,list,create,update,patch --resource=deployments",
+      "kubectl create rolebinding ci-deployer -n staging --role=deploy-manager --serviceaccount=ci:deployer",
+      "kubectl auth can-i patch deployments -n staging --as system:serviceaccount:ci:deployer"
+    ],
+    "explanation": "The RoleBinding lives in the namespace where the permissions apply (`staging`), while the subject can come from anywhere. The ServiceAccount's username is `system:serviceaccount:<namespace>:<name>`, which is what you pass to `--as`. Leaving out `delete` means a compromised pipeline can modify workloads but cannot wipe them.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-subjects"
+    ]
+  },
+  {
+    "id": "lab-033",
+    "number": 33,
+    "title": "Replace a cluster-admin Binding with Least Privilege",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "rbac",
+      "clusterrole",
+      "least-privilege"
+    ],
+    "summary": "Downgrade a monitoring agent from cluster-admin to a purpose-built ClusterRole.",
+    "scenario": "The monitoring agent (ServiceAccount `agent` in namespace `monitoring`) was bound to `cluster-admin` by ClusterRoleBinding `monitoring-agent` \"to make it work\". It only needs to read pods and nodes cluster-wide.\n\n1. Create a ClusterRole `pod-node-reader` with `get`, `list` and `watch` on `pods` and `nodes`.\n2. Point the agent at it with a ClusterRoleBinding named `monitoring-agent-reader`.\n3. Delete ClusterRoleBinding `monitoring-agent`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: agent\n  namespace: monitoring\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: monitoring-agent\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\nsubjects:\n- kind: ServiceAccount\n  name: agent\n  namespace: monitoring\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The cluster-admin binding is gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "monitoring-agent",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The new ClusterRole and binding exist",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ClusterRole",
+            "name": "pod-node-reader",
+            "query": "rules[*].resources",
+            "includes": "nodes"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ClusterRoleBinding",
+            "name": "monitoring-agent-reader",
+            "query": "roleRef.name",
+            "equals": "pod-node-reader"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The agent can read pods and nodes everywhere but nothing else",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:monitoring:agent",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "kube-system"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:monitoring:agent",
+            "verb": "list",
+            "resource": "nodes",
+            "expect": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:monitoring:agent",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "kube-system"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:monitoring:agent",
+            "verb": "delete",
+            "resource": "pods",
+            "expect": false,
+            "namespace": "default"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create clusterrole NAME --verb=... --resource=pods,nodes`",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl create clusterrolebinding NAME --clusterrole=... --serviceaccount=monitoring:agent`",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create clusterrole pod-node-reader --verb=get,list,watch --resource=pods,nodes",
+      "kubectl create clusterrolebinding monitoring-agent-reader --clusterrole=pod-node-reader --serviceaccount=monitoring:agent",
+      "kubectl delete clusterrolebinding monitoring-agent",
+      "kubectl auth can-i get secrets -n kube-system --as system:serviceaccount:monitoring:agent"
+    ],
+    "explanation": "Binding cluster-admin to an application ServiceAccount means anyone who compromises that pod owns the cluster, because the token is mounted into the pod. Nodes are cluster-scoped, so reading them needs a ClusterRole and a ClusterRoleBinding. Create the replacement before deleting the old binding so the agent never loses the access it legitimately needs.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/"
+    ]
+  },
+  {
+    "id": "lab-034",
+    "number": 34,
+    "title": "Stop Mounting ServiceAccount Tokens",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "serviceaccount",
+      "automount",
+      "tokens"
+    ],
+    "summary": "Disable token automounting for workloads that never call the API server.",
+    "scenario": "The `web` frontend in namespace `frontend` never talks to the Kubernetes API, yet every pod gets a ServiceAccount token mounted.\n\n1. Set `automountServiceAccountToken: false` on ServiceAccount `web` in namespace `frontend`.\n2. Also set `automountServiceAccountToken: false` in the pod template of Deployment `web`.\n\nAfterwards, pod `web-debug` (which uses the `web` ServiceAccount) must be recreated so it no longer has a token at `/var/run/secrets/kubernetes.io/serviceaccount/token`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: frontend\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: web\n  namespace: frontend\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: frontend\n  labels:\n    app: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      serviceAccountName: web\n      containers:\n      - name: web\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: web-debug\n  namespace: frontend\n  labels:\n    app: web-debug\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n  serviceAccountName: web\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The ServiceAccount does not automount tokens",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "web",
+            "query": "automountServiceAccountToken",
+            "namespace": "frontend",
+            "equals": false
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment's pod template does not automount tokens",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "spec.template.spec.automountServiceAccountToken",
+            "namespace": "frontend",
+            "equals": false
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "No token is mounted in web-debug",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n frontend web-debug -- cat /var/run/secrets/kubernetes.io/serviceaccount/token",
+            "notContains": "eyJ"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl patch sa web -n frontend -p '{\"automountServiceAccountToken\": false}'`",
+        "cost": 10
+      },
+      {
+        "text": "Pod specs are immutable, so `web-debug` has to be deleted and created again (`kubectl get pod ... -o yaml > file`, then `kubectl replace --force -f file`).",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "kubectl patch serviceaccount web -n frontend -p '{\"automountServiceAccountToken\": false}'",
+      "kubectl patch deployment web -n frontend -p '{\"spec\":{\"template\":{\"spec\":{\"automountServiceAccountToken\":false}}}}'",
+      "kubectl get pod web-debug -n frontend -o yaml > /root/web-debug.yaml",
+      "kubectl replace --force -f /root/web-debug.yaml",
+      "kubectl exec -n frontend web-debug -- ls /var/run/secrets/kubernetes.io/serviceaccount"
+    ],
+    "explanation": "A mounted token is free credentials for anyone who gets code execution in the container. If the application never calls the API server, don't mount it. The pod-level field wins over the ServiceAccount-level field, so setting both is belt and braces. The setting is read when the pod is created, so existing pods keep their token until they are recreated.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#opt-out-of-api-credential-automounting"
+    ]
+  },
+  {
+    "id": "lab-035",
+    "number": 35,
+    "title": "Remove Static Token Authentication",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "apiserver",
+      "authentication",
+      "cis",
+      "kube-bench"
+    ],
+    "summary": "Disable the insecure static token file on the API server.",
+    "scenario": "A legacy script authenticates with a static bearer token from `/etc/kubernetes/pki/static-tokens.csv`. Static tokens never expire and can only be rotated by restarting the API server, so CIS 1.2.2 forbids them.\n\n1. Remove the `--token-auth-file` flag from the API server manifest.\n2. Delete `/etc/kubernetes/pki/static-tokens.csv`.\n\nThe API server must be healthy afterwards.",
+    "setup": {
+      "controlPlaneFlags": {
+        "kube-apiserver": {
+          "set": {
+            "token-auth-file": "/etc/kubernetes/pki/static-tokens.csv"
+          }
+        }
+      },
+      "files": [
+        {
+          "path": "/etc/kubernetes/pki/static-tokens.csv",
+          "content": "3f9a1c7e5b2d4a68,legacy-backup,1001,\"system:masters\"\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The flag is removed",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "token-auth-file",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The token file is deleted",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/kubernetes/pki/static-tokens.csv",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "kube-bench 1.2.2 passes and the API server is healthy",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.2",
+            "notContains": "[FAIL]"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Look at the token file: whose group is that token in? That is why this matters.",
+        "cost": 5
+      },
+      {
+        "text": "Remove the flag first, then the file. If you delete the file first, the API server crashes until the flag is gone too.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "sed -i '/--token-auth-file=/d' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "rm /etc/kubernetes/pki/static-tokens.csv",
+      "kube-bench run --targets master --check 1.2.2"
+    ],
+    "explanation": "The token in this file belonged to `system:masters`, a group that bypasses RBAC entirely and cannot be restricted by any binding. Static tokens live in plain text on disk, never expire and show up in no audit trail of who issued them. Use short-lived ServiceAccount tokens (`kubectl create token`) or certificates/OIDC for humans instead.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/authentication/#static-token-file"
+    ]
+  },
+  {
+    "id": "lab-036",
+    "number": 36,
+    "title": "Enable API Server Audit Logging",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "audit",
+      "apiserver",
+      "cis"
+    ],
+    "summary": "Write an audit policy, configure log rotation and mount everything into the API server.",
+    "scenario": "The security team needs an audit trail.\n\n1. Create the audit policy `/etc/kubernetes/audit/policy.yaml` (`audit.k8s.io/v1`, kind `Policy`) that:\n   - logs `secrets` at level **RequestResponse**\n   - logs `pods` and `configmaps` at level **Metadata**\n   - logs nothing (`None`) for user `system:kube-proxy`\n   - logs everything else at **Metadata**\n   - omits the `RequestReceived` stage\n2. Configure the API server with:\n   - `--audit-policy-file=/etc/kubernetes/audit/policy.yaml`\n   - `--audit-log-path=/var/log/kubernetes/audit/audit.log`\n   - `--audit-log-maxage=30`, `--audit-log-maxbackup=10`, `--audit-log-maxsize=100`\n3. Mount `/etc/kubernetes/audit` (read-only) and `/var/log/kubernetes/audit` (read-write) into the API server pod with hostPath volumes.\n\nThe API server must come back up.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/audit/",
+          "content": ""
+        },
+        {
+          "path": "/var/log/kubernetes/audit/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The audit policy has the required rules",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "kind",
+            "equals": "Policy"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "omitStages",
+            "includes": "RequestReceived"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "rules[0].level",
+            "equals": "RequestResponse"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "rules[*].users",
+            "includes": "system:kube-proxy"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server audit flags are set",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-policy-file",
+            "value": "/etc/kubernetes/audit/policy.yaml"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-log-path",
+            "value": "/var/log/kubernetes/audit/audit.log"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-bench run --targets master --check 1.2.17,1.2.18,1.2.19,1.2.20",
+            "notContains": "[FAIL]"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The policy and log directories are mounted",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.volumes[*].hostPath.path",
+            "equals": "/etc/kubernetes/audit"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.volumes[*].hostPath.path",
+            "equals": "/var/log/kubernetes/audit"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.containers[0].volumeMounts[*].mountPath",
+            "equals": "/var/log/kubernetes/audit"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The API server is healthy",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Rules are evaluated top to bottom and the first match wins, so put the specific rules (secrets, kube-proxy) above the catch-all.",
+        "cost": 15
+      },
+      {
+        "text": "Back up the manifest to `/root` first. If the API server does not come back, `crictl ps -a | grep apiserver` and `crictl logs <id>` show why.",
+        "cost": 15
+      },
+      {
+        "text": "Each hostPath needs both a `volumes` entry (with `hostPath.path`) and a `volumeMounts` entry in the container with the same `name`.",
+        "cost": 25
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "cat <<EOF > /etc/kubernetes/audit/policy.yaml\napiVersion: audit.k8s.io/v1\nkind: Policy\nomitStages:\n- RequestReceived\nrules:\n- level: RequestResponse\n  resources:\n  - group: \"\"\n    resources: [\"secrets\"]\n- level: Metadata\n  resources:\n  - group: \"\"\n    resources: [\"pods\", \"configmaps\"]\n- level: None\n  users: [\"system:kube-proxy\"]\n- level: Metadata\nEOF",
+      "sed -i '/--authorization-mode=/a\\    - --audit-log-maxsize=100' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --audit-log-maxbackup=10' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --audit-log-maxage=30' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --audit-log-path=/var/log/kubernetes/audit/audit.log' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      readOnly: true' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      name: audit-policy' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /etc/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: audit-policy' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /etc/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      name: audit-log' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /var/log/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: audit-log' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /var/log/kubernetes/audit' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes"
+    ],
+    "explanation": "Audit logs answer \"who did what, when\" after an incident. Logging Secrets at RequestResponse records their content, which is useful for forensics but means the audit log itself must be protected like a Secret; many teams use Metadata for Secrets instead. Rotation flags keep the log from filling the disk. The most common failure is forgetting the volume mounts: the API server runs in a container and cannot see host paths unless they are mounted.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/"
+    ]
+  },
+  {
+    "id": "lab-037",
+    "number": 37,
+    "title": "Encrypt Secrets at Rest in etcd",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "etcd",
+      "encryption",
+      "secrets",
+      "apiserver"
+    ],
+    "summary": "Configure an aescbc EncryptionConfiguration and re-encrypt existing Secrets.",
+    "scenario": "Secrets in this cluster are stored in etcd in plain text. A 32-byte key has been generated for you in `/opt/course/37/key.b64` (base64 encoded).\n\n1. Create `/etc/kubernetes/enc/enc.yaml`, an `EncryptionConfiguration` (`apiserver.config.k8s.io/v1`) that encrypts `secrets` with the **aescbc** provider using key name `key1` and that key, and keeps `identity` as a fallback so existing data can still be read.\n2. Point the API server at it with `--encryption-provider-config` and mount `/etc/kubernetes/enc` into the API server pod (read-only hostPath).\n3. Rewrite all existing Secrets so they are stored encrypted. Verify `vault/db-creds` with `etcdctl`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: vault\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: vault\ntype: Opaque\nstringData:\n  username: admin\n  password: S3cr3t-Pa55\n"
+      ],
+      "files": [
+        {
+          "path": "/opt/course/37/key.b64",
+          "content": "c2VjcmV0LWtleS1mb3ItY2tzLWxhYi1lbmNyeXB0aW9uIQ==\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/enc/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The EncryptionConfiguration uses aescbc first",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "kind",
+            "equals": "EncryptionConfiguration"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/enc/enc.yaml",
+            "query": "resources[0].providers[0].aescbc.keys[0].name",
+            "equals": "key1"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server uses it and is healthy",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "encryption-provider-config",
+            "value": "/etc/kubernetes/enc/enc.yaml"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.volumes[*].hostPath.path",
+            "equals": "/etc/kubernetes/enc"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Existing Secrets are encrypted in etcd",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/vault/db-creds",
+            "contains": "k8s:enc:aescbc:v1:key1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/vault/db-creds",
+            "notContains": "S3cr3t-Pa55"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "The provider order matters: the **first** provider encrypts new writes, the others are only used to read.",
+        "cost": 15
+      },
+      {
+        "text": "You can splice the key into a heredoc with `$(cat /opt/course/37/key.b64)`.",
+        "cost": 10
+      },
+      {
+        "text": "Encryption only happens on write: `kubectl get secrets -A -o json | kubectl replace -f -` rewrites every Secret.",
+        "cost": 25
+      }
+    ],
+    "solution": [
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "cat <<EOF > /etc/kubernetes/enc/enc.yaml\napiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n- resources:\n  - secrets\n  providers:\n  - aescbc:\n      keys:\n      - name: key1\n        secret: $(cat /opt/course/37/key.b64)\n  - identity: {}\nEOF",
+      "sed -i '/--authorization-mode=/a\\    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      readOnly: true' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      name: enc' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /etc/kubernetes/enc' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: enc' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /etc/kubernetes/enc' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get secrets -A -o json | kubectl replace -f -",
+      "etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/vault/db-creds"
+    ],
+    "explanation": "Without encryption at rest, anyone with read access to etcd or its backups reads every Secret in clear text. With `aescbc` first in the list, the API server encrypts every Secret it writes; keeping `identity` last lets it still read Secrets that were written before. Encrypted values in etcd start with `k8s:enc:<provider>:v1:<key name>:`. Rewriting all Secrets is the step most people forget. For production, prefer a KMS v2 provider so the key never sits on the control plane disk.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/"
+    ]
+  },
+  {
+    "id": "lab-038",
+    "number": 38,
+    "title": "Hunt Down Over-Privileged ServiceAccounts",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "rbac",
+      "serviceaccount",
+      "audit"
+    ],
+    "summary": "Use kubectl auth can-i to find who can read Secrets cluster-wide, then remove that access.",
+    "scenario": "Namespace `apps` runs three ServiceAccounts: `frontend`, `reporter` and `backup`. One of them can read Secrets in **every** namespace through a ClusterRoleBinding that nobody remembers creating.\n\n1. Find which ServiceAccount can `list secrets` in namespace `kube-system`.\n2. Write its name (just the name, for example `frontend`) to `/opt/course/38/sa.txt`.\n3. Remove that permission by deleting the responsible ClusterRoleBinding. Do **not** delete the ServiceAccount, and do not change the other ServiceAccounts' access.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: frontend\n  namespace: apps\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: reporter\n  namespace: apps\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: backup\n  namespace: apps\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: namespace-viewer\nrules:\n- apiGroups: [\"\"]\n  resources: [namespaces]\n  verbs: [get, list]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: ops-helper\nrules:\n- apiGroups: [\"\"]\n  resources: [secrets, configmaps]\n  verbs: [get, list, watch]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: frontend-ns-viewer\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: namespace-viewer\nsubjects:\n- kind: ServiceAccount\n  name: frontend\n  namespace: apps\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: legacy-ops-helper\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: ops-helper\nsubjects:\n- kind: ServiceAccount\n  name: reporter\n  namespace: apps\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: backup-view\n  namespace: apps\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: view\nsubjects:\n- kind: ServiceAccount\n  name: backup\n  namespace: apps\n"
+      ],
+      "files": [
+        {
+          "path": "/opt/course/38/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The right ServiceAccount is named",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/38/sa.txt",
+            "pattern": "^\\s*reporter\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "reporter can no longer read Secrets",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:apps:reporter",
+            "verb": "list",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "kube-system"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "legacy-ops-helper",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "ServiceAccount",
+            "name": "reporter",
+            "namespace": "apps"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The other ServiceAccounts keep their access",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:apps:frontend",
+            "verb": "list",
+            "resource": "namespaces",
+            "expect": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:apps:backup",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "apps"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl auth can-i list secrets -n kube-system --as system:serviceaccount:apps:<name>` for each one.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl get clusterrolebindings -o wide` shows the subjects of each binding.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "for s in frontend reporter backup; do echo -n \"$s: \"; kubectl auth can-i list secrets -n kube-system --as system:serviceaccount:apps:$s; done",
+      "kubectl get clusterrolebindings -o wide | grep apps",
+      "echo reporter > /opt/course/38/sa.txt",
+      "kubectl delete clusterrolebinding legacy-ops-helper"
+    ],
+    "explanation": "Over-privileged ServiceAccounts are one of the most common findings in real cluster audits. `kubectl auth can-i --as` checks effective permissions regardless of how many bindings contribute to them, and `kubectl get clusterrolebindings -o wide` maps bindings to subjects. Removing the binding rather than the ServiceAccount fixes the privilege without breaking workloads that use the account for other things.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/authorization/#checking-api-access"
+    ]
+  },
+  {
+    "id": "lab-039",
+    "number": 39,
+    "title": "Replace a Long-Lived Token with a Bound Token",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 12,
+    "tags": [
+      "serviceaccount",
+      "tokens",
+      "secrets"
+    ],
+    "summary": "Delete a legacy ServiceAccount token Secret and issue a short-lived token instead.",
+    "scenario": "ServiceAccount `legacy-bot` in namespace `tools` still has an old, non-expiring token stored in Secret `legacy-bot-token` (type `kubernetes.io/service-account-token`).\n\n1. Delete Secret `legacy-bot-token`.\n2. Issue a **time-bound** token for `legacy-bot` that is valid for **1 hour** and save it to `/opt/course/39/token.jwt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tools\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: legacy-bot\n  namespace: tools\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: legacy-bot-token\n  namespace: tools\n  annotations:\n    kubernetes.io/service-account.name: legacy-bot\ntype: kubernetes.io/service-account-token\ndata:\n  token: ZXlKaGJHY2lPaUpTVXpJMU5pSjkubGVnYWN5LmJvdA==\n"
+      ],
+      "files": [
+        {
+          "path": "/opt/course/39/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The legacy token Secret is gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "legacy-bot-token",
+            "namespace": "tools",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "ServiceAccount",
+            "name": "legacy-bot",
+            "namespace": "tools"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "A 1-hour bound token was issued",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/opt/course/39/token.jwt",
+            "pattern": "^eyJ"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "create token legacy-bot.*--duration[= ]?(1h|60m|3600s)"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create token --help`",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl delete secret legacy-bot-token -n tools",
+      "kubectl create token legacy-bot -n tools --duration=1h > /opt/course/39/token.jwt",
+      "cat /opt/course/39/token.jwt"
+    ],
+    "explanation": "Since Kubernetes v1.24, ServiceAccount tokens are issued through the TokenRequest API: they are bound to an audience and expire, and pods get them through a projected volume that the kubelet refreshes. Legacy Secret-based tokens never expire, so a leaked one stays valid until someone deletes the Secret. v1.30+ automatically labels unused legacy tokens and eventually cleans them up, but you should remove them proactively.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#bound-service-account-token-volume"
+    ]
+  },
+  {
+    "id": "lab-040",
+    "number": 40,
+    "title": "Capstone: Least Privilege for a Deployment Pipeline",
+    "domain": 2,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "rbac",
+      "serviceaccount",
+      "least-privilege",
+      "capstone"
+    ],
+    "summary": "Replace a pipeline's cluster-admin access with a scoped Role and harden its ServiceAccount.",
+    "scenario": "The deployment pipeline runs as ServiceAccount `pipeline` in namespace `ci` and is bound to `cluster-admin` through ClusterRoleBinding `ci-admin`. It only ever updates the image of Deployments in namespace `prod` and checks that the new pods come up.\n\n1. Delete ClusterRoleBinding `ci-admin`.\n2. Create Role `deployer` in namespace `prod` that allows `get`, `list`, `watch`, `update` and `patch` on `deployments`, and `get`, `list` and `watch` on `pods`.\n3. Bind it to `ci/pipeline` with RoleBinding `pipeline-deployer` in namespace `prod`.\n4. Set `automountServiceAccountToken: false` on ServiceAccount `pipeline` (the CI runner mounts its token explicitly).\n\nThe pipeline must not be able to read Secrets, delete or create Deployments, or touch any other namespace.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ci\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: pipeline\n  namespace: ci\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n  namespace: prod\n  labels:\n    app: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    metadata:\n      labels:\n        app: shop\n    spec:\n      containers:\n      - name: shop\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: ci-admin\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\nsubjects:\n- kind: ServiceAccount\n  name: pipeline\n  namespace: ci\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "cluster-admin access is removed",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "ci-admin",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pipeline can update deployments and watch pods in prod",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "patch",
+            "resource": "deployments",
+            "expect": true,
+            "namespace": "prod"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "update",
+            "resource": "deployments",
+            "expect": true,
+            "namespace": "prod"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "watch",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "prod"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Nothing more",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "prod"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "delete",
+            "resource": "deployments",
+            "expect": false,
+            "namespace": "prod"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "create",
+            "resource": "deployments",
+            "expect": false,
+            "namespace": "prod"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:ci:pipeline",
+            "verb": "patch",
+            "resource": "deployments",
+            "expect": false,
+            "namespace": "default"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The ServiceAccount does not automount its token",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "pipeline",
+            "query": "automountServiceAccountToken",
+            "namespace": "ci",
+            "equals": false
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A Role can have several rules. `kubectl create role` accepts `--resource=deployments,pods` but applies the same verbs to both, so either write YAML or create two rules.",
+        "cost": 15
+      },
+      {
+        "text": "Check every requirement with `kubectl auth can-i ... --as system:serviceaccount:ci:pipeline`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl patch sa pipeline -n ci -p '{\"automountServiceAccountToken\": false}'`",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl delete clusterrolebinding ci-admin",
+      "cat <<EOF > /root/deployer.yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: deployer\n  namespace: prod\nrules:\n- apiGroups: [\"apps\"]\n  resources: [\"deployments\"]\n  verbs: [\"get\", \"list\", \"watch\", \"update\", \"patch\"]\n- apiGroups: [\"\"]\n  resources: [\"pods\"]\n  verbs: [\"get\", \"list\", \"watch\"]\nEOF",
+      "kubectl apply -f /root/deployer.yaml",
+      "kubectl create rolebinding pipeline-deployer -n prod --role=deployer --serviceaccount=ci:pipeline",
+      "kubectl patch serviceaccount pipeline -n ci -p '{\"automountServiceAccountToken\": false}'",
+      "kubectl auth can-i get secrets -n prod --as system:serviceaccount:ci:pipeline"
+    ],
+    "explanation": "CI/CD credentials are a favourite target because they are stored outside the cluster and often over-privileged. Scoping the pipeline to `update`/`patch` on Deployments in one namespace limits a stolen token to changing images there. It cannot read Secrets, create new workloads, or delete anything. Every permission you grant should map to a step the pipeline actually performs.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/"
+    ]
+  }
+]

@@ -128,7 +128,7 @@ export interface ResolvedTarget {
   error?: string;
 }
 
-const EXTERNAL_HOSTS: Record<string, string> = {
+export const EXTERNAL_HOSTS: Record<string, string> = {
   "metadata.google.internal": "169.254.169.254",
   "example.com": "93.184.215.14",
   "www.example.com": "93.184.215.14",

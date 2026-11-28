@@ -9,7 +9,7 @@ import { can, parseSubject } from "../rbac";
 import { K8S_VERSION, NODE_IP } from "../control-plane";
 import { decodePem, fromBase64, toBase64 } from "../crypto";
 import { curl, nc, wget } from "./net";
-import { canResolveDns } from "../network";
+import { canResolveDns, EXTERNAL_HOSTS } from "../network";
 
 type Spec = Record<string, unknown>;
 
@@ -1225,6 +1225,8 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       if (!canResolveDns(ctx.rt.cluster, pod)) return fail(";; connection timed out; no servers could be reached");
       const svc = host.split(".");
       const s = ctx.rt.cluster.get("Service", svc[0], svc[1] && ctx.rt.cluster.get("Namespace", svc[1]) ? svc[1] : pod.metadata.namespace);
+      const ext = EXTERNAL_HOSTS[host.replace(/\.$/, "")];
+      if (!s && ext) return ok(`Server:\t\t10.96.0.10\nAddress:\t10.96.0.10#53\n\nNon-authoritative answer:\nName:\t${host}\nAddress: ${ext}\n`);
       if (!s) return fail(`** server can't find ${host}: NXDOMAIN`);
       return ok(`Server:\t\t10.96.0.10\nAddress:\t10.96.0.10#53\n\nName:\t${s.metadata.name}.${s.metadata.namespace}.svc.cluster.local\nAddress: ${(s.spec as Spec).clusterIP}\n`);
     }
