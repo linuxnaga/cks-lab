@@ -225,6 +225,31 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
       header = ["NAME", "MODE", "AGE"];
       body = objs.map((o) => [o.metadata.name, String((((o.spec as Spec | undefined)?.mtls as Spec | undefined)?.mode) ?? ""), a(o)]);
       break;
+    case "AuthorizationPolicy":
+      header = ["NAME", "ACTION", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String(((o.spec as Spec | undefined)?.action as string | undefined) ?? "ALLOW"), a(o)]);
+      break;
+    case "ValidatingAdmissionPolicy":
+      header = ["NAME", "VALIDATIONS", "PARAMKIND", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((((o.spec as Spec | undefined)?.validations as unknown[]) ?? []).length), "<unset>", a(o)]);
+      break;
+    case "ValidatingAdmissionPolicyBinding":
+      header = ["NAME", "POLICYNAME", "PARAMREF", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((o.spec as Spec | undefined)?.policyName ?? ""), "<unset>", a(o)]);
+      break;
+    case "ResourceQuota":
+      header = ["NAME", "REQUEST", "LIMIT", "AGE"];
+      body = objs.map((o) => {
+        const st = ((o as Spec).status ?? {}) as { hard?: Record<string, string>; used?: Record<string, string> };
+        const keys = Object.keys(st.hard ?? {});
+        const fmt = (ks: string[]) => ks.map((k) => `${k}: ${st.used?.[k] ?? "0"}/${st.hard?.[k]}`).join(", ");
+        return [o.metadata.name, fmt(keys.filter((k) => !k.startsWith("limits."))), fmt(keys.filter((k) => k.startsWith("limits."))), a(o)];
+      });
+      break;
+    case "LimitRange":
+      header = ["NAME", "CREATED AT"];
+      body = objs.map((o) => [o.metadata.name, String(o.metadata.creationTimestamp)]);
+      break;
     case "RuntimeClass":
       header = ["NAME", "HANDLER", "AGE"];
       body = objs.map((o) => [o.metadata.name, String((o as Spec).handler), a(o)]);
@@ -486,6 +511,22 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
         });
       } else lines.push("  Not affecting egress traffic");
       lines.push(`  Policy Types: ${types.join(", ")}`);
+      break;
+    }
+    case "ResourceQuota": {
+      const st = ((o as Spec).status ?? {}) as { hard?: Record<string, string>; used?: Record<string, string> };
+      const keys = Object.keys(st.hard ?? {}).sort();
+      const w = Math.max(8, ...keys.map((k) => k.length));
+      lines.push(`${"Resource".padEnd(w)}  Used  Hard`, `${"--------".padEnd(w)}  ----  ----`, ...keys.map((k) => `${k.padEnd(w)}  ${(st.used?.[k] ?? "0").padEnd(4)}  ${st.hard?.[k]}`));
+      break;
+    }
+    case "LimitRange": {
+      lines.push("Type        Resource  Min  Max  Default Request  Default Limit  Max Limit/Request Ratio", "----        --------  ---  ---  ---------------  -------------  -----------------------");
+      for (const l of (spec.limits as Spec[]) ?? []) {
+        const pick = (f: string, r: string) => String(((l[f] as Record<string, string> | undefined) ?? {})[r] ?? "-");
+        const res = [...new Set(["min", "max", "default", "defaultRequest"].flatMap((f) => Object.keys((l[f] as object | undefined) ?? {})))];
+        for (const r of res) lines.push(`${String(l.type ?? "Container").padEnd(12)}${r.padEnd(10)}${pick("min", r).padEnd(5)}${pick("max", r).padEnd(5)}${pick("defaultRequest", r).padEnd(17)}${pick("default", r).padEnd(15)}-`);
+      }
       break;
     }
     case "Secret": {
@@ -997,7 +1038,16 @@ function kRun(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     if (a.flags.command) container.command = tail;
     else container.args = tail;
   }
-  const pod: K8sObject = { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: nsOf(a), labels }, spec: { containers: [container], dnsPolicy: "ClusterFirst", restartPolicy: (a.flags.restart as string) || "Always" } };
+  let pod: K8sObject = { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: nsOf(a), labels }, spec: { containers: [container], dnsPolicy: "ClusterFirst", restartPolicy: (a.flags.restart as string) || "Always" } };
+  if (typeof a.flags.overrides === "string") {
+    let patch: unknown;
+    try {
+      patch = JSON.parse(a.flags.overrides);
+    } catch (e) {
+      return fail(`error: unable to parse "${a.flags.overrides}": ${(e as Error).message}`);
+    }
+    pod = deepMerge(pod, patch);
+  }
   const res = emit(ctx, a, pod);
   if (res.code === 0 && !a.flags["dry-run"] && res.stdout) res.stdout = res.stdout.replace(/^pod\/(\S+) created/, "pod/$1 created");
   return res;

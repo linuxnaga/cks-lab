@@ -484,6 +484,28 @@ export class Shell {
         }
         continue;
       }
+      // `$?` must see the status of the command before it, so expand each list element in turn.
+      const parts = unit.line.includes("$?") && !unit.heredocs.length ? splitList(unit.line) : undefined;
+      if (parts && parts.length > 1) {
+        let prev = ";";
+        for (const part of parts) {
+          if ((prev === "&&" && code !== 0) || (prev === "||" && code === 0)) {
+            prev = part.sep;
+            continue;
+          }
+          const res = this.runInternal(part.text, captureOnly);
+          output += res.output;
+          code = res.code;
+          this.lastCode = code;
+          if (res.clear) {
+            clear = true;
+            output = "";
+          }
+          if (res.editor) return { output, code, editor: res.editor };
+          prev = part.sep;
+        }
+        continue;
+      }
       let parsed: { pipeline: SimpleCommand[]; sep: string }[];
       try {
         parsed = this.parse(this.tokenize(unit.line, unit.heredocs));
@@ -735,4 +757,54 @@ export class Shell {
       return shownDir + name + (this.rt.vfs.isDir(full) ? "/" : "");
     });
   }
+}
+
+/** Splits a command list at top-level `;`, `&&` and `||`, keeping quotes and `$(...)` intact. */
+function splitList(line: string): { text: string; sep: string }[] {
+  const out: { text: string; sep: string }[] = [];
+  let cur = "";
+  let quote: string | undefined;
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === "\\" && quote === '"' && i + 1 < line.length) {
+        cur += c + line[++i];
+        continue;
+      }
+      if (c === quote) quote = undefined;
+      cur += c;
+      continue;
+    }
+    if (c === "\\" && i + 1 < line.length) {
+      cur += c + line[++i];
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === "$" && line[i + 1] === "(") {
+      depth++;
+      cur += "$(";
+      i++;
+      continue;
+    }
+    if (c === ")" && depth > 0) {
+      depth--;
+      cur += c;
+      continue;
+    }
+    if (depth === 0 && (c === ";" || ((c === "&" || c === "|") && line[i + 1] === c))) {
+      const sep = c === ";" ? ";" : c + c;
+      if (cur.trim()) out.push({ text: cur, sep });
+      cur = "";
+      if (sep.length === 2) i++;
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) out.push({ text: cur, sep: ";" });
+  return out;
 }

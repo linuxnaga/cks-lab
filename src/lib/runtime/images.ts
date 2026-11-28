@@ -106,6 +106,51 @@ export const IMAGE_DB: Record<string, ImageInfo> = {
   "nginxinc/nginx-unprivileged:1.27-alpine": { os: "alpine 3.20.3", size: "48MB", user: "101", digest: "sha256:4f5c2a9d1e7b3c8a6d0f2e4b9c1a7d3e5f8b0c2a4d6e8f1b3c5a7d9e0f2b4c61", vulns: [] },
   "gcr.io/distroless/static-debian12:nonroot": { os: "distroless", size: "2MB", user: "65532", digest: "sha256:6ec5aa99dc335666e79dc64e4a6c8b89c33a543a1967f20d360922a80dd21f02", vulns: [] },
   "registry.corp.example.com/payments/ledger:2.4.1": { os: "debian 12.8", size: "86MB", user: "10001", digest: "sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13", vulns: [] },
+  "nginx:1.25": {
+    os: "debian 12.5",
+    size: "187MB",
+    digest: "sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c",
+    vulns: [
+      v("CVE-2024-2961", "libc6", "2.36-9+deb12u4", "2.36-9+deb12u7", "HIGH", "glibc: Out of bounds write in iconv may lead to remote code execution"),
+      v("CVE-2024-33599", "libc6", "2.36-9+deb12u4", "2.36-9+deb12u7", "HIGH", "glibc: stack-based buffer overflow in netgroup cache"),
+      v("CVE-2023-52425", "libexpat1", "2.5.0-1", "", "HIGH", "expat: parsing large tokens can trigger a denial of service"),
+      v("CVE-2024-0727", "libssl3", "3.0.11-1~deb12u2", "3.0.13-1~deb12u1", "MEDIUM", "openssl: denial of service via null dereference"),
+    ],
+  },
+  "python:3.9": {
+    os: "debian 11.6",
+    size: "915MB",
+    digest: "sha256:7d1a3c56f1e8b5d2a9c4e7f0b3d6a9c2e5f8b1d4a7c0e3f6b9d2a5c8e1f4b7d0",
+    vulns: [
+      v("CVE-2023-24329", "python3.9", "3.9.2-1", "3.9.2-1+deb11u1", "HIGH", "python: urllib.parse url blocklisting bypass"),
+      v("CVE-2022-37434", "zlib1g", "1:1.2.11.dfsg-2+deb11u1", "1:1.2.11.dfsg-2+deb11u2", "CRITICAL", "zlib: heap-based buffer over-read and overflow in inflate() in inflate.c via a large gzip header extra field"),
+      v("CVE-2023-0286", "libssl1.1", "1.1.1n-0+deb11u3", "1.1.1n-0+deb11u4", "HIGH", "openssl: X.400 address type confusion in X.509 GeneralName"),
+      v("CVE-2022-48303", "tar", "1.34+dfsg-1", "1.34+dfsg-1+deb11u1", "LOW", "tar: heap buffer overflow at from_header() in list.c via specially crafted checksum"),
+    ],
+  },
+  "python:3.12-slim": { os: "debian 12.8", size: "125MB", digest: "sha256:2b0079146a74e23bf4ae8f6a28e1b484c6292f6fb904cbb51825b4a19812fcd8", vulns: [v("CVE-2011-3374", "apt", "2.6.1", "", "LOW", "It was found that apt-key in apt, all versions, do not correctly validate gpg keys")] },
+  "node:16": {
+    os: "debian 11.7",
+    size: "909MB",
+    digest: "sha256:f77a1aef2da8d83e45ec990f45df50f1a286c5fe8bbfb8c6e4246c6389705c0b",
+    vulns: [
+      v("CVE-2023-44487", "nodejs", "16.20.2", "", "HIGH", "nghttp2: HTTP/2 rapid reset can cause excessive work"),
+      v("CVE-2023-38545", "curl", "7.74.0-1.3+deb11u7", "7.74.0-1.3+deb11u10", "CRITICAL", "curl: heap based buffer overflow in the SOCKS5 proxy handshake"),
+      v("CVE-2023-4911", "libc6", "2.31-13+deb11u6", "2.31-13+deb11u7", "HIGH", "glibc: buffer overflow in ld.so leading to privilege escalation"),
+    ],
+  },
+  "node:22-alpine": { os: "alpine 3.20.3", size: "155MB", digest: "sha256:c13b26e7e602ef2f1074aef304ce6e9b7dd284c419b35d89fcf3cc8e44a8def9", vulns: [] },
+  "redis:6.0": {
+    os: "debian 11.3",
+    size: "112MB",
+    digest: "sha256:4bed291aa5efb9f0d77b76ff7d4ab71eee410962965d052552db1fb80576431d",
+    vulns: [
+      v("CVE-2022-0543", "redis", "6.0.16", "6.0.17", "CRITICAL", "redis: Lua sandbox escape and remote code execution"),
+      v("CVE-2022-1271", "gzip", "1.10-4", "1.10-4+deb11u1", "HIGH", "gzip: arbitrary-file-write vulnerability"),
+    ],
+  },
+  "registry.corp.example.com/shop/frontend:1.4.0": { os: "alpine 3.20.3", size: "38MB", user: "101", digest: "sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35", vulns: [] },
+  "registry.corp.example.com/shop/api:3.2.1": { os: "debian 12.8", size: "74MB", user: "10001", digest: "sha256:7a9c1e3b5d7f9a2c4e6b8d0f2a4c6e8b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a26", vulns: [] },
   "bitnami/redis:7.4": { os: "debian 12.8", size: "112MB", user: "1001", digest: "sha256:1c3a5e7f9b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f41", vulns: [] },
 };
 
@@ -130,7 +175,26 @@ export function normalizeImage(ref: string): string {
 }
 
 export function lookupImage(ref: string): ImageInfo | undefined {
-  return IMAGE_DB[normalizeImage(ref)];
+  const r = normalizeImage(ref);
+  if (!r.includes("@")) return IMAGE_DB[r];
+  const [name, digest] = r.split("@");
+  const tag = name.match(/:([^/:]+)$/)?.[1];
+  const repo = tag ? name.slice(0, -tag.length - 1) : name;
+  return Object.entries(IMAGE_DB).find(([k, v]) => k.slice(0, k.lastIndexOf(":")) === repo && v.digest === digest && (!tag || k.endsWith(`:${tag}`)))?.[1];
+}
+
+/** Fully qualified repository name, as containerd reports it (docker.io/library/nginx). */
+export function imageRepository(ref: string): string {
+  const n = normalizeImage(ref).split("@")[0];
+  const repo = n.replace(/:[^/:]+$/, "");
+  if (imageRegistry(repo) !== "docker.io" || repo.startsWith("docker.io/")) return repo;
+  return repo.includes("/") ? `docker.io/${repo}` : `docker.io/library/${repo}`;
+}
+
+/** `repo@sha256:...` for a known image, as in a pod's imageID or trivy's RepoDigests. */
+export function imageRepoDigest(ref: string): string | undefined {
+  const info = lookupImage(ref);
+  return info ? `${imageRepository(ref)}@${info.digest}` : undefined;
 }
 
 /** Registries that refuse anonymous pulls, with the only credentials they accept. */
@@ -141,4 +205,41 @@ export const PRIVATE_REGISTRIES: Record<string, { username: string; password: st
 export function imageRegistry(ref: string): string {
   const first = ref.split("/")[0];
   return ref.includes("/") && (first.includes(".") || first.includes(":") || first === "localhost") ? first : "docker.io";
+}
+
+const BASE_PACKAGES: Record<string, [string, string][]> = {
+  "debian 12": [["base-files", "12.4+deb12u8"], ["bash", "5.2.15-2+b7"], ["coreutils", "9.1-1"], ["libc6", "2.36-9+deb12u9"], ["libssl3", "3.0.15-1~deb12u1"], ["openssl", "3.0.15-1~deb12u1"], ["zlib1g", "1:1.2.13.dfsg-1"], ["libexpat1", "2.5.0-1+deb12u1"], ["apt", "2.6.1"], ["tzdata", "2024b-0+deb12u1"], ["ca-certificates", "20230311"]],
+  "debian 11": [["base-files", "11.1+deb11u7"], ["bash", "5.1-2+deb11u1"], ["coreutils", "8.32-4+b1"], ["libc6", "2.31-13+deb11u6"], ["libssl1.1", "1.1.1n-0+deb11u5"], ["openssl", "1.1.1n-0+deb11u5"], ["zlib1g", "1:1.2.11.dfsg-2+deb11u2"], ["curl", "7.74.0-1.3+deb11u10"], ["apt", "2.2.4"], ["tar", "1.34+dfsg-1+deb11u1"], ["gzip", "1.10-4+deb11u1"]],
+  "debian 10": [["base-files", "10.3+deb10u8"], ["bash", "5.0-4"], ["coreutils", "8.30-3"], ["libc6", "2.28-10"], ["libc-bin", "2.28-10"], ["libssl1.1", "1.1.1d-0+deb10u5"], ["openssl", "1.1.1d-0+deb10u5"], ["zlib1g", "1:1.2.11.dfsg-1"], ["libp11-kit0", "0.23.15-2"], ["apt", "1.8.2.2"]],
+  "debian 9": [["base-files", "9.9+deb9u9"], ["bash", "4.4-5"], ["libc6", "2.24-11+deb9u4"], ["libssl1.1", "1.1.0j-1~deb9u1"], ["zlib1g", "1:1.2.8.dfsg-5"], ["apt", "1.4.9"]],
+  "alpine 3.20": [["alpine-baselayout", "3.6.5-r0"], ["busybox", "1.36.1-r29"], ["musl", "1.2.5-r0"], ["libcrypto3", "3.3.2-r0"], ["libssl3", "3.3.2-r0"], ["zlib", "1.3.1-r1"], ["apk-tools", "2.14.4-r0"], ["ca-certificates-bundle", "20240705-r0"]],
+  "alpine 3.12": [["alpine-baselayout", "3.2.0-r7"], ["busybox", "1.31.1-r19"], ["musl", "1.1.24-r9"], ["libcrypto1.1", "1.1.1g-r0"], ["libssl1.1", "1.1.1g-r0"], ["zlib", "1.2.11-r3"], ["apk-tools", "2.10.5-r1"]],
+  distroless: [["base-files", "12.4+deb12u8"], ["netbase", "6.4"], ["tzdata", "2024b-0+deb12u1"]],
+  busybox: [],
+};
+
+export interface ImagePackage {
+  name: string;
+  version: string;
+  purl: string;
+}
+
+/** The packages an SBOM lists for an image: its OS packages, the vulnerable versions and the application itself. */
+export function imagePackages(ref: string): ImagePackage[] {
+  const info = lookupImage(ref);
+  if (!info) return [];
+  const [family, ver = ""] = info.os.split(" ");
+  const key = family === "debian" ? `debian ${ver.split(".")[0]}` : family === "alpine" ? `alpine ${ver.split(".").slice(0, 2).join(".")}` : family;
+  const pkgs = new Map<string, string>(BASE_PACKAGES[key] ?? []);
+  for (const vuln of info.vulns) if (!vuln.pkg.includes("/")) pkgs.set(vuln.pkg, vuln.installed);
+  const n = normalizeImage(ref).split("@")[0];
+  const app = n.replace(/:[^/:]+$/, "").split("/").pop()!.replace(/^nginx-unprivileged$/, "nginx");
+  const tag = n.match(/:([^/:]+)$/)?.[1] ?? "latest";
+  if (family === "busybox") pkgs.set("busybox", tag);
+  const type = family === "alpine" ? "apk" : family === "busybox" ? "generic" : "deb";
+  const distro = family === "alpine" ? `alpine-${ver}` : `debian-${ver}`;
+  const out = [...pkgs.entries()].map(([name, version]) => ({ name, version, purl: `pkg:${type}/${family === "alpine" ? "alpine" : "debian"}/${name}@${encodeURIComponent(version)}?${type === "generic" ? "" : `arch=amd64&distro=${distro}`}`.replace(/\?$/, "") }));
+  for (const vuln of info.vulns.filter((x) => x.pkg.includes("/"))) out.push({ name: vuln.pkg, version: vuln.installed, purl: `pkg:golang/${vuln.pkg}@${vuln.installed}` });
+  if (!pkgs.has(app) && /^\d/.test(tag) && !["alpine", "busybox", "static-debian12"].includes(app)) out.push({ name: app, version: tag.replace(/-.*$/, ""), purl: `pkg:generic/${app}@${tag.replace(/-.*$/, "")}` });
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }

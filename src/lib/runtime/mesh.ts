@@ -84,3 +84,111 @@ export function mtlsRejects(c: MeshCluster, src: K8sObject | undefined, dst: K8s
   if (hasSidecar(src)) return false;
   return inboundMtls(c, dst, port) === "STRICT";
 }
+
+// ---------------------------------------------------------------------------
+// AuthorizationPolicy
+// ---------------------------------------------------------------------------
+
+interface ApSource {
+  principals?: string[];
+  notPrincipals?: string[];
+  namespaces?: string[];
+  notNamespaces?: string[];
+}
+interface ApOperation {
+  ports?: string[];
+  notPorts?: string[];
+  methods?: string[];
+  notMethods?: string[];
+  paths?: string[];
+  notPaths?: string[];
+}
+interface ApRule {
+  from?: { source?: ApSource }[];
+  to?: { operation?: ApOperation }[];
+}
+
+export interface HttpRequest {
+  method: string;
+  path: string;
+  port: number;
+}
+
+/** Problems the istiod validation webhook reports for an AuthorizationPolicy. */
+export function validateAuthorizationPolicy(o: K8sObject): string | undefined {
+  const spec = (o.spec ?? {}) as Spec;
+  const action = (spec.action as string | undefined) ?? "ALLOW";
+  if (!["ALLOW", "DENY", "AUDIT", "CUSTOM"].includes(action)) return `unknown action "${action}"`;
+  if (action === "DENY" && !(spec.rules as unknown[] | undefined)?.length) return "DENY action requires at least one rule";
+  for (const [i, r] of (((spec.rules as ApRule[] | undefined) ?? []).entries())) {
+    for (const t of r.to ?? []) {
+      for (const p of [...(t.operation?.ports ?? []), ...(t.operation?.notPorts ?? [])]) {
+        if (!/^\d+$/.test(String(p)) || Number(p) > 65535) return `rules[${i}]: invalid port "${p}"`;
+      }
+      for (const p of [...(t.operation?.paths ?? []), ...(t.operation?.notPaths ?? [])]) {
+        if (!String(p).startsWith("/") && !String(p).startsWith("*")) return `rules[${i}]: invalid path "${p}": must start with "/" or "*"`;
+      }
+    }
+    for (const f of r.from ?? []) {
+      for (const p of [...(f.source?.principals ?? []), ...(f.source?.notPrincipals ?? [])]) {
+        if (String(p).startsWith("spiffe://")) return `rules[${i}]: principal "${p}" must not include the "spiffe://" prefix`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Istio string matching: exact, prefix `abc*`, suffix `*abc`, or `*` for any non-empty value. */
+function strMatch(pattern: string, value: string | undefined): boolean {
+  if (value === undefined || value === "") return false;
+  if (pattern === "*") return true;
+  if (pattern.endsWith("*")) return value.startsWith(pattern.slice(0, -1));
+  if (pattern.startsWith("*")) return value.endsWith(pattern.slice(1));
+  return pattern === value;
+}
+
+function fieldOk(values: string[] | undefined, not: string[] | undefined, actual: string | undefined): boolean {
+  if (values && !values.some((v) => strMatch(String(v), actual))) return false;
+  if (not && not.some((v) => strMatch(String(v), actual))) return false;
+  return true;
+}
+
+/** The SPIFFE identity a source presents: only with a sidecar (mTLS). */
+export function principalOf(pod: K8sObject | undefined): string | undefined {
+  if (!pod || !hasSidecar(pod)) return undefined;
+  const sa = ((pod.spec as Spec | undefined)?.serviceAccountName as string | undefined) ?? "default";
+  return `cluster.local/ns/${pod.metadata.namespace ?? "default"}/sa/${sa}`;
+}
+
+function ruleMatches(rule: ApRule, src: K8sObject | undefined, dst: K8sObject, req: HttpRequest, mtls: boolean): boolean {
+  const principal = mtls ? principalOf(src) : undefined;
+  const srcNs = principal ? src?.metadata.namespace : undefined;
+  const fromOk = !rule.from?.length || rule.from.some((f) => {
+    const s = f.source ?? {};
+    return fieldOk(s.principals, s.notPrincipals, principal) && fieldOk(s.namespaces, s.notNamespaces, srcNs);
+  });
+  if (!fromOk) return false;
+  return !rule.to?.length || rule.to.some((t) => {
+    const o = t.operation ?? {};
+    return fieldOk(o.ports, o.notPorts, String(req.port)) && fieldOk(o.methods, o.notMethods, req.method) && fieldOk(o.paths, o.notPaths, req.path);
+  });
+}
+
+/** Whether the destination sidecar rejects an HTTP request with 403 "RBAC: access denied". */
+export function authorizationDenies(c: MeshCluster, src: K8sObject | undefined, dst: K8sObject | undefined, req: HttpRequest): boolean {
+  if (!dst || !hasSidecar(dst) || !meshInstalled(c)) return false;
+  const ns = dst.metadata.namespace ?? "default";
+  const applies = (p: K8sObject) => {
+    const sel = (p.spec as Spec | undefined)?.selector as LabelSelector | undefined;
+    return !sel || matchesSelector(dst.metadata.labels, sel);
+  };
+  const policies = [...c.list("AuthorizationPolicy", ns), ...(ns === ISTIO_NAMESPACE ? [] : c.list("AuthorizationPolicy", ISTIO_NAMESPACE))].filter(applies);
+  if (!policies.length) return false;
+  const mtls = hasSidecar(src);
+  const rulesOf = (p: K8sObject) => ((p.spec as Spec | undefined)?.rules as ApRule[] | undefined) ?? [];
+  const actionOf = (p: K8sObject) => ((p.spec as Spec | undefined)?.action as string | undefined) ?? "ALLOW";
+  if (policies.filter((p) => actionOf(p) === "DENY").some((p) => rulesOf(p).some((r) => ruleMatches(r, src, dst, req, mtls)))) return true;
+  const allows = policies.filter((p) => actionOf(p) === "ALLOW");
+  if (!allows.length) return false;
+  return !allows.some((p) => rulesOf(p).some((r) => ruleMatches(r, src, dst, req, mtls)));
+}

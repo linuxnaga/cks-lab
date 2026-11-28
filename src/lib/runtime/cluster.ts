@@ -5,12 +5,13 @@
 import YAML from "yaml";
 import { type K8sObject, KINDS, clone, deepEqual, kindInfo, matchesSelector, shortHash, isValidCidr, type LabelSelector } from "./k8s";
 import { NODE_IP, WORKER_IP } from "./control-plane";
-import { toBase64 } from "./crypto";
+import { sha256, toBase64 } from "./crypto";
 import { SAFE_POD_SYSCTLS, sysctlAllowed } from "./host";
 import { parseSeccompProfile, seccompAction } from "./seccomp";
-import { imageRegistry, imageUser, PRIVATE_REGISTRIES } from "./images";
+import { imageRegistry, imageRepoDigest, imageUser, lookupImage, PRIVATE_REGISTRIES } from "./images";
 import { fromBase64 } from "./crypto";
-import { injectSidecar, meshInstalled, wantsSidecar } from "./mesh";
+import { injectSidecar, meshInstalled, wantsSidecar, validateAuthorizationPolicy } from "./mesh";
+import { AdmissionDenied, applyLimitRanges, checkCountQuota, checkLimitRanges, checkQuota, formatQuantity, quotaUsage, runAdmissionPolicies, validateBinding, validatePolicy } from "./admission";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
   return obj?.[key] === true || obj?.[key] === "true";
@@ -33,6 +34,34 @@ export class ApiError extends Error {
   }
 }
 
+/** The ImagePolicyWebhook backend the API server calls for every new pod. */
+export interface ImagePolicy {
+  server: string;
+  defaultAllow: boolean;
+  reachable: boolean;
+}
+
+/** Image policy servers that answer in the lab network. */
+export const IMAGE_POLICY_BACKENDS = ["https://image-bouncer-webhook:30080/image_policy"];
+
+/** The bouncer's verdict: images need an explicit tag other than latest. */
+export function imagePolicyDenial(c: { get?: unknown }, pod: K8sObject, policy: ImagePolicy | undefined): string | undefined {
+  if (!policy) return undefined;
+  const name = pod.metadata.name;
+  if (!policy.reachable) {
+    if (policy.defaultAllow) return undefined;
+    const host = policy.server.replace(/^https?:\/\//, "").split(/[/:]/)[0];
+    return `pods "${name}" is forbidden: Post "${policy.server}?timeout=30s": dial tcp: lookup ${host} on 127.0.0.53:53: no such host`;
+  }
+  const images = [...(((pod.spec as Spec | undefined)?.containers as Spec[] | undefined) ?? []), ...(((pod.spec as Spec | undefined)?.initContainers as Spec[] | undefined) ?? [])].map((x) => String(x.image ?? ""));
+  const untagged = images.filter((i) => {
+    const last = i.split("/").pop() ?? "";
+    return !i.includes("@") && (!last.includes(":") || last.endsWith(":latest"));
+  });
+  if (untagged.length) return `pods "${name}" is forbidden: image policy webhook backend denied one or more images: Images using latest tag are not allowed`;
+  return undefined;
+}
+
 export interface ClusterEnv {
   now(): number;
   apparmorLoaded(profile: string): boolean;
@@ -43,6 +72,7 @@ export interface ClusterEnv {
   encryptionProvider?(): string;
   /** Cluster-wide Pod Security defaults and exemptions from the API server's AdmissionConfiguration. */
   podSecurityDefaults?(): PodSecurityDefaults | undefined;
+  imagePolicy?(): ImagePolicy | undefined;
   /** containerd configuration as the running containerd loaded it. */
   containerdConfig?(): string;
 }
@@ -328,6 +358,22 @@ export class Cluster {
         if (spec.portLevelMtls && !spec.selector) throw new ApiError(`admission webhook "validation.istio.io" denied the request: configuration is invalid: portLevelMtls requires selector`, 400);
         break;
       }
+      case "AuthorizationPolicy": {
+        if (!meshInstalled(this)) throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "AuthorizationPolicy" in version "security.istio.io/v1"\nensure CRDs are installed first`, 404);
+        const problem = validateAuthorizationPolicy(o);
+        if (problem) throw new ApiError(`admission webhook "validation.istio.io" denied the request: configuration is invalid: ${problem}`, 400);
+        break;
+      }
+      case "ValidatingAdmissionPolicy":
+      case "ValidatingAdmissionPolicyBinding":
+        try {
+          if (o.kind === "ValidatingAdmissionPolicy") validatePolicy(o);
+          else validateBinding(o);
+        } catch (e) {
+          if (e instanceof AdmissionDenied) throw new ApiError(e.message, e.code);
+          throw e;
+        }
+        break;
     }
   }
 
@@ -424,6 +470,8 @@ export class Cluster {
     }
     const rc = spec.runtimeClassName as string | undefined;
     if (rc && !this.get("RuntimeClass", rc)) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: pod rejected: RuntimeClass "${rc}" not found`, 403);
+    const denied = imagePolicyDenial(this, pod, this.env.imagePolicy?.());
+    if (denied) throw new ApiError(denied, 403);
     const sa = (spec.serviceAccountName as string | undefined) ?? "default";
     if (sa !== "default" && !this.get("ServiceAccount", sa, ns)) throw new ApiError(`pods "${pod.metadata.name}" is forbidden: error looking up service account ${ns}/${sa}: serviceaccount "${sa}" not found`, 403);
   }
@@ -444,6 +492,7 @@ export class Cluster {
     if (existing && mode === "create") throw new ApiError(`${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${o.metadata.name}" already exists`, 409);
     if (!existing && mode === "replace") throw new ApiError(`${info.plural} "${o.metadata.name}" not found`, 404);
     if (o.kind === "Pod" && !existing && wantsSidecar(this, o.metadata.namespace!, o.metadata)) injectSidecar((o.spec ??= {}) as Spec);
+    if (o.kind === "Pod" && !existing) applyLimitRanges(this, o.metadata.namespace!, (o.spec ??= {}) as Spec);
     if (o.kind === "Pod") {
       if (existing && mode !== "replace") {
         const strip = (p: K8sObject) => {
@@ -459,6 +508,18 @@ export class Cluster {
         }
       }
       this.admitPod(o, warnings);
+    }
+    try {
+      const policy = runAdmissionPolicies(this, o, existing, existing ? "UPDATE" : "CREATE");
+      warnings.push(...policy.warnings);
+      if (!existing && o.kind === "Pod") {
+        checkLimitRanges(this, o);
+        checkQuota(this, o);
+      }
+      if (!existing) checkCountQuota(this, o);
+    } catch (e) {
+      if (e instanceof AdmissionDenied) throw new ApiError(e.message, e.code);
+      throw e;
     }
     if (o.kind === "Namespace") warnings.push(...this.namespaceLabelWarnings(o, existing));
     if (o.kind === "Deployment" || o.kind === "DaemonSet" || o.kind === "StatefulSet") {
@@ -578,6 +639,11 @@ export class Cluster {
       for (const w of this.list(kind, null)) this.reconcileWorkload(w);
     }
     for (const pod of this.list("Pod", null)) this.reconcilePod(pod);
+    for (const q of this.list("ResourceQuota", null)) {
+      const hard = (((q.spec as Spec | undefined)?.hard ?? {}) as Record<string, string>);
+      const used = quotaUsage(this, q);
+      (q as Record<string, unknown>).status = { hard: { ...hard }, used: Object.fromEntries(Object.entries(used).map(([k, v]) => [k, formatQuantity(v, hard[k], k)])) };
+    }
   }
 
   private reconcileWorkload(w: K8sObject) {
@@ -619,6 +685,19 @@ export class Cluster {
       };
       if (!Object.keys(pod.metadata.annotations ?? {}).length) delete pod.metadata.annotations;
       if (wantsSidecar(this, ns, pod.metadata)) injectSidecar(pod.spec as Spec);
+      applyLimitRanges(this, ns, pod.spec as Spec);
+      try {
+        const ipw = imagePolicyDenial(this, pod, this.env.imagePolicy?.());
+        if (ipw) throw new AdmissionDenied(ipw);
+        runAdmissionPolicies(this, pod, undefined, "CREATE", `system:serviceaccount:kube-system:${w.kind === "DaemonSet" ? "daemon-set" : w.kind === "StatefulSet" ? "statefulset" : "replicaset"}-controller`);
+        checkLimitRanges(this, pod);
+        checkQuota(this, pod);
+      } catch (e) {
+        if (!(e instanceof AdmissionDenied)) throw e;
+        const message = `Error creating: ${e.message}`;
+        if (!this.eventsFor(w).some((ev) => ev.reason === "FailedCreate" && ev.message === message)) this.event(w, "Warning", "FailedCreate", message);
+        break;
+      }
       if (w.kind === "DaemonSet") (pod.spec as Spec).nodeName = i === 0 ? "controlplane" : "node01";
       this.normalize(pod);
       this.state.objects.push(pod);
@@ -720,6 +799,10 @@ export class Cluster {
           problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Failed to pull image "${c.image}": failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${why}` });
         }
       }
+      if (c.image && c.image.includes("@sha256:") && !lookupImage(c.image)) {
+        const digest = c.image.split("@")[1];
+        problems.push({ phase: "Pending", reason: "ErrImagePull", message: `Failed to pull image "${c.image}": rpc error: code = NotFound desc = failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${c.image}: not found${/^sha256:[0-9a-f]{64}$/.test(digest) ? "" : ` (invalid digest "${digest}")`}` });
+      }
       if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
         problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}"` });
       }
@@ -751,6 +834,7 @@ export class Cluster {
       restartCount: p?.reason === "CrashLoopBackOff" ? 4 : 0,
       state: p ? { waiting: { reason: p.reason, message: p.message } } : { running: { startedAt: pod.metadata.creationTimestamp } },
       containerID: `containerd://${shortHash(pod.metadata.name + c.name, 12)}${shortHash(c.name, 12)}`,
+      ...(p ? {} : { imageID: imageRepoDigest(c.image ?? "") ?? `${String(c.image).split("@")[0]}@sha256:${sha256(`image:${c.image}`)}` }),
     }));
     const prev = status.phase as string | undefined;
     status.phase = p ? p.phase : "Running";

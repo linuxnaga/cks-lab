@@ -7,6 +7,7 @@ import { decodePem, encodePem, formatSubject, makeCert, makeKey, modulusFor, sha
 import { shortHash } from "../k8s";
 import { evaluate, loadRuleset } from "../falco";
 import { parseApparmorProfile } from "../apparmor";
+import { dockerfileMisconfigs, imageSbom, isDockerfile, sbomImage, secretFindings } from "./supply-chain";
 
 export { parseApparmorProfile };
 
@@ -71,7 +72,7 @@ export const trivy: Command = (ctx) => {
   const exitCode = Number(a.flags["exit-code"] ?? 0);
   const outFile = (a.flags.o ?? a.flags.output) as string | undefined;
   const quiet = !!(a.flags.q || a.flags.quiet);
-  const banner = quiet ? "" : `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t[vuln] Vulnerability scanning is enabled\n`;
+  const banner = quiet ? "" : `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t${mode === "config" || mode === "conf" ? "[misconfig] Misconfiguration scanning is enabled" : "[vuln] Vulnerability scanning is enabled"}\n`;
   const write = (text: string, code = 0) => {
     if (outFile) {
       ctx.rt.vfs.write(abs(ctx, outFile), text.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -79,10 +80,8 @@ export const trivy: Command = (ctx) => {
     }
     return { stdout: text, stderr: banner, code };
   };
-  if (mode === "image" || mode === "i") {
-    const ref = a.positional[0] ?? (a.flags.input as string | undefined);
-    if (!ref) return fail("FATAL\tFatal error\timage name is required");
-    const info = lookupImage(ref);
+  const scanImage = (ref: string, targetName?: string) => {
+    const info = lookupImage(ref)!;
     if (!info) return fail(`${C.red("FATAL")}\tFatal error\tinit error: unable to initialize a scanner: unable to find the specified image "${ref}" in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n\t* remote error: GET https://index.docker.io/v2/${normalizeImage(ref).split(":")[0]}/manifests/${normalizeImage(ref).split(":")[1]}: MANIFEST_UNKNOWN: manifest unknown`);
     let vulns = info.vulns.filter((v) => sevs.includes(v.severity));
     if (a.flags["ignore-unfixed"]) vulns = vulns.filter((v) => v.fixed);
@@ -91,30 +90,72 @@ export const trivy: Command = (ctx) => {
     if (format === "json") {
       return write(JSON.stringify({ SchemaVersion: 2, ArtifactName: ref, ArtifactType: "container_image", Metadata: { OS: { Family: info.os.split(" ")[0], Name: info.os.split(" ")[1] ?? "" }, RepoDigests: [`${normalizeImage(ref).split(":")[0]}@${info.digest}`] }, Results: [{ Target: `${ref} (${info.os})`, Class: "os-pkgs", Vulnerabilities: vulns.map((v) => ({ VulnerabilityID: v.id, PkgName: v.pkg, InstalledVersion: v.installed, FixedVersion: v.fixed, Severity: v.severity, Title: v.title })) }] }, null, 2) + "\n", code);
     }
-    const target = `${ref} (${info.os})`;
+    const target = `${targetName ?? ref} (${info.os})`;
     let text = `\n${target}\n${"=".repeat(target.length)}\nTotal: ${vulns.length} (${sevs.filter((s) => SEV_ORDER.includes(s)).sort((x, y) => SEV_ORDER.indexOf(x) - SEV_ORDER.indexOf(y)).map((s) => `${s}: ${counts[s]}`).join(", ")})\n\n`;
     if (vulns.length) {
       const sorted = [...vulns].sort((x, y) => x.pkg.localeCompare(y.pkg) || SEV_ORDER.indexOf(y.severity) - SEV_ORDER.indexOf(x.severity));
       text += boxTable(["Library", "Vulnerability", "Severity", "Status", "Installed Version", "Fixed Version", "Title"], sorted.map((v) => [v.pkg, v.id, v.severity, v.fixed ? "fixed" : "affected", v.installed, v.fixed, v.title.length > 50 ? v.title.slice(0, 47) + "..." : v.title]));
     }
     return write(text, code);
+  };
+  if (mode === "image" || mode === "i") {
+    const ref = a.positional[0] ?? (a.flags.input as string | undefined);
+    if (!ref) return fail("FATAL\tFatal error\timage name is required");
+    const info = lookupImage(ref);
+    if (!info) return fail(`${C.red("FATAL")}\tFatal error\tinit error: unable to initialize a scanner: unable to find the specified image "${ref}" in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n\t* remote error: GET https://index.docker.io/v2/${normalizeImage(ref).split(":")[0]}/manifests/${normalizeImage(ref).split(":")[1]}: MANIFEST_UNKNOWN: manifest unknown`);
+    if (["spdx-json", "spdx", "cyclonedx"].includes(format)) {
+      const sbom = imageSbom(ref, format)!;
+      const note = quiet ? "" : `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t"--format ${format}" disables security scanning. Specify "--scanners vuln" explicitly if you want to include vulnerabilities in the "${format}" report.\n`;
+      if (outFile) {
+        ctx.rt.vfs.write(abs(ctx, outFile), sbom);
+        return { stdout: "", stderr: note, code: 0 };
+      }
+      return { stdout: sbom, stderr: note, code: 0 };
+    }
+    return scanImage(ref);
+  }
+  if (mode === "sbom") {
+    const file = a.positional[0];
+    if (!file) return fail("FATAL\tFatal error\tSBOM file path is required");
+    const p = abs(ctx, file);
+    if (!ctx.rt.vfs.isFile(p)) return fail(`FATAL\tFatal error\tstat ${file}: no such file or directory`);
+    const { ref } = sbomImage(ctx.rt.vfs.read(p));
+    if (!ref || !lookupImage(ref)) return fail(`FATAL\tFatal error\tscan error: scan failed: failed analysis: SBOM decode error: failed to detect SBOM format`);
+    return scanImage(ref, file);
   }
   if (mode === "config" || mode === "conf" || mode === "fs" || mode === "filesystem") {
     const target = a.positional[0];
     if (!target) return fail("FATAL\tFatal error\ttarget is required");
     const p = abs(ctx, target);
     if (!ctx.rt.vfs.exists(p)) return fail(`FATAL\tFatal error\tstat ${target}: no such file or directory`);
-    const files = ctx.rt.vfs.isDir(p) ? ctx.rt.vfs.walk(p).filter((f) => /\.ya?ml$/.test(f)) : [p];
+    const scanners = String(a.flags.scanners ?? (mode === "config" || mode === "conf" ? "misconfig" : "vuln,secret")).split(",");
+    const all = ctx.rt.vfs.isDir(p) ? ctx.rt.vfs.walk(p) : [p];
+    if (scanners.includes("secret")) {
+      let text = "";
+      let total = 0;
+      for (const f of all) {
+        const found = secretFindings(ctx.rt.vfs.read(f)).filter((x) => sevs.includes(x.severity));
+        if (!found.length) continue;
+        total += found.length;
+        const rel = f.replace(ctx.rt.state.cwd + "/", "");
+        text += `\n${rel} (secrets)\n${"=".repeat(rel.length + 10)}\nTotal: ${found.length} (${SEV_ORDER.filter((x) => sevs.includes(x)).map((x) => `${x}: ${found.filter((y) => y.severity === x).length}`).join(", ")})\n\n`;
+        for (const x of found) text += `${x.severity}: ${x.title} (${x.id})\n${"═".repeat(60)}\n${x.title}\n${"─".repeat(60)}\n ${rel}:${x.line}\n${"─".repeat(60)}\n ${x.line} [ ${x.match}\n${"─".repeat(60)}\n\n`;
+      }
+      if (!scanners.includes("misconfig")) return write(text || "\n", total && exitCode ? exitCode : 0);
+    }
+    const files = all.filter((f) => /\.ya?ml$/.test(f) || isDockerfile(f));
     let text = "";
     let total = 0;
     for (const f of files) {
-      let mc = manifestMisconfigs(ctx.rt.vfs.read(f)).filter((m) => sevs.includes(m.severity));
+      const docker = isDockerfile(f);
+      let mc = (docker ? dockerfileMisconfigs(ctx.rt.vfs.read(f)) : manifestMisconfigs(ctx.rt.vfs.read(f))).filter((m) => sevs.includes(m.severity));
       if (!mc.length) continue;
       total += mc.length;
       const rel = f.replace(ctx.rt.state.cwd + "/", "");
-      text += `\n${rel} (kubernetes)\n${"=".repeat(rel.length + 13)}\nTests: ${mc.length + 10} (SUCCESSES: 10, FAILURES: ${mc.length})\nFailures: ${mc.length} (${SEV_ORDER.map((s) => `${s}: ${mc.filter((m) => m.severity === s).length}`).join(", ")})\n\n`;
+      text += `\n${rel} (${docker ? "dockerfile" : "kubernetes"})\n${"=".repeat(rel.length + (docker ? 13 : 13))}\nTests: ${mc.length + 10} (SUCCESSES: 10, FAILURES: ${mc.length})\nFailures: ${mc.length} (${SEV_ORDER.map((s) => `${s}: ${mc.filter((m) => m.severity === s).length}`).join(", ")})\n\n`;
       mc = mc.sort((x, y) => SEV_ORDER.indexOf(y.severity) - SEV_ORDER.indexOf(x.severity));
-      for (const m of mc) text += `${m.severity}: ${m.title}\n${"═".repeat(60)}\nSee https://avd.aquasec.com/misconfig/${m.id.toLowerCase()}\n\n`;
+      const avd = (id: string) => id.replace(/^([A-Z]+)(\d+)$/, (_, p: string, n: string) => `AVD-${p}-${n.padStart(4, "0")}`);
+      for (const m of mc) text += `${avd(m.id)} (${m.severity}): ${m.title}\n${"═".repeat(60)}\nSee https://avd.aquasec.com/misconfig/${m.id.toLowerCase()}\n${"─".repeat(60)}\n ${rel}\n${"─".repeat(60)}\n\n`;
     }
     return write(text || "\n", total && exitCode ? exitCode : 0);
   }

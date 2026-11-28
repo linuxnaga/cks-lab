@@ -9,7 +9,7 @@
 import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs, type VfsState, normalizePath } from "./vfs";
-import { Cluster, type ClusterState, type PodSecurityDefaults } from "./cluster";
+import { Cluster, IMAGE_POLICY_BACKENDS, type ClusterState, type ImagePolicy, type PodSecurityDefaults } from "./cluster";
 import { BASE_APPARMOR_PROFILES, binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
 import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, KUBELET_KERNEL_DEFAULTS, normalizeSysctlValue, type UfwState } from "./host";
 import { effectiveSshd, readSshdConfig } from "./sshd";
@@ -104,6 +104,7 @@ export class MockRuntime {
         encryptionProvider: () => this.encryptionProvider(),
         kubeletConfig: () => this.state.kubeletLoaded,
         podSecurityDefaults: () => this.podSecurityDefaults(),
+        imagePolicy: () => this.imagePolicy(),
         containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
       },
       state.cluster,
@@ -309,6 +310,10 @@ export class MockRuntime {
           if (!["apiserver.config.k8s.io/v1", "apiserver.k8s.io/v1alpha1"].includes(String(doc.apiVersion))) return `Error: failed to read plugin config: no kind "AdmissionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
           const err = this.readPodSecurityConfig(hostFile).error;
           if (err) return err;
+          if ((this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").includes("ImagePolicyWebhook")) {
+            const ipw = this.readImagePolicyConfig(hostFile);
+            if (ipw.error) return ipw.error;
+          }
         }
         if (flag === "encryption-provider-config" && doc.apiVersion !== "apiserver.config.k8s.io/v1") return `Error: error while parsing file: no kind "EncryptionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
       } catch (e) {
@@ -443,6 +448,74 @@ export class MockRuntime {
     if (!path || !this.vfs.isFile(path)) return undefined;
     const res = this.readPodSecurityConfig(path);
     return res.error ? undefined : res.defaults;
+  }
+
+  /** Maps a path inside the kube-apiserver container to the node through its hostPath mounts. */
+  apiServerHostPath(containerPath: string): string | undefined {
+    const path = MANIFEST_PATH["kube-apiserver"];
+    if (!this.vfs.isFile(path)) return undefined;
+    const parsed = parseStaticPod(this.vfs.read(path));
+    const mount = [...parsed.mounts].sort((a, b) => b.mountPath.length - a.mountPath.length).find((m) => containerPath === m.mountPath || containerPath.startsWith(m.mountPath.replace(/\/$/, "") + "/"));
+    const vol = mount && parsed.volumes.find((v) => v.name === mount.name);
+    if (!mount || !vol?.hostPath) return undefined;
+    return normalizePath(vol.hostPath.path + containerPath.slice(mount.mountPath.replace(/\/$/, "").length));
+  }
+
+  /** ImagePolicyWebhook settings from the AdmissionConfiguration (`hostFile` is on the node). */
+  readImagePolicyConfig(hostFile: string): { policy?: ImagePolicy; error?: string } {
+    const fail = (msg: string) => ({ error: `Error: failed to initialize admission: couldn't init admission plugin "ImagePolicyWebhook": ${msg}` });
+    let doc: Record<string, unknown> | null;
+    try {
+      doc = YAML.parse(this.vfs.read(hostFile)) as Record<string, unknown> | null;
+    } catch (e) {
+      return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+    }
+    const plugin = ((doc?.plugins as Record<string, unknown>[] | undefined) ?? []).find((p) => p?.name === "ImagePolicyWebhook");
+    if (!plugin) return fail("no config specified");
+    let cfg = plugin.configuration as Record<string, unknown> | undefined;
+    if (!cfg && typeof plugin.path === "string") {
+      const p = plugin.path.startsWith("/") ? (this.apiServerHostPath(plugin.path) ?? "") : normalizePath(hostFile.slice(0, hostFile.lastIndexOf("/") + 1) + plugin.path);
+      if (!p || !this.vfs.isFile(p)) return fail(`open ${plugin.path}: no such file or directory`);
+      try {
+        cfg = YAML.parse(this.vfs.read(p)) as Record<string, unknown>;
+      } catch (e) {
+        return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+      }
+    }
+    const ip = cfg?.imagePolicy as Record<string, unknown> | undefined;
+    if (!ip) return fail("no config specified");
+    const kc = ip.kubeConfigFile;
+    if (typeof kc !== "string" || !kc) return fail("invalid configuration: kubeConfigFile is required");
+    const kcHost = this.apiServerHostPath(kc);
+    if (!kcHost || !this.vfs.isFile(kcHost)) return fail(`stat ${kc}: no such file or directory`);
+    for (const key of ["allowTTL", "denyTTL", "retryBackoff"]) {
+      if (ip[key] !== undefined && (typeof ip[key] !== "number" || (ip[key] as number) < 0)) return fail(`invalid configuration: ${key} must be a non-negative number`);
+    }
+    let server = "";
+    try {
+      const k = YAML.parse(this.vfs.read(kcHost)) as { clusters?: { cluster?: { server?: string; "certificate-authority"?: string } }[] };
+      const cluster = k?.clusters?.[0]?.cluster;
+      server = String(cluster?.server ?? "");
+      const ca = cluster?.["certificate-authority"];
+      if (ca) {
+        const caHost = this.apiServerHostPath(ca.startsWith("/") ? ca : normalizePath(kc.slice(0, kc.lastIndexOf("/") + 1) + ca));
+        if (!caHost || !this.vfs.isFile(caHost)) return fail(`invalid configuration: unable to read certificate-authority ${ca} for image-checker due to open ${ca}: no such file or directory`);
+      }
+    } catch (e) {
+      return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+    }
+    if (!server) return fail("invalid configuration: no server found for cluster");
+    return { policy: { server, defaultAllow: ip.defaultAllow === true, reachable: IMAGE_POLICY_BACKENDS.includes(server.replace(/\/$/, "")) } };
+  }
+
+  /** Active ImagePolicyWebhook settings, when the plugin is enabled and configured. */
+  imagePolicy(): ImagePolicy | undefined {
+    const flags = this.apiServerFlags();
+    if (!(flags.get("enable-admission-plugins") ?? "").split(",").includes("ImagePolicyWebhook")) return undefined;
+    const cfg = flags.get("admission-control-config-file");
+    const host = cfg && this.apiServerHostPath(cfg);
+    if (!host || !this.vfs.isFile(host)) return undefined;
+    return this.readImagePolicyConfig(host).policy;
   }
 
   readPodSecurityConfig(path: string): { defaults?: PodSecurityDefaults; error?: string } {

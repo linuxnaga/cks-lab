@@ -5,7 +5,7 @@ import { abs, fail, ok, parseArgs, table, C } from "./util";
 import { COMPONENTS, K8S_VERSION, MANIFEST_PATH, NODE_IP, parseStaticPod } from "../control-plane";
 import { K8S_PATCH_RELEASES } from "../packages";
 import { shortHash, queryOne, type K8sObject } from "../k8s";
-import { lookupImage, normalizeImage } from "../images";
+import { imageRepository, lookupImage, normalizeImage } from "../images";
 import { decodePem, fromBase64, sha256 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { falcoAlerts } from "./security";
@@ -317,7 +317,7 @@ function containers(ctx: CmdCtx): CriContainer[] {
 const crictl: Command = (ctx) => {
   const [sub, ...rest] = ctx.argv.slice(1);
   if (!ctx.rt.state.services.containerd?.active) return fail('E0115 09:00:00.000000   validate service connection: validate CRI v1 runtime API for endpoint "unix:///run/containerd/containerd.sock": rpc error: code = Unavailable desc = connection error');
-  const a = parseArgs(rest, { bool: ["a", "all", "q", "quiet", "v", "verbose", "latest", "l"], string: ["name", "namespace", "pod", "p", "o", "output", "label", "state", "tail", "image"] });
+  const a = parseArgs(rest, { bool: ["a", "all", "q", "quiet", "v", "verbose", "latest", "l", "digests"], string: ["name", "namespace", "pod", "p", "o", "output", "label", "state", "tail", "image"] });
   const list = containers(ctx);
   const nameRe = a.flags.name ? new RegExp(String(a.flags.name)) : undefined;
   switch (sub) {
@@ -348,12 +348,17 @@ const crictl: Command = (ctx) => {
       const imgs = new Set(list.map((c) => c.image).filter((i) => i.includes(":") || i.includes("/")));
       for (const c of COMPONENTS) imgs.add(c === "etcd" ? "registry.k8s.io/etcd:3.5.15-0" : `registry.k8s.io/${c}:${ctx.rt.apiServerVersion()}`);
       imgs.add("registry.k8s.io/pause:3.10");
-      return ok(table([["IMAGE", "TAG", "IMAGE ID", "SIZE"], ...[...imgs].sort().map((i) => {
-        const n = normalizeImage(i);
-        const idx = n.lastIndexOf(":");
-        const repo = n.includes("/") || n.includes(".") ? n.slice(0, idx) : `docker.io/library/${n.slice(0, idx)}`;
-        return [repo, n.slice(idx + 1), (lookupImage(i)?.digest ?? "sha256:" + shortHash(i, 13)).replace("sha256:", "").slice(0, 13), lookupImage(i)?.size ?? "24.5MB"];
-      })]));
+      const digests = !!a.flags.digests;
+      const rows = [...imgs].map((i) => {
+        const n = normalizeImage(i).split("@")[0];
+        const tag = n.match(/:([^/:]+)$/)?.[1] ?? "<none>";
+        const info = lookupImage(i);
+        const digest = info?.digest ?? `sha256:${sha256(`image:${i}`)}`;
+        return [imageRepository(i), i.includes("@") && !/:[^/:]+@/.test(i) ? "<none>" : tag, ...(digests ? [digest.replace("sha256:", "").slice(0, 13)] : []), digest.replace("sha256:", "").slice(0, 13), info?.size ?? "24.5MB"];
+      });
+      const seen = new Set<string>();
+      const unique = rows.filter((r) => !seen.has(r.join(" ")) && !!seen.add(r.join(" "))).sort((x, y) => x[0].localeCompare(y[0]) || x[1].localeCompare(y[1]));
+      return ok(table([["IMAGE", "TAG", ...(digests ? ["DIGEST"] : []), "IMAGE ID", "SIZE"], ...unique]));
     }
     case "inspect": {
       const id = a.positional[0];
