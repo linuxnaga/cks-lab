@@ -7,6 +7,7 @@ import { sha256 } from "../crypto";
 import { jq } from "./jq";
 import { cosign } from "./cosign";
 import { hadolint } from "./hadolint";
+import { kubeLinter } from "./kube-linter";
 
 type Spec = Record<string, unknown>;
 
@@ -299,5 +300,5 @@ export const kubesec: Command = (ctx: CmdCtx) => {
   return { stdout: json, code: results.some((r) => r.score < 0) ? 2 : 0 };
 };
 
-export const SUPPLY_CHAIN_COMMANDS: Record<string, Command> = { kubesec, jq, cosign, hadolint };
+export const SUPPLY_CHAIN_COMMANDS: Record<string, Command> = { kubesec, jq, cosign, hadolint, "kube-linter": kubeLinter };
 

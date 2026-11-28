@@ -73,7 +73,7 @@ export const trivy: Command = (ctx) => {
   const exitCode = Number(a.flags["exit-code"] ?? 0);
   const outFile = (a.flags.o ?? a.flags.output) as string | undefined;
   const quiet = !!(a.flags.q || a.flags.quiet);
-  const banner = quiet ? "" : `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t${mode === "config" || mode === "conf" ? "[misconfig] Misconfiguration scanning is enabled" : "[vuln] Vulnerability scanning is enabled"}\n`;
+  const banner = quiet ? "" : `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t${mode === "config" || mode === "conf" ? "[misconfig] Misconfiguration scanning is enabled" : "[vuln] Vulnerability scanning is enabled"}\n${mode === "image" || mode === "i" ? `${C.dim("2026-01-15T09:00:00Z")}\t${C.blue("INFO")}\t[secret] Secret scanning is enabled\n` : ""}`;
   const write = (text: string, code = 0) => {
     if (outFile) {
       ctx.rt.vfs.write(abs(ctx, outFile), text.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -99,18 +99,28 @@ export const trivy: Command = (ctx) => {
     let vulns = info.vulns.filter((v) => sevs.includes(v.severity));
     if (a.flags["ignore-unfixed"]) vulns = vulns.filter((v) => v.fixed);
     vulns = vulns.filter((v) => !ignored.has(v.id));
+    const imageScanners = String(a.flags.scanners ?? (targetName ? "vuln" : "vuln,secret")).split(",");
+    if (!imageScanners.includes("vuln")) vulns = [];
+    const secrets = imageScanners.includes("secret") ? (info.secrets ?? []).map((f) => ({ ...f, found: secretFindings(f.content).filter((x) => sevs.includes(x.severity)) })).filter((f) => f.found.length) : [];
     const counts = Object.fromEntries(SEV_ORDER.map((s) => [s, vulns.filter((v) => v.severity === s).length])) as Record<Severity, number>;
-    const code = vulns.length && exitCode ? exitCode : 0;
+    const code = (vulns.length || secrets.length) && exitCode ? exitCode : 0;
     if (format === "json") {
-      return write(JSON.stringify({ SchemaVersion: 2, ArtifactName: ref, ArtifactType: "container_image", Metadata: { OS: { Family: info.os.split(" ")[0], Name: info.os.split(" ")[1] ?? "" }, RepoDigests: [`${normalizeImage(ref).split(":")[0]}@${info.digest}`] }, Results: [{ Target: `${ref} (${info.os})`, Class: "os-pkgs", Vulnerabilities: vulns.map((v) => ({ VulnerabilityID: v.id, PkgName: v.pkg, InstalledVersion: v.installed, FixedVersion: v.fixed, Severity: v.severity, Title: v.title })) }] }, null, 2) + "\n", code);
+      return write(JSON.stringify({ SchemaVersion: 2, ArtifactName: ref, ArtifactType: "container_image", Metadata: { OS: { Family: info.os.split(" ")[0], Name: info.os.split(" ")[1] ?? "" }, RepoDigests: [`${normalizeImage(ref).split(":")[0]}@${info.digest}`] }, Results: [...(imageScanners.includes("vuln") ? [{ Target: `${ref} (${info.os})`, Class: "os-pkgs", Vulnerabilities: vulns.map((v) => ({ VulnerabilityID: v.id, PkgName: v.pkg, InstalledVersion: v.installed, FixedVersion: v.fixed, Severity: v.severity, Title: v.title })) }] : []), ...secrets.map((f) => ({ Target: f.path, Class: "secret", Secrets: f.found.map((x) => ({ RuleID: x.id, Category: x.title.split(" ")[0], Severity: x.severity, Title: x.title, StartLine: x.line, EndLine: x.line, Match: x.match, Layer: { CreatedBy: f.layer } })) }))] }, null, 2) + "\n", code);
     }
+    const secretText = secrets
+      .map((f) => {
+        const head = `${f.path} (secrets)`;
+        return `\n${head}\n${"=".repeat(head.length)}\nTotal: ${f.found.length} (${SEV_ORDER.filter((x) => sevs.includes(x)).map((x) => `${x}: ${f.found.filter((y) => y.severity === x).length}`).join(", ")})\n\n` + f.found.map((x) => `${x.severity}: ${x.title} (${x.id})\n${"═".repeat(60)}\n${x.title}\n${"─".repeat(60)}\n ${f.path}:${x.line} (added by '${f.layer}')\n${"─".repeat(60)}\n ${x.line} [ ${x.match}\n${"─".repeat(60)}\n\n`).join("");
+      })
+      .join("");
+    if (!imageScanners.includes("vuln")) return write(secretText || "\n", code);
     const target = `${targetName ?? ref} (${info.os})`;
     let text = `\n${target}\n${"=".repeat(target.length)}\nTotal: ${vulns.length} (${sevs.filter((s) => SEV_ORDER.includes(s)).sort((x, y) => SEV_ORDER.indexOf(x) - SEV_ORDER.indexOf(y)).map((s) => `${s}: ${counts[s]}`).join(", ")})\n\n`;
     if (vulns.length) {
       const sorted = [...vulns].sort((x, y) => x.pkg.localeCompare(y.pkg) || SEV_ORDER.indexOf(y.severity) - SEV_ORDER.indexOf(x.severity));
       text += boxTable(["Library", "Vulnerability", "Severity", "Status", "Installed Version", "Fixed Version", "Title"], sorted.map((v) => [v.pkg, v.id, v.severity, v.fixed ? "fixed" : "affected", v.installed, v.fixed, v.title.length > 50 ? v.title.slice(0, 47) + "..." : v.title]));
     }
-    return write(text, code);
+    return write(text + secretText, code);
   };
   if (mode === "k8s" || mode === "kubernetes") {
     const report = String(a.flags.report ?? "summary");
@@ -285,9 +295,9 @@ export function falcoRuleFiles(ctx: CmdCtx, extra?: string[]): { path: string; c
   return files;
 }
 
+/** Alerts of the running Falco service (rules as loaded at its last restart). */
 export function falcoAlerts(ctx: CmdCtx): { alerts: string[]; errors: string[] } {
-  const rs = loadRuleset(falcoRuleFiles(ctx));
-  return evaluate(rs, ctx.rt.state.falcoEvents ?? []);
+  return { alerts: ctx.rt.falcoAlertLines(), errors: [] };
 }
 
 export const falco: Command = (ctx) => {

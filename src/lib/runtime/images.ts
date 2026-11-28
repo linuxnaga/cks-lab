@@ -17,6 +17,8 @@ export interface ImageInfo {
   digest: string;
   user?: string;
   vulns: Vuln[];
+  /** Files baked into the image that trivy's secret scanner flags. */
+  secrets?: { path: string; content: string; layer: string }[];
 }
 
 const v = (id: string, pkg: string, installed: string, fixed: string, severity: Severity, title: string): Vuln => ({ id, pkg, installed, fixed, severity, title });
@@ -156,6 +158,22 @@ export const IMAGE_DB: Record<string, ImageInfo> = {
   "registry.k8s.io/kube-apiserver:v1.31.2": { os: "distroless", size: "28.1MB", digest: "sha256:0302796be34933c25954db76bee1f3f0409fd2bd261de7c37ead12d478a92893", vulns: [] },
   "registry.corp.example.com/mirror/kube-apiserver:v1.31.2": { os: "distroless", size: "28.3MB", digest: "sha256:2dbb756b72e9a090af7023b291bd4b8c58b54502d22e6f353d4c69938fee6ff2", vulns: [] },
   "registry.corp.example.com/tools/report:1.0.0": { os: "distroless", size: "21MB", user: "65532", digest: "sha256:5d93f25a503f7852317f351a017acc83da8a3cc33133fe6659567475ad550600", vulns: [] },
+  "registry.corp.example.com/tools/report:0.9.0": {
+    os: "distroless",
+    size: "24MB",
+    user: "65532",
+    digest: "sha256:51539b227b33317f4ad515483eac4e3fb686491e2e147127d89ef1cc32a176c0",
+    vulns: [],
+    secrets: [{ path: "/app/deploy_key", layer: "COPY deploy/ /app/ # buildkit", content: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n" }],
+  },
+  "registry.corp.example.com/shop/frontend:1.3.9": {
+    os: "alpine 3.20.3",
+    size: "38MB",
+    user: "101",
+    digest: "sha256:b89a63c1c48a68bf57d46de5d8f733da15caed2eb4eb8eece61d04cfa8dd90dc",
+    vulns: [],
+    secrets: [{ path: "/usr/share/nginx/html/.env", layer: "COPY dist/ /usr/share/nginx/html/ # buildkit", content: "API_URL=https://api.shop.example.com\nGITHUB_TOKEN=ghp_Q7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7b\n" }],
+  },
   "bitnami/redis:7.4": { os: "debian 12.8", size: "112MB", user: "1001", digest: "sha256:1c3a5e7f9b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f41", vulns: [] },
 };
 

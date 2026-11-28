@@ -941,7 +941,7 @@ const xargs: Command = (ctx) => {
 };
 
 const which: Command = (ctx) => {
-  const map: Record<string, string> = { kubectl: "/usr/bin/kubectl", kubelet: "/usr/bin/kubelet", kubeadm: "/usr/bin/kubeadm", "kube-bench": "/usr/local/bin/kube-bench", trivy: "/usr/local/bin/trivy", kubesec: "/usr/local/bin/kubesec", cosign: "/usr/local/bin/cosign", hadolint: "/usr/local/bin/hadolint", jq: "/usr/bin/jq", falco: "/usr/bin/falco", crictl: "/usr/bin/crictl", apparmor_parser: "/usr/sbin/apparmor_parser", openssl: "/usr/bin/openssl", containerd: "/usr/bin/containerd", runc: "/usr/sbin/runc" };
+  const map: Record<string, string> = { kubectl: "/usr/bin/kubectl", kubelet: "/usr/bin/kubelet", kubeadm: "/usr/bin/kubeadm", "kube-bench": "/usr/local/bin/kube-bench", trivy: "/usr/local/bin/trivy", kubesec: "/usr/local/bin/kubesec", cosign: "/usr/local/bin/cosign", hadolint: "/usr/local/bin/hadolint", "kube-linter": "/usr/local/bin/kube-linter", jq: "/usr/bin/jq", falco: "/usr/bin/falco", crictl: "/usr/bin/crictl", apparmor_parser: "/usr/sbin/apparmor_parser", openssl: "/usr/bin/openssl", containerd: "/usr/bin/containerd", runc: "/usr/sbin/runc" };
   let out = "";
   let code = 0;
   for (const n of ctx.argv.slice(1)) {
@@ -971,7 +971,7 @@ const help: Command = () =>
       C.bold("CKS Mock Node - available commands"),
       "",
       `${C.cyan("Kubernetes")}   kubectl (k), kubeadm, kubelet, crictl, etcdctl`,
-      `${C.cyan("Security")}     kube-bench, trivy, kubesec, cosign, hadolint, falco, apparmor_parser, aa-status, aa-enforce, aa-complain, openssl, sha256sum, sha512sum`,
+      `${C.cyan("Security")}     kube-bench, trivy, kubesec, kube-linter, cosign, hadolint, falco, apparmor_parser, aa-status, aa-enforce, aa-complain, openssl, sha256sum, sha512sum`,
       `${C.cyan("System")}       systemctl, journalctl, service, ps, ss, netstat, curl, wget, nc, apt, dpkg, reboot`,
       `${C.cyan("Host")}         sysctl, lsmod, modprobe, rmmod, ufw, useradd, usermod, userdel, gpasswd, passwd, chage, getent, id, sudo -l, visudo -c, sshd -T`,
       `${C.cyan("Files")}        ls, cat, cd, pwd, mkdir, touch, rm, cp, mv, chmod, chown, stat, find, tree, vi, vim, nano`,

@@ -500,8 +500,8 @@ export class Shell {
           }
           continue;
         }
-        // `$?` must see the status of the command before it, so expand each list element in turn.
-        const parts = unit.line.includes("$?") && !unit.heredocs.length ? splitList(unit.line) : undefined;
+        // `$?` and variables assigned earlier on the line must see the effect of the commands before them, so expand each list element in turn.
+        const parts = (unit.line.includes("$?") || (unit.line.includes("$") && /(^|[;&|]\s*)[A-Za-z_][A-Za-z0-9_]*=/.test(unit.line))) && !unit.heredocs.length ? splitList(unit.line) : undefined;
         if (parts && parts.length > 1) {
           let prev = ";";
           for (const part of parts) {
@@ -856,6 +856,7 @@ function splitList(line: string): { text: string; sep: string }[] {
   let cur = "";
   let quote: string | undefined;
   let depth = 0;
+  let loops = 0;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (quote) {
@@ -887,7 +888,19 @@ function splitList(line: string): { text: string; sep: string }[] {
       cur += c;
       continue;
     }
-    if (depth === 0 && (c === ";" || ((c === "&" || c === "|") && line[i + 1] === c))) {
+    // Keep `for ... done` and `while ... done` loops together as one element.
+    if (depth === 0 && /[a-z]/.test(c) && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+      const word = line.slice(i).match(/^[a-z]+/)![0];
+      const next = line[i + word.length];
+      if (next === undefined || /[\s;&|)]/.test(next)) {
+        if (word === "for" || word === "while") loops++;
+        else if (word === "done" && loops > 0) loops--;
+      }
+      cur += word;
+      i += word.length - 1;
+      continue;
+    }
+    if (depth === 0 && loops === 0 && (c === ";" || ((c === "&" || c === "|") && line[i + 1] === c))) {
       const sep = c === ";" ? ";" : c + c;
       if (cur.trim()) out.push({ text: cur, sep });
       cur = "";

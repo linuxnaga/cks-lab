@@ -2,7 +2,7 @@
 import type { Command, CmdCtx, CmdResult } from "../shell";
 import { abs, fail, ok, parseArgs } from "./util";
 import { imageRegistry, imageRepoDigest, imageRepository, lookupImage, normalizeImage } from "../images";
-import { decodePem, sha256, toBase64, type CertMeta } from "../crypto";
+import { decodePem, fromBase64, sha256, toBase64, type CertMeta } from "../crypto";
 import { blobSignature, cosignEntries, cosignPrivateKey, cosignPublicKey, predicateType, readBlobSignature, readCosignKey, type CosignEntry } from "../sigstore";
 
 const VERSION = `  ______   ______        _______. __    _______ .__   __.
@@ -57,7 +57,17 @@ function resolve(ref: string): { repo: string; digest: string; repoDigest: strin
 }
 
 function readKeyFile(ctx: CmdCtx, file: string): ReturnType<typeof readCosignKey> | CmdResult {
-  if (/^(k8s|gcpkms|awskms|azurekms|hashivault):\/\//.test(file)) return err(`loading public key: ${file.split(":")[0]} key references are not available on this node`);
+  const k8s = file.match(/^k8s:\/\/([^/]+)\/([^/]+)$/);
+  if (k8s) {
+    if (!ctx.rt.componentHealth("kube-apiserver").running) return err(`loading public key: getting secret ${k8s[1]}/${k8s[2]}: Get "https://172.30.1.2:6443/api/v1/namespaces/${k8s[1]}/secrets/${k8s[2]}": dial tcp 172.30.1.2:6443: connect: connection refused`);
+    const sec = ctx.rt.cluster.get("Secret", k8s[2], k8s[1]) as { data?: Record<string, string> } | undefined;
+    if (!sec) return err(`loading public key: secrets "${k8s[2]}" not found`);
+    const raw = sec.data?.["cosign.pub"];
+    if (!raw) return err(`loading public key: secret "${k8s[1]}/${k8s[2]}" has no "cosign.pub" key`);
+    const k = readCosignKey(fromBase64(raw));
+    return k ?? err("loading public key: PEM decoding failed");
+  }
+  if (/^(gcpkms|awskms|azurekms|hashivault):\/\//.test(file)) return err(`loading public key: ${file.split(":")[0]} key references are not available on this node`);
   const p = abs(ctx, file);
   if (!ctx.rt.vfs.isFile(p)) return err(`loading public key: open ${file}: no such file or directory`);
   const k = readCosignKey(ctx.rt.vfs.read(p));
@@ -79,6 +89,16 @@ const TLOG_NOTE = `\n\tThe sigstore service, hosted by sigstore a Series of LF P
 /** Loads a signing key, checking COSIGN_PASSWORD against it. */
 function signingKey(ctx: CmdCtx, file: string | undefined, action: string): { keyId: string } | CmdResult {
   if (!file) return err(`${action}: getting signer: getting key from Fulcio: getting key from Fulcio: retrieving cert: error obtaining token: no browser available to complete the OIDC flow; use --key or --identity-token`);
+  const k8s = file.match(/^k8s:\/\/([^/]+)\/([^/]+)$/);
+  if (k8s) {
+    const sec = ctx.rt.cluster.get("Secret", k8s[2], k8s[1]) as { data?: Record<string, string> } | undefined;
+    const raw = sec?.data?.["cosign.key"];
+    if (!raw) return err(`${action}: getting signer: reading key: secret "${k8s[1]}/${k8s[2]}" has no "cosign.key" key`);
+    const sk = readCosignKey(fromBase64(raw));
+    const pw = sec?.data?.["cosign.password"] ? fromBase64(sec.data["cosign.password"]) : "";
+    if (!sk || sk.password !== sha256(pw + sk.keyId)) return err(`${action}: getting signer: reading key: decrypt: encrypted: decryption failed`);
+    return { keyId: sk.keyId };
+  }
   const k = readKeyFile(ctx, file);
   if (isResult(k)) return k;
   if (k!.kind !== "cosign-key") return err(`${action}: getting signer: reading key: unsupported pem type: PUBLIC KEY`);
@@ -145,6 +165,20 @@ export const cosign: Command = (ctx) => {
   const keyFile = f.key as string | undefined;
 
   if (sub === "generate-key-pair") {
+    const target = a.positional[0]?.match(/^k8s:\/\/([^/]+)\/([^/]+)$/);
+    if (target) {
+      const [, ns, name] = target;
+      const keyId = sha256(`cosign-k8s:${ns}/${name}:${ctx.rt.clock()}`).slice(0, 16);
+      try {
+        ctx.rt.cluster.apply({ apiVersion: "v1", kind: "Secret", metadata: { name, namespace: ns }, type: "Opaque", data: { "cosign.key": toBase64(cosignPrivateKey(keyId, password(ctx), sha256)), "cosign.pub": toBase64(cosignPublicKey(keyId)), "cosign.password": toBase64(password(ctx)) } } as never, "create");
+      } catch (e) {
+        return err(`creating secret ${ns}/${name}: ${(e as Error).message}`);
+      }
+      ctx.rt.vfs.write(abs(ctx, "cosign.pub"), cosignPublicKey(keyId), { mode: "0644" });
+      return { stdout: "", stderr: `Successfully created secret ${name} in namespace ${ns}
+Public key written to cosign.pub
+`, code: 0 };
+    }
     const prefix = String(f["output-key-prefix"] ?? "cosign");
     const keyId = sha256(`cosign-key:${prefix}:${ctx.rt.state.cwd}:${ctx.rt.clock()}:${ctx.rt.state.history.length}`).slice(0, 16);
     ctx.rt.vfs.write(abs(ctx, `${prefix}.key`), cosignPrivateKey(keyId, password(ctx), sha256), { mode: "0600" });

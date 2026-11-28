@@ -1235,6 +1235,52 @@ function podReadOnly(pod: K8sObject, container: Spec): boolean {
   return ((container.securityContext as Spec | undefined)?.readOnlyRootFilesystem ?? false) === true;
 }
 
+const READERS = new Set(["cat", "tar", "head", "tail", "less", "more", "grep", "md5sum", "sha256sum", "strings", "base64", "od", "xxd"]);
+const WRITERS = new Set(["touch", "tee"]);
+
+/** Syscall events Falco would see for `kubectl exec`: the execve, and files opened for reading or writing. */
+function execEvents(ctx: CmdCtx, pod: K8sObject, container: Spec, cmd: string[], interactive: boolean, uid: number): Record<string, string | number | boolean>[] {
+  const status = ((pod as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined;
+  const cid = String(status?.find((x) => x.name === container.name)?.containerID ?? "").replace("containerd://", "").slice(0, 12) || shortHash(pod.metadata.name + String(container.name), 12);
+  const image = String(container.image ?? "");
+  const [repo, tag] = image.includes("@") ? [image.split("@")[0].replace(/:[^/:]+$/, ""), image.split("@")[0].match(/:([^/:]+)$/)?.[1] ?? ""] : [image.replace(/:[^/:]+$/, ""), image.match(/:([^/:]+)$/)?.[1] ?? "latest"];
+  const n = (ctx.rt.state.falcoEvents ?? []).length;
+  const d = new Date(ctx.rt.clock());
+  const pad = (x: number, w = 2) => String(x).padStart(w, "0");
+  const base = {
+    "user.name": uid === 0 ? "root" : "<NA>",
+    "user.uid": uid,
+    "user.loginuid": -1,
+    "container.id": cid,
+    "container.name": String(container.name),
+    "container.image.repository": repo,
+    "container.image.tag": tag,
+    "k8s.ns.name": String(pod.metadata.namespace),
+    "k8s.pod.name": pod.metadata.name,
+  };
+  const at = (i: number) => {
+    const ns = (n + i + 1) * 1_000_217;
+    return { "evt.time": `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(ns % 1_000_000_000, 9)}`, "evt.datetime": `${d.toISOString().slice(0, 19)}.${pad(ns % 1_000_000_000, 9)}Z` };
+  };
+  const events: Record<string, string | number | boolean>[] = [];
+  const name = (cmd[0] ?? "").split("/").pop() ?? "";
+  const exe = cmd[0]?.startsWith("/") ? cmd[0] : `/${["sh", "bash", "dash", "ash"].includes(name) ? "bin" : "usr/bin"}/${name}`;
+  events.push({ ...base, ...at(0), "evt.type": "execve", "evt.dir": "<", "proc.name": name, "proc.exepath": exe, "proc.cmdline": [name, ...cmd.slice(1)].join(" "), "proc.pname": "runc", "proc.tty": interactive ? 34816 : 0 });
+  const open = (path: string, write: boolean, i: number) => ({ ...base, ...at(i), "evt.type": "openat", "evt.dir": "<", "evt.is_open_read": !write, "evt.is_open_write": write, "fd.typechar": "f", "fd.num": 3, "fd.name": path, "proc.name": name, "proc.exepath": exe, "proc.cmdline": [name, ...cmd.slice(1)].join(" "), "proc.pname": "runc", "proc.tty": interactive ? 34816 : 0 });
+  const args = cmd.slice(1);
+  const redirect = args.findIndex((x) => x === ">" || x === ">>");
+  const files = (redirect >= 0 ? args.slice(0, redirect) : args).filter((x) => x.startsWith("/") && !x.startsWith("/proc/") && !x.startsWith("/dev/"));
+  let i = 1;
+  if (READERS.has(name)) for (const f of name === "grep" ? files.slice(-1) : files) events.push(open(f, false, i++));
+  if (WRITERS.has(name)) for (const f of files) events.push(open(f, true, i++));
+  if ((name === "cp" || name === "mv") && files.length >= 2) {
+    events.push(open(files[0], false, i++));
+    events.push(open(files[files.length - 1], true, i++));
+  }
+  if (redirect >= 0 && args[redirect + 1]?.startsWith("/") && !args[redirect + 1].startsWith("/dev/")) events.push(open(args[redirect + 1], true, i++));
+  return events;
+}
+
 function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefined, cmd: string[], interactive: boolean): CmdResult {
   const containers = ((pod.spec as Spec).containers as Spec[]) ?? [];
   const container = containerName ? containers.find((c) => c.name === containerName) : containers[0];
@@ -1340,6 +1386,7 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     }
   }
   const src = { pod };
+  ctx.rt.recordFalcoEvents(execEvents(ctx, pod, container, cmd, interactive, uid));
   const store = ctx.rt.cluster.containerRuntime(pod).files;
   Object.assign(files, store);
   const sys = conf.syscall(bin.split("/").pop()!);
@@ -1589,13 +1636,18 @@ function kEdit(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 function kScale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const targets = parseTargets(a.positional);
   if (typeof targets === "string") return fail(targets);
-  const { info, names } = targets[0];
-  const o = ctx.rt.cluster.get(info.kind, names[0], nsOf(a));
-  if (!o) return fail(notFound(info, names[0]));
-  const c = clone(o);
-  (c.spec as Spec).replicas = Number(a.flags.replicas ?? 1);
-  ctx.rt.cluster.update(c);
-  return ok(`${qualified(info)}/${names[0]} scaled\n`);
+  let out = "";
+  for (const { info, names } of targets) {
+    for (const name of names) {
+      const o = ctx.rt.cluster.get(info.kind, name, nsOf(a));
+      if (!o) return { stdout: out, stderr: notFound(info, name) + "\n", code: 1 };
+      const c = clone(o);
+      (c.spec as Spec).replicas = Number(a.flags.replicas ?? 1);
+      ctx.rt.cluster.update(c);
+      out += `${qualified(info)}/${name} scaled\n`;
+    }
+  }
+  return ok(out);
 }
 
 function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {

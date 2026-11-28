@@ -79,6 +79,9 @@ export function validateBinding(o: K8sObject): void {
   for (const [i, a] of actions.entries()) {
     if (!["Deny", "Warn", "Audit"].includes(a)) throw new AdmissionDenied(`The ValidatingAdmissionPolicyBinding "${name}" is invalid: spec.validationActions[${i}]: Unsupported value: "${a}": supported values: "Audit", "Deny", "Warn"`, 422);
   }
+  const pr = spec.paramRef as Spec | undefined;
+  if (pr && !pr.parameterNotFoundAction) throw new AdmissionDenied(`The ValidatingAdmissionPolicyBinding "${name}" is invalid: spec.paramRef.parameterNotFoundAction: Required value`, 422);
+  if (pr && pr.name && pr.selector) throw new AdmissionDenied(`The ValidatingAdmissionPolicyBinding "${name}" is invalid: spec.paramRef: Forbidden: name and selector are mutually exclusive`, 422);
   if (actions.includes("Deny") && actions.includes("Warn")) throw new AdmissionDenied(`The ValidatingAdmissionPolicyBinding "${name}" is invalid: spec.validationActions: Invalid value: ["Deny","Warn"]: must not contain both Deny and Warn (repeating the same validation failure information in the API response and headers serves no purpose)`, 422);
 }
 
@@ -126,19 +129,39 @@ export function runAdmissionPolicies(c: AdmissionCluster, o: K8sObject, old: K8s
     for (const binding of bindings.filter((b) => (b.spec as Spec | undefined)?.policyName === policy.metadata.name)) {
       if (!bindingMatches(c, binding, o)) continue;
       const actions = ((binding.spec as Spec).validationActions as string[] | undefined) ?? [];
-      const env: Record<string, unknown> = {
-        object: op === "DELETE" ? null : strip(o),
-        oldObject: strip(old),
-        request: { operation: op, namespace: ns ?? "", name: o.metadata.name, kind: { group: "", version: "v1", kind: o.kind }, userInfo: { username, groups: username === "kubernetes-admin" ? ["kubeadm:cluster-admins", "system:authenticated"] : ["system:serviceaccounts", "system:authenticated"] } },
-        namespaceObject: strip(nsObj ?? undefined),
-        params: null,
-        authorizer: null,
-      };
       const prefix = `ValidatingAdmissionPolicy '${policy.metadata.name}' with binding '${binding.metadata.name}' denied request: `;
       const fail = (msg: string) => {
         if (actions.includes("Deny")) throw new AdmissionDenied(`${resourceRef(o)} is forbidden: ${prefix}${msg}`);
         if (actions.includes("Warn")) result.warnings.push(`Warning: Validation failed for ValidatingAdmissionPolicy '${policy.metadata.name}' with binding '${binding.metadata.name}': ${msg}`);
         if (actions.includes("Audit")) result.audit.push(`${policy.metadata.name}/${binding.metadata.name}: ${msg}`);
+      };
+      let paramSets: (unknown | null)[] = [null];
+      const pk = spec.paramKind as { apiVersion?: string; kind?: string } | undefined;
+      if (pk?.kind) {
+        const pr = (binding.spec as Spec).paramRef as { name?: string; namespace?: string; selector?: LabelSelector; parameterNotFoundAction?: string } | undefined;
+        if (!pr) {
+          fail(`failed to configure binding: paramRef is required when paramKind is set`);
+          continue;
+        }
+        const pinfo = kindInfo(pk.kind);
+        const pns = pinfo?.namespaced ? (pr.namespace ?? ns) : undefined;
+        const found = pr.name
+          ? [c.get(pk.kind, pr.name, pns)].filter((x): x is K8sObject => !!x)
+          : c.list(pk.kind, pns ?? null).filter((x) => (!pns || x.metadata.namespace === pns) && matchesSelector(x.metadata.labels, pr.selector ?? {}));
+        if (!found.length) {
+          if ((pr.parameterNotFoundAction ?? "Deny") === "Deny") fail("failed to configure binding: no params found for policy binding with `Deny` parameterNotFoundAction");
+          continue;
+        }
+        paramSets = found.map((x) => strip(x));
+      }
+      for (const params of paramSets) {
+      const env: Record<string, unknown> = {
+        object: op === "DELETE" ? null : strip(o),
+        oldObject: strip(old),
+        request: { operation: op, namespace: ns ?? "", name: o.metadata.name, kind: { group: "", version: "v1", kind: o.kind }, userInfo: { username, groups: username === "kubernetes-admin" ? ["kubeadm:cluster-admins", "system:authenticated"] : ["system:serviceaccounts", "system:authenticated"] } },
+        namespaceObject: strip(nsObj ?? undefined),
+        params,
+        authorizer: null,
       };
       // Variables are evaluated lazily in real Kubernetes; evaluating them eagerly is equivalent here.
       const variables: Record<string, unknown> = {};
@@ -192,6 +215,7 @@ export function runAdmissionPolicies(c: AdmissionCluster, o: K8sObject, old: K8s
           }
         }
         fail(msg);
+      }
       }
     }
   }

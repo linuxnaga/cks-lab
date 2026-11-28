@@ -19,7 +19,7 @@ import type { CosignEntry } from "./sigstore";
 import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, K8S_VERSION, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
 import { clone, type K8sObject } from "./k8s";
 import { Shell, type ExecOutcome } from "./shell";
-import type { FalcoEvent } from "./falco";
+import { alertJson, evaluateDetailed, loadRuleset, type FalcoAlert, type FalcoEvent } from "./falco";
 import { authorizeChain, parseSubject, type CanResult, type Subject } from "./rbac";
 
 export interface ServiceState {
@@ -50,6 +50,8 @@ export interface RuntimeState {
   aliases: Record<string, string>;
   hostname: string;
   falcoLoadedRules: string[];
+  /** falco.yaml and rule files as Falco loaded them at its last (re)start. */
+  falcoLoaded?: { config: Record<string, unknown>; files: { path: string; content: string }[] };
   falcoEvents: FalcoEvent[];
   startedAt: number;
   /** Installed Debian packages (absent in snapshots taken before packages existed). */
@@ -81,6 +83,7 @@ export interface EditorSession {
 }
 
 const CONTAINERD_CONFIG = "/etc/containerd/config.toml";
+const FALCO_CONFIG = "/etc/falco/falco.yaml";
 
 export class MockRuntime {
   state: RuntimeState;
@@ -159,7 +162,10 @@ export class MockRuntime {
     }
     for (const doc of base.resources) rt.cluster.seed(doc);
     rt.syncKubeletVersion();
-    rt.state.falcoLoadedRules = rt.loadFalcoRules().rules;
+    const falco = rt.loadFalcoRules();
+    rt.state.falcoLoadedRules = falco.rules;
+    // A broken rule file left in place means Falco failed at its last start.
+    if (falco.error) Object.assign(rt.state.services.falco, { active: false, error: falco.error });
     return rt;
   }
 
@@ -726,19 +732,43 @@ export class MockRuntime {
     return { ok: true };
   }
 
+  /** falco.yaml and the rule files it lists, as they are on disk now. */
+  falcoSources(): { config: Record<string, unknown>; files: { path: string; content: string }[] } {
+    let config: Record<string, unknown> = {};
+    try {
+      config = (YAML.parse(this.vfs.isFile(FALCO_CONFIG) ? this.vfs.read(FALCO_CONFIG) : "") ?? {}) as Record<string, unknown>;
+    } catch {
+      config = {};
+    }
+    const list = ((config.rules_files ?? config.rules_file) as string[] | undefined) ?? ["/etc/falco/falco_rules.yaml", "/etc/falco/falco_rules.local.yaml", "/etc/falco/rules.d"];
+    const files: { path: string; content: string }[] = [];
+    for (const p of list) {
+      if (this.vfs.isDir(p)) for (const f of this.vfs.list(p).sort()) files.push({ path: `${p}/${f}`, content: this.vfs.read(`${p}/${f}`) });
+      else if (this.vfs.isFile(p)) files.push({ path: p, content: this.vfs.read(p) });
+    }
+    return { config, files };
+  }
+
   loadFalcoRules(): { rules: string[]; error?: string } {
-    const files = ["/etc/falco/falco_rules.yaml", "/etc/falco/falco_rules.local.yaml", ...this.vfs.list("/etc/falco/rules.d").map((f) => `/etc/falco/rules.d/${f}`)];
     const rules: string[] = [];
-    for (const f of files) {
-      if (!this.vfs.isFile(f)) continue;
+    if (this.vfs.isFile(FALCO_CONFIG)) {
       try {
-        const doc = YAML.parse(this.vfs.read(f));
+        YAML.parse(this.vfs.read(FALCO_CONFIG));
+      } catch (e) {
+        return { rules, error: `${FALCO_CONFIG}: yaml: ${(e as Error).message.split("\n")[0]}` };
+      }
+    }
+    const { config, files } = this.falcoSources();
+    for (const { path: f, content } of files) {
+      try {
+        const doc = YAML.parse(content);
         if (doc === null || doc === undefined) continue;
         if (!Array.isArray(doc)) return { rules, error: `${f}: Rules content is not yaml array of objects` };
         for (const item of doc) {
           if (item && typeof item === "object" && "rule" in item) {
             const r = item as Record<string, unknown>;
-            if (!r.override && !r.append && (!r.condition || !r.output || !r.priority || !r.desc)) {
+            const onlyEnabled = Object.keys(r).length <= 2 && "enabled" in r;
+            if (!r.override && !r.append && !onlyEnabled && (!r.condition || !r.output || !r.priority || !r.desc)) {
               return { rules, error: `${f}: Rule "${r.rule}" is missing required fields (desc, condition, output, priority)` };
             }
             const pri = String(r.priority ?? "").toUpperCase();
@@ -752,6 +782,42 @@ export class MockRuntime {
         return { rules, error: `${f}: yaml: ${(e as Error).message.split("\n")[0]}` };
       }
     }
+    const rs = loadRuleset(files);
+    const compiled = evaluateDetailed(rs, []);
+    if (compiled.errors.length) return { rules, error: compiled.errors[0] };
+    this.state.falcoLoaded = { config, files };
+    this.syncFalcoOutputs();
     return { rules };
+  }
+
+  /** Alerts from the running Falco: the rules and config it loaded at its last (re)start. */
+  falcoRunningAlerts(): FalcoAlert[] {
+    const svc = this.state.services.falco;
+    if (!svc?.active) return [];
+    const loaded = this.state.falcoLoaded ?? this.falcoSources();
+    return evaluateDetailed(loadRuleset(loaded.files), this.state.falcoEvents ?? [], String(loaded.config.priority ?? "debug")).alerts;
+  }
+
+  /** Lines as Falco prints them (text or JSON, per json_output). */
+  falcoAlertLines(): string[] {
+    const loaded = this.state.falcoLoaded ?? this.falcoSources();
+    const json = loaded.config.json_output === true;
+    return this.falcoRunningAlerts().map((a) => (json ? alertJson(a, this.state.hostname) : a.text));
+  }
+
+  /** Writes file_output when enabled; call after new events or a restart. */
+  syncFalcoOutputs(): void {
+    const loaded = this.state.falcoLoaded;
+    const fo = loaded?.config.file_output as { enabled?: boolean; filename?: string } | undefined;
+    if (!fo?.enabled || !fo.filename || !this.state.services.falco?.active) return;
+    const lines = this.falcoAlertLines();
+    this.vfs.write(fo.filename, lines.join("\n") + (lines.length ? "\n" : ""));
+  }
+
+  /** Records simulated syscall events and refreshes Falco's outputs. */
+  recordFalcoEvents(events: FalcoEvent[]): void {
+    if (!events.length) return;
+    (this.state.falcoEvents ??= []).push(...events);
+    this.syncFalcoOutputs();
   }
 }
