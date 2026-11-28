@@ -21,7 +21,7 @@ describe("content registry", () => {
   });
 
   test("CKA and CKAD sizes", () => {
-    const labs = { cka: 60, ckad: 60 };
+    const labs = { cka: 80, ckad: 60 };
     for (const cert of ["cka", "ckad"] as const) {
       expect(labsFor(cert)).toHaveLength(labs[cert]);
       expect(flashcardsFor(cert)).toHaveLength(30);
@@ -80,7 +80,8 @@ describe("content registry", () => {
     const migration = LABS.filter((l) => l.tags.includes("deprecation"));
     for (const lab of migration) expect(JSON.stringify(lab.objectives)).toMatch(/"query":"apiVersion"/);
     const json = JSON.stringify(LABS.filter((l) => !migration.includes(l)));
-    for (const legacy of ["extensions/v1beta1", "networking.k8s.io/v1beta1", "policy/v1beta1", "PodSecurityPolicy"]) expect(json).not.toContain(legacy);
+    // gateway.networking.k8s.io/v1beta1 is current for ReferenceGrant; only the old Ingress group is legacy.
+    for (const legacy of [/extensions\/v1beta1/, /(?<!gateway\.)networking\.k8s\.io\/v1beta1/, /policy\/v1beta1/, /PodSecurityPolicy/]) expect(json).not.toMatch(legacy);
     for (const lab of migration) expect(lab.solution.join("\n")).not.toMatch(/^apiVersion: (batch\/v1beta1|policy\/v1beta1|autoscaling\/v2beta2)/m);
     // The deprecated AppArmor annotation only appears in migration labs, which require it to be removed.
     for (const lab of LABS.filter((l) => JSON.stringify(l).includes("apparmor.security.beta"))) {

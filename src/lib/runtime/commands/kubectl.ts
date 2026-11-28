@@ -1782,7 +1782,17 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     files["/var/run/secrets/kubernetes.io/serviceaccount/namespace"] = String(pod.metadata.namespace);
     files["/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"] = ctx.rt.vfs.read("/etc/kubernetes/pki/ca.crt");
   }
+  if (/(^|\/)nginx(:|@|$)|nginx-unprivileged|nginxinc\//.test(String(container.image ?? ""))) {
+    files["/etc/nginx/nginx.conf"] ??= "user  nginx;\nworker_processes  auto;\n\nerror_log  /var/log/nginx/error.log notice;\npid        /var/run/nginx.pid;\n\nevents {\n    worker_connections  1024;\n}\n\nhttp {\n    include       /etc/nginx/mime.types;\n    default_type  application/octet-stream;\n    sendfile        on;\n    keepalive_timeout  65;\n    include /etc/nginx/conf.d/*.conf;\n}\n";
+    files["/etc/nginx/conf.d/default.conf"] ??= "server {\n    listen       80;\n    listen  [::]:80;\n    server_name  localhost;\n\n    location / {\n        root   /usr/share/nginx/html;\n        index  index.html index.htm;\n    }\n}\n";
+    files["/usr/share/nginx/html/index.html"] ??= "<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n</head>\n<body>\n<h1>Welcome to nginx!</h1>\n</body>\n</html>\n";
+  }
   for (const vm of (container.volumeMounts as Spec[]) ?? []) {
+    // A volume mounted on a directory hides what the image had there.
+    if (vm.subPath === undefined) {
+      const dir = String(vm.mountPath).replace(/\/$/, "");
+      for (const k of Object.keys(files)) if (k.startsWith(`${dir}/`) && !k.startsWith("/var/run/secrets/kubernetes.io/")) delete files[k];
+    }
     const vol = ((spec.volumes as Spec[]) ?? []).find((v) => v.name === vm.name);
     const sec = vol?.secret as Spec | undefined;
     const cmv = vol?.configMap as Spec | undefined;
@@ -1816,7 +1826,10 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       for (const [k, v] of Object.entries((s?.data as Record<string, string>) ?? {})) {
         const item = items?.find((i) => i.key === k);
         if (items && !item) continue;
-        files[`${vm.mountPath}/${item?.path ?? k}`] = fromBase64(v);
+        const rel = item?.path ?? k;
+        if (vm.subPath !== undefined) {
+          if (rel === vm.subPath) files[String(vm.mountPath)] = fromBase64(v);
+        } else files[`${vm.mountPath}/${rel}`] = fromBase64(v);
       }
     }
     if (cmv) {
@@ -1825,7 +1838,10 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       for (const [k, v] of Object.entries((c?.data as Record<string, string>) ?? {})) {
         const item = items?.find((i) => i.key === k);
         if (items && !item) continue;
-        files[`${vm.mountPath}/${item?.path ?? k}`] = v;
+        const rel = item?.path ?? k;
+        if (vm.subPath !== undefined) {
+          if (rel === vm.subPath) files[String(vm.mountPath)] = v;
+        } else files[`${vm.mountPath}/${rel}`] = v;
       }
     }
   }

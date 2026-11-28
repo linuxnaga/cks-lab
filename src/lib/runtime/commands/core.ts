@@ -694,6 +694,17 @@ const awk: Command = (ctx) => {
       if (fm) return fields[Number(fm[1]) - 1] ?? "";
       const sm = t.match(/^"(.*)"$/);
       if (sm) return sm[1];
+      if (/[-+*/]/.test(t) && /^[\s$\dNF+\-*/().]+$/.test(t)) {
+        const expr = t.replace(/\$NF/g, String(Number(fields[fields.length - 1]) || 0)).replace(/\$(\d+)/g, (_x, n: string) => String(Number(n === "0" ? line : fields[Number(n) - 1]) || 0)).replace(/\bNF\b/g, String(fields.length));
+        if (/^[\d\s+\-*/().]+$/.test(expr)) {
+          try {
+            const v = Function(`"use strict"; return (${expr});`)() as number;
+            return Number.isInteger(v) ? String(v) : String(Number(v.toFixed(6)));
+          } catch {
+            /* fall through */
+          }
+        }
+      }
       return t
         .split(/\s+/)
         .map((x) => (x.match(/^\$(\d+)$/) ? fields[Number(x.slice(1)) - 1] ?? "" : x.replace(/^"|"$/g, "")))

@@ -113,7 +113,10 @@ export function evaluateConnectivity(cluster: Cluster, src: K8sObject, dst: Endp
 
 /** Whether a pod can resolve cluster DNS (egress to kube-dns on UDP 53). */
 export function canResolveDns(cluster: Cluster, src: K8sObject): boolean {
-  if ((src.spec as Spec).dnsPolicy === "None") return false;
+  const policy = (src.spec as Spec).dnsPolicy;
+  // "None" without a cluster nameserver, and "Default" (the node's resolv.conf), can't resolve cluster names.
+  if (policy === "None") return ((((src.spec as Spec).dnsConfig as Spec | undefined)?.nameservers as string[] | undefined) ?? []).includes("10.96.0.10");
+  if (policy === "Default" && !(src.spec as Spec).hostNetwork) return false;
   const dnsPods = cluster.podsMatching("kube-system", { "k8s-app": "kube-dns" });
   return dnsPods.some((dns) => evaluateConnectivity(cluster, src, { kind: "pod", ip: String(((dns as Spec).status as Spec).podIP), pod: dns }, 53, "UDP").allowed);
 }

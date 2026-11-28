@@ -18,6 +18,7 @@ import { ControllerError, defaultJob, jobLabels, reconcileCronJob, reconcileEndp
 import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, undefinedMount, volumeProblem } from "./lifecycle";
 import { workloadUtilization } from "./metrics";
 import { reconcileGateways } from "./gateway";
+import { aggregatedRules } from "./rbac";
 import { admitCustomResource, CrdError, crdKindInfo, validateCrd } from "./crd";
 import { LOCAL_REGISTRY, registryHas, registryImage } from "./commands/containers";
 
@@ -346,7 +347,8 @@ export class Cluster {
         if (!tmpl?.spec?.containers) throw invalid("spec.template.spec.containers", "Required value");
         if (!matchesSelector(tmpl.metadata?.labels, sel)) throw invalid("spec.template.metadata.labels", `Invalid value: ${JSON.stringify(tmpl.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``);
         validateContainerSecurity(tmpl.spec, "spec.template.spec", invalid);
-        validateMounts(tmpl.spec, "spec.template.spec", invalid);
+        const vct = o.kind === "StatefulSet" ? (((spec.volumeClaimTemplates as Spec[] | undefined) ?? []).map((t) => ({ name: String(((t.metadata as Spec | undefined)?.name) ?? ""), persistentVolumeClaim: { claimName: "" } }))) : [];
+        validateMounts(vct.length ? { ...tmpl.spec, volumes: [...(((tmpl.spec.volumes as Spec[] | undefined) ?? [])), ...vct] } : tmpl.spec, "spec.template.spec", invalid);
         if (o.kind === "Deployment") {
           const strat = (spec.strategy ?? {}) as Spec;
           if (strat.type !== undefined && !["RollingUpdate", "Recreate"].includes(String(strat.type))) throw invalid("spec.strategy.type", `Unsupported value: "${strat.type}": supported values: "Recreate", "RollingUpdate"`);
@@ -933,6 +935,7 @@ export class Cluster {
       reconcileEndpoints(this);
     }
     reconcileGateways(this);
+    for (const cr of this.list("ClusterRole")) if ((cr as Spec).aggregationRule) (cr as Spec).rules = aggregatedRules(this, cr);
     for (const q of this.list("ResourceQuota", null)) {
       const hard = (((q.spec as Spec | undefined)?.hard ?? {}) as Record<string, string>);
       const used = quotaUsage(this, q);

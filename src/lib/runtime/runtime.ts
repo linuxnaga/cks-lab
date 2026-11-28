@@ -607,7 +607,7 @@ export class MockRuntime {
       out.push(doc);
     }
     // Any other Pod manifest in the kubelet's staticPodPath becomes a mirror pod on the control plane node.
-    const dir = "/etc/kubernetes/manifests";
+    const dir = String((this.state.kubeletLoaded as Record<string, unknown> | undefined)?.staticPodPath ?? "/etc/kubernetes/manifests").replace(/\/$/, "");
     const known = new Set(Object.values(MANIFEST_PATH));
     const created = new Date(this.state.startedAt).toISOString().replace(/\.\d+Z$/, "Z");
     (this.vfs.isDir(dir) ? this.vfs.list(dir) : []).forEach((f, i) => {
@@ -652,6 +652,11 @@ export class MockRuntime {
         const bad = Object.entries(KUBELET_KERNEL_DEFAULTS).filter(([k, v]) => (this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]) !== v);
         if (bad.length) return { ok: false, error: `failed to run Kubelet: failed to start ContainerManager: [${bad.map(([k, v]) => `invalid kernel flag: ${k.replace(/\./g, "/")}, expected value: ${v}, actual value: ${this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]}`).join(", ")}]` };
       }
+      const ca = (((doc.authentication as Record<string, unknown> | undefined)?.x509 as Record<string, unknown> | undefined)?.clientCAFile) as string | undefined;
+      if (ca && !this.vfs.isFile(ca)) return { ok: false, error: `failed to run Kubelet: unable to load client CA file ${ca}: open ${ca}: no such file or directory` };
+      const sp = doc.staticPodPath as string | undefined;
+      if (doc.cgroupDriver !== undefined && !["systemd", "cgroupfs"].includes(String(doc.cgroupDriver))) return { ok: false, error: `failed to run Kubelet: invalid configuration: cgroupDriver must be one of "systemd", "cgroupfs", got "${doc.cgroupDriver}"` };
+      if (sp && !sp.startsWith("/")) return { ok: false, error: `failed to run Kubelet: invalid configuration: staticPodPath (--pod-manifest-path) ${sp} must be an absolute path` };
       return { ok: true, config: doc };
     } catch (e) {
       return { ok: false, error: `failed to load Kubelet config file ${path}, error: yaml: ${(e as Error).message.split("\n")[0]}` };

@@ -159,6 +159,59 @@ function affinityRequired(cluster: Cluster, pod: K8sObject, node: string): boole
   return true;
 }
 
+interface SpreadConstraint {
+  maxSkew?: number;
+  topologyKey?: string;
+  whenUnsatisfiable?: string;
+  labelSelector?: LabelSelector;
+  nodeTaintsPolicy?: string;
+  nodeAffinityPolicy?: string;
+}
+
+/**
+ * topologySpreadConstraints: for each constraint, the number of matching pods per topology domain.
+ * Domains come from nodes that match the pod's node selection (taints are ignored by default, as in
+ * the scheduler's nodeTaintsPolicy: Ignore).
+ */
+function spreadCounts(cluster: Cluster, pod: K8sObject, c: SpreadConstraint): Map<string, number> {
+  const key = String(c.topologyKey ?? "");
+  const counts = new Map<string, number>();
+  const spec = (pod.spec ?? {}) as Spec;
+  for (const node of cluster.list("Node")) {
+    const domain = node.metadata.labels?.[key];
+    if (domain === undefined) continue;
+    if (c.nodeAffinityPolicy !== "Ignore" && !matchesNodeSelection(spec, node)) continue;
+    if (c.nodeTaintsPolicy === "Honor" && nodeTaints(node).some((t) => t.effect !== "PreferNoSchedule" && !tolerates(spec.tolerations as Toleration[] | undefined, t))) continue;
+    const n = podsOnNode(cluster, node.metadata.name, pod).filter((p) => p.metadata.namespace === pod.metadata.namespace && matchesSelector(p.metadata.labels, c.labelSelector ?? {})).length;
+    counts.set(domain, (counts.get(domain) ?? 0) + n);
+  }
+  return counts;
+}
+
+function spreadConstraints(pod: K8sObject): SpreadConstraint[] {
+  return (((pod.spec as Spec | undefined)?.topologySpreadConstraints as SpreadConstraint[] | undefined) ?? []);
+}
+
+function spreadViolated(cluster: Cluster, pod: K8sObject, node: K8sObject): boolean {
+  for (const c of spreadConstraints(pod).filter((x) => (x.whenUnsatisfiable ?? "DoNotSchedule") === "DoNotSchedule")) {
+    const domain = node.metadata.labels?.[String(c.topologyKey)];
+    if (domain === undefined) return true;
+    const counts = spreadCounts(cluster, pod, c);
+    const min = Math.min(...counts.values());
+    if ((counts.get(domain) ?? 0) + 1 - min > Number(c.maxSkew ?? 1)) return true;
+  }
+  return false;
+}
+
+function spreadScore(cluster: Cluster, pod: K8sObject, node: K8sObject): number {
+  let score = 0;
+  for (const c of spreadConstraints(pod)) {
+    const domain = node.metadata.labels?.[String(c.topologyKey)];
+    if (domain !== undefined) score -= spreadCounts(cluster, pod, c).get(domain) ?? 0;
+  }
+  return score;
+}
+
 function describeTaint(t: Taint): string {
   return `{${t.key}: ${t.value ?? ""}}`;
 }
@@ -171,7 +224,7 @@ export interface ScheduleResult {
 
 /** Whether a pod sets anything that the default placement would ignore. */
 function constrained(spec: Spec): boolean {
-  return !!(spec.nodeSelector || spec.affinity || spec.tolerations || ((spec.volumes as Spec[] | undefined) ?? []).some((v) => v.persistentVolumeClaim));
+  return !!(spec.nodeSelector || spec.affinity || spec.tolerations || spec.topologySpreadConstraints || ((spec.volumes as Spec[] | undefined) ?? []).some((v) => v.persistentVolumeClaim));
 }
 
 export function schedulePod(cluster: Cluster, pod: K8sObject): ScheduleResult {
@@ -234,6 +287,10 @@ export function schedulePod(cluster: Cluster, pod: K8sObject): ScheduleResult {
       why("1 node(s) didn't match pod affinity rules");
       continue;
     }
+    if (spreadViolated(cluster, pod, node)) {
+      why("1 node(s) didn't match pod topology spread constraints");
+      continue;
+    }
     feasible.push(node);
   }
   if (!feasible.length) {
@@ -245,7 +302,7 @@ export function schedulePod(cluster: Cluster, pod: K8sObject): ScheduleResult {
   const preferredDefault = ns === "kube-system" ? "controlplane" : "node01";
   const softTaint = (n: K8sObject) => nodeTaints(n).some((t) => t.effect === "PreferNoSchedule" && !tolerates(spec.tolerations as Toleration[] | undefined, t));
   const ranked = [...feasible].sort((a, b) => {
-    const score = (n: K8sObject) => preferredScore(spec, n) * 10 - (softTaint(n) ? 5 : 0) + (n.metadata.name === preferredDefault ? 1 : 0);
+    const score = (n: K8sObject) => preferredScore(spec, n) * 10 - (softTaint(n) ? 5 : 0) + spreadScore(cluster, pod, n) * 3 + (n.metadata.name === preferredDefault ? 1 : 0);
     return score(b) - score(a);
   });
   const node = ranked[0].metadata.name;
