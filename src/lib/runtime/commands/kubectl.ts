@@ -1202,6 +1202,16 @@ function fromLiterals(ctx: CmdCtx, a: ParsedArgs, encode: boolean): Record<strin
   for (const f of a.multi["from-file"] ?? []) {
     const [key, path] = f.includes("=") ? f.split("=") : [f.split("/").pop()!, f];
     const p = abs(ctx, path);
+    // A directory adds one key per regular file directly inside it.
+    if (!f.includes("=") && ctx.rt.vfs.isDir(p)) {
+      for (const name of ctx.rt.vfs.list(p)) {
+        const fp = `${p.replace(/\/$/, "")}/${name}`;
+        if (!ctx.rt.vfs.isFile(fp) || !/^[-._a-zA-Z0-9]+$/.test(name)) continue;
+        const content = ctx.rt.vfs.read(fp);
+        data[name] = encode ? toBase64(content) : content;
+      }
+      continue;
+    }
     if (!ctx.rt.vfs.isFile(p)) return `error: error reading ${path}: no such file or directory`;
     const content = ctx.rt.vfs.read(p);
     data[key] = encode ? toBase64(content) : content;

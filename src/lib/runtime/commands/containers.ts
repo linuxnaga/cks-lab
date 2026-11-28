@@ -320,7 +320,7 @@ export function containerTool(tool: "docker" | "podman"): Command {
         const a = parseArgs(args, { string: ["i", "input"], alias: { input: "i" } });
         const src = a.flags.i ? abs(ctx, String(a.flags.i)) : undefined;
         if (!src || !ctx.rt.vfs.isFile(src)) return fail(`Error: open ${a.flags.i ?? ""}: no such file or directory`);
-        const json = ctx.rt.vfs.read(src).split("\n").find((l) => l.startsWith("{"));
+        const json = ctx.rt.vfs.read(src).split("\n").find((l) => l.startsWith("{\""));
         if (!json) return fail("Error: payload does not match any of the supported image formats");
         const img = JSON.parse(json) as BuiltImage;
         save(ctx, IMAGE_STORE, [...store.filter((i) => i.id !== img.id), img]);
