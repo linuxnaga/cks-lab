@@ -81,7 +81,11 @@ export class Shell {
 
   private heredocMarkers(line: string): { strip: boolean; delim: string }[] {
     // Ignore markers inside quotes by masking quoted sections.
-    const masked = line.replace(/'[^']*'/g, (m) => " ".repeat(m.length)).replace(/"[^"]*"/g, (m) => " ".repeat(m.length));
+    // Quoted delimiters (<<'EOF', <<"EOF") must survive the masking.
+    const masked = line
+      .replace(/(<<-?\s*)(['"])([A-Za-z_][A-Za-z0-9_]*)\2/g, (_m, op: string, _q: string, d: string) => `${op} ${d} `)
+      .replace(/'[^']*'/g, (m) => " ".repeat(m.length))
+      .replace(/"[^"]*"/g, (m) => " ".repeat(m.length));
     const out: { strip: boolean; delim: string }[] = [];
     HEREDOC_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -128,6 +132,19 @@ export class Shell {
           continue;
         }
         break;
+      }
+      // Multi-line for/while loops: gather lines until the matching `done`.
+      if (/^\s*(for|while)\s/.test(line)) {
+        const depth = () => (line.match(/(^|[;\s])(for|while)\s/g) ?? []).length - (line.match(/(^|[;\s])done(?=$|[\s;|&])/g) ?? []).length;
+        while (depth() > 0) {
+          if (i >= lines.length) {
+            incomplete = true;
+            break;
+          }
+          const nextLine = lines[i++].trim();
+          if (!nextLine) continue;
+          line += /(\bdo|\bthen|;)\s*$/.test(line) ? " " + nextLine : "; " + nextLine;
+        }
       }
       const markers = this.heredocMarkers(line);
       const heredocs: string[] = [];
@@ -292,7 +309,8 @@ export class Shell {
           // consume delimiter word
           const m = line.slice(i).match(/^\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/);
           if (m) i += m[0].length;
-          tokens.push({ t: "op", v: "<<", body: heredocs[hd++] ?? "" });
+          const raw = heredocs[hd++] ?? "";
+          tokens.push({ t: "op", v: "<<", body: m && m[1] ? raw : this.expandText(raw) });
           continue;
         }
         tokens.push({ t: "op", v: op });
@@ -305,6 +323,29 @@ export class Shell {
     }
     push();
     return tokens;
+  }
+
+  /** Expands $VAR, ${VAR} and $(cmd) in free text (unquoted heredoc bodies). */
+  private expandText(text: string): string {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\" && (text[i + 1] === "$" || text[i + 1] === "\\" || text[i + 1] === "`")) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === "$") {
+        const d = this.readDollar(text, i);
+        out += d.value;
+        i = d.next;
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return out;
   }
 
   private readDollar(line: string, i: number): { value: string; next: number; literal?: boolean } {
@@ -417,6 +458,32 @@ export class Shell {
     let clear = false;
     const { units } = this.splitUnits(input);
     for (const unit of units) {
+      const loop = unit.line.match(/^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]*?)\s*;\s*do\s+([\s\S]*?)\s*;?\s*done\s*(?:;\s*([\s\S]*))?$/);
+      if (loop) {
+        let items: string[];
+        try {
+          items = this.tokenize(loop[2], []).flatMap((tk) => (tk.t !== "word" ? [] : tk.glob ? this.rt.vfs.glob(tk.v, this.rt.state.cwd) : [tk.v]));
+        } catch (e) {
+          if (!(e instanceof ShellSyntaxError)) throw e;
+          output += `-bash: ${e.message}\n`;
+          code = 2;
+          continue;
+        }
+        for (const item of items) {
+          this.rt.state.env[loop[1]] = item;
+          const res = this.runInternal(loop[3], captureOnly);
+          output += res.output;
+          code = res.code;
+          if (res.editor) return { output, code, editor: res.editor };
+        }
+        this.lastCode = code;
+        if (loop[4]?.trim()) {
+          const res = this.runInternal(loop[4], captureOnly);
+          output += res.output;
+          code = res.code;
+        }
+        continue;
+      }
       let parsed: { pipeline: SimpleCommand[]; sep: string }[];
       try {
         parsed = this.parse(this.tokenize(unit.line, unit.heredocs));
