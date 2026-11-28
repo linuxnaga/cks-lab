@@ -1,0 +1,703 @@
+[
+  {
+    "id": "q-001",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "networkpolicy",
+      "default-deny"
+    ],
+    "scenario": "Namespace `payments` must deny all inbound traffic to every pod, but outbound traffic must keep working.",
+    "prompt": "Which NetworkPolicy spec meets the requirement?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`podSelector: {}` and `policyTypes: [Ingress]` with no ingress rules",
+        "explanation": "Correct. All pods are selected and isolated for ingress, and no rule allows anything in."
+      },
+      {
+        "id": "b",
+        "text": "`podSelector: {}` and `policyTypes: [Ingress, Egress]` with no rules",
+        "explanation": "This also blocks all egress, including DNS."
+      },
+      {
+        "id": "c",
+        "text": "`podSelector: {}` with `ingress: [{}]`",
+        "explanation": "An empty rule `{}` allows traffic from everywhere."
+      },
+      {
+        "id": "d",
+        "text": "No policy; namespaces are isolated by default",
+        "explanation": "Kubernetes allows all pod traffic until a policy selects the pod."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Listing only Ingress in policyTypes isolates inbound traffic without touching egress. An empty ingress rule would allow everything."
+  },
+  {
+    "id": "q-002",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "networkpolicy",
+      "namespaceselector"
+    ],
+    "scenario": "A policy on `payments/ledger` should only admit Prometheus pods from the monitoring namespace.",
+    "snippet": {
+      "language": "yaml",
+      "code": "ingress:\n- from:\n  - namespaceSelector:\n      matchLabels:\n        team: monitoring\n  - podSelector:\n      matchLabels:\n        app: prometheus"
+    },
+    "prompt": "What traffic does this rule allow?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Only pods labelled app=prometheus in namespaces labelled team=monitoring",
+        "explanation": "That would require both selectors in the same list item."
+      },
+      {
+        "id": "b",
+        "text": "Any pod in a team=monitoring namespace, plus any app=prometheus pod in payments",
+        "explanation": "Correct. Two list items are ORed together."
+      },
+      {
+        "id": "c",
+        "text": "Only app=prometheus pods in any namespace",
+        "explanation": "A podSelector without namespaceSelector only matches the policy's own namespace."
+      },
+      {
+        "id": "d",
+        "text": "Nothing, because the rule is invalid",
+        "explanation": "The rule is valid YAML and a valid policy."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Each item under `from` is a separate peer and peers are ORed. Remove the second dash to AND the selectors."
+  },
+  {
+    "id": "q-003",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "networkpolicy",
+      "dns",
+      "egress"
+    ],
+    "scenario": "After applying a default-deny-all policy in `secure-zone`, `nslookup kubernetes.default` times out from every pod.",
+    "prompt": "What is the minimal fix?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Delete the default-deny policy",
+        "explanation": "That removes the isolation the task required."
+      },
+      {
+        "id": "b",
+        "text": "Add an egress rule allowing UDP and TCP 53 to the kube-dns pods in kube-system",
+        "explanation": "Correct. DNS needs port 53, and selecting kube-dns keeps the hole narrow."
+      },
+      {
+        "id": "c",
+        "text": "Add an ingress rule allowing port 53 into secure-zone",
+        "explanation": "DNS queries are egress from the client pods."
+      },
+      {
+        "id": "d",
+        "text": "Restart CoreDNS",
+        "explanation": "CoreDNS is healthy; the client traffic is being dropped."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Egress default-deny blocks DNS. Allow UDP and TCP 53 to CoreDNS by combining a namespaceSelector and a podSelector in one peer."
+  },
+  {
+    "id": "q-004",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "networkpolicy",
+      "metadata"
+    ],
+    "scenario": "Pods must not reach the cloud metadata endpoint, but all other egress has to work.",
+    "prompt": "Which egress peer achieves this?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`ipBlock: {cidr: 169.254.169.254/32}`",
+        "explanation": "This allows only the metadata endpoint."
+      },
+      {
+        "id": "b",
+        "text": "`ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}`",
+        "explanation": "Correct. Everything is allowed except the metadata IP."
+      },
+      {
+        "id": "c",
+        "text": "`namespaceSelector: {}`",
+        "explanation": "This allows all pods in all namespaces but blocks external traffic."
+      },
+      {
+        "id": "d",
+        "text": "`podSelector: {matchLabels: {metadata: deny}}`",
+        "explanation": "The metadata service is not a pod."
+      }
+    ],
+    "correct": "b",
+    "explanation": "`ipBlock.except` carves single addresses out of an allowed CIDR. It is the standard way to block 169.254.169.254."
+  },
+  {
+    "id": "q-005",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "kube-bench",
+      "cis",
+      "apiserver"
+    ],
+    "scenario": "kube-bench reports `[FAIL] 1.2.6 Ensure that the --authorization-mode argument is not set to AlwaysAllow`.",
+    "prompt": "Which change fixes 1.2.6, 1.2.7 and 1.2.8 together?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`--authorization-mode=RBAC`",
+        "explanation": "Fixes 1.2.6 and 1.2.8 but not 1.2.7, which needs Node."
+      },
+      {
+        "id": "b",
+        "text": "`--authorization-mode=Node,RBAC` in the API server manifest",
+        "explanation": "Correct. It removes AlwaysAllow and includes both Node and RBAC."
+      },
+      {
+        "id": "c",
+        "text": "`--anonymous-auth=false`",
+        "explanation": "That is check 1.2.1."
+      },
+      {
+        "id": "d",
+        "text": "Set `authorization.mode: Webhook` in the kubelet config",
+        "explanation": "That is the kubelet check 4.2.2."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Edit `/etc/kubernetes/manifests/kube-apiserver.yaml`. The kubelet restarts the static pod automatically."
+  },
+  {
+    "id": "q-006",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "kubelet",
+      "cis"
+    ],
+    "scenario": "You set `authentication.anonymous.enabled: false` in `/var/lib/kubelet/config.yaml`, but `curl -k https://localhost:10250/pods` still returns data.",
+    "prompt": "What did you forget?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Restart the API server",
+        "explanation": "The API server does not read the kubelet config."
+      },
+      {
+        "id": "b",
+        "text": "Restart the kubelet with `systemctl restart kubelet`",
+        "explanation": "Correct. The kubelet reads its config file only at startup."
+      },
+      {
+        "id": "c",
+        "text": "Run `kubeadm init phase kubelet-start`",
+        "explanation": "That rewrites the config instead of applying your edit."
+      },
+      {
+        "id": "d",
+        "text": "Delete all pods on the node",
+        "explanation": "Pods are not involved in kubelet authentication."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Kubelet configuration changes need a restart. Check `systemctl status kubelet` afterwards because a bad config stops it."
+  },
+  {
+    "id": "q-007",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "cis",
+      "permissions"
+    ],
+    "scenario": "kube-bench reports `[FAIL] 1.1.12 Ensure that the etcd data directory ownership is set to etcd:etcd`.",
+    "prompt": "Which command fixes it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`chmod 700 /var/lib/etcd`",
+        "explanation": "That fixes 1.1.11 (permissions), not ownership."
+      },
+      {
+        "id": "b",
+        "text": "`chown etcd:etcd /var/lib/etcd`",
+        "explanation": "Correct."
+      },
+      {
+        "id": "c",
+        "text": "`chown root:root /var/lib/etcd`",
+        "explanation": "CIS expects the etcd user to own the data directory."
+      },
+      {
+        "id": "d",
+        "text": "`chown etcd:etcd /etc/kubernetes/manifests/etcd.yaml`",
+        "explanation": "Manifests should be owned by root:root."
+      }
+    ],
+    "correct": "b",
+    "explanation": "The data directory is the `--data-dir` value in the etcd manifest, usually `/var/lib/etcd`."
+  },
+  {
+    "id": "q-008",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "ingress",
+      "tls"
+    ],
+    "scenario": "You added a TLS secret to an Ingress, but `curl -kv https://shop.example.com` still shows `CN = Kubernetes Ingress Controller Fake Certificate`.",
+    "prompt": "What is the most likely cause?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`spec.tls[].hosts` does not match the rule host, or the secret is in another namespace",
+        "explanation": "Correct. The controller falls back to its default certificate when it cannot use the referenced secret for that host."
+      },
+      {
+        "id": "b",
+        "text": "The Service is ClusterIP",
+        "explanation": "Ingress backends are normally ClusterIP services."
+      },
+      {
+        "id": "c",
+        "text": "The ingress class is nginx",
+        "explanation": "That is the expected class for the NGINX controller."
+      },
+      {
+        "id": "d",
+        "text": "TLS secrets must be of type Opaque",
+        "explanation": "They must be `kubernetes.io/tls`."
+      }
+    ],
+    "correct": "a",
+    "explanation": "The TLS secret must live in the Ingress's namespace and list the same host as the rule."
+  },
+  {
+    "id": "q-009",
+    "domain": 1,
+    "difficulty": "hard",
+    "tags": [
+      "tls",
+      "openssl"
+    ],
+    "scenario": "You have `api.crt` and two keys, `key-a.pem` and `key-b.pem`.",
+    "prompt": "How do you prove which key belongs to the certificate?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Compare `openssl x509 -noout -modulus -in api.crt` with `openssl rsa -noout -modulus -in key.pem`",
+        "explanation": "Correct. The pair shares the same modulus."
+      },
+      {
+        "id": "b",
+        "text": "Compare file sizes",
+        "explanation": "Two 2048-bit keys have nearly identical sizes."
+      },
+      {
+        "id": "c",
+        "text": "Check `openssl x509 -noout -subject`",
+        "explanation": "The subject says nothing about the private key."
+      },
+      {
+        "id": "d",
+        "text": "Try `kubectl create secret tls` with each key",
+        "explanation": "kubectl does not always validate the pair, and this is not a proof."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Hash both moduli with `sha256sum` for an easy comparison."
+  },
+  {
+    "id": "q-010",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "binaries",
+      "sha512sum"
+    ],
+    "scenario": "`/opt/release.sha512` contains `<hash>  kubelet`.",
+    "prompt": "Which command verifies `/usr/bin/kubelet` against it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`cd /usr/bin && sha512sum -c /opt/release.sha512`",
+        "explanation": "Correct. `-c` resolves the bare file name relative to the current directory."
+      },
+      {
+        "id": "b",
+        "text": "`sha256sum -c /opt/release.sha512`",
+        "explanation": "Wrong algorithm."
+      },
+      {
+        "id": "c",
+        "text": "`md5sum /usr/bin/kubelet`",
+        "explanation": "MD5 does not match a SHA-512 list."
+      },
+      {
+        "id": "d",
+        "text": "`kubelet --version`",
+        "explanation": "A tampered binary can print any version."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Always compare against checksums from the official release location."
+  },
+  {
+    "id": "q-011",
+    "domain": 1,
+    "difficulty": "hard",
+    "tags": [
+      "dashboard",
+      "rbac"
+    ],
+    "scenario": "The Kubernetes Dashboard runs with `--enable-skip-login` and its ServiceAccount is bound to cluster-admin.",
+    "prompt": "Which combination hardens it best?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Change the Service to LoadBalancer",
+        "explanation": "That exposes it even more."
+      },
+      {
+        "id": "b",
+        "text": "Remove skip-login and insecure-login, use a ClusterIP Service, and bind its ServiceAccount to `view` only",
+        "explanation": "Correct. Each step removes one attack path."
+      },
+      {
+        "id": "c",
+        "text": "Add `--auto-generate-certificates`",
+        "explanation": "TLS does not fix unauthenticated cluster-admin access."
+      },
+      {
+        "id": "d",
+        "text": "Scale the Deployment to 2 replicas",
+        "explanation": "Availability is not the problem."
+      }
+    ],
+    "correct": "b",
+    "explanation": "The Dashboard acts as its ServiceAccount when users skip login, so least privilege and no external exposure are essential."
+  },
+  {
+    "id": "q-012",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "etcd",
+      "tls",
+      "cis"
+    ],
+    "scenario": "kube-bench reports `[FAIL] 2.2 Ensure that the --client-cert-auth argument is set to true`.",
+    "prompt": "Where do you fix it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`/etc/kubernetes/manifests/etcd.yaml`",
+        "explanation": "Correct. etcd runs as a kubeadm static pod."
+      },
+      {
+        "id": "b",
+        "text": "`/etc/kubernetes/manifests/kube-apiserver.yaml`",
+        "explanation": "That is the etcd client side, not the server."
+      },
+      {
+        "id": "c",
+        "text": "`/var/lib/kubelet/config.yaml`",
+        "explanation": "Unrelated to etcd."
+      },
+      {
+        "id": "d",
+        "text": "`/etc/kubernetes/pki/etcd/ca.crt`",
+        "explanation": "That is a certificate, not configuration."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Set `--client-cert-auth=true` and remove `--auto-tls` so only certificates signed by the etcd CA are accepted."
+  },
+  {
+    "id": "q-013",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "rbac"
+    ],
+    "scenario": "A RoleBinding in namespace `dev` references the ClusterRole `edit`.",
+    "prompt": "Where can the subject use those permissions?",
+    "options": [
+      {
+        "id": "a",
+        "text": "In every namespace",
+        "explanation": "That would need a ClusterRoleBinding."
+      },
+      {
+        "id": "b",
+        "text": "Only in namespace `dev`",
+        "explanation": "Correct. A RoleBinding limits a ClusterRole to its own namespace."
+      },
+      {
+        "id": "c",
+        "text": "Only on cluster-scoped resources",
+        "explanation": "RoleBindings never grant cluster-scoped access."
+      },
+      {
+        "id": "d",
+        "text": "Nowhere; RoleBindings cannot reference ClusterRoles",
+        "explanation": "They can, and it is a common pattern."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Binding a ClusterRole with a RoleBinding is the standard way to reuse a role definition per namespace."
+  },
+  {
+    "id": "q-014",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "etcd",
+      "encryption"
+    ],
+    "scenario": "You configured `--encryption-provider-config` with `aescbc` and restarted the API server.",
+    "prompt": "Why does `etcdctl get /registry/secrets/default/db` still show plain text?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Existing Secrets were written before encryption was enabled",
+        "explanation": "Correct. Rewrite them with `kubectl get secrets -A -o json | kubectl replace -f -`."
+      },
+      {
+        "id": "b",
+        "text": "aescbc does not encrypt Secrets",
+        "explanation": "It does."
+      },
+      {
+        "id": "c",
+        "text": "etcdctl decrypts automatically",
+        "explanation": "etcdctl has no access to the encryption key."
+      },
+      {
+        "id": "d",
+        "text": "The identity provider must be listed first",
+        "explanation": "That is the opposite: identity first disables encryption for new writes."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Encryption happens on write. The first provider in the list is used for writes; the others only for reads."
+  },
+  {
+    "id": "q-015",
+    "domain": 2,
+    "difficulty": "easy",
+    "tags": [
+      "serviceaccount"
+    ],
+    "scenario": "A pod does not need to talk to the API server.",
+    "prompt": "What is the simplest way to avoid mounting a token into it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Delete the default ServiceAccount",
+        "explanation": "It is recreated automatically."
+      },
+      {
+        "id": "b",
+        "text": "Set `automountServiceAccountToken: false` in the pod spec",
+        "explanation": "Correct."
+      },
+      {
+        "id": "c",
+        "text": "Use `hostNetwork: true`",
+        "explanation": "Unrelated to tokens."
+      },
+      {
+        "id": "d",
+        "text": "Set `readOnlyRootFilesystem: true`",
+        "explanation": "The token is still mounted."
+      }
+    ],
+    "correct": "b",
+    "explanation": "The pod-level setting overrides the ServiceAccount-level setting."
+  },
+  {
+    "id": "q-016",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "apparmor"
+    ],
+    "scenario": "Profile `k8s-deny-write` is loaded on node01 and must be applied to container `app` on Kubernetes v1.31.",
+    "prompt": "Which spec is correct?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`securityContext.appArmorProfile: {type: Localhost, localhostProfile: k8s-deny-write}`",
+        "explanation": "Correct. This field is GA since v1.30."
+      },
+      {
+        "id": "b",
+        "text": "`securityContext.seccompProfile: {type: Localhost, localhostProfile: k8s-deny-write}`",
+        "explanation": "That is seccomp, not AppArmor."
+      },
+      {
+        "id": "c",
+        "text": "`securityContext.privileged: true`",
+        "explanation": "Privileged containers run unconfined."
+      },
+      {
+        "id": "d",
+        "text": "`spec.runtimeClassName: k8s-deny-write`",
+        "explanation": "RuntimeClass selects a runtime handler."
+      }
+    ],
+    "correct": "a",
+    "explanation": "The legacy annotation `container.apparmor.security.beta.kubernetes.io/<name>` still works but is deprecated."
+  },
+  {
+    "id": "q-017",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "pss"
+    ],
+    "scenario": "Namespace `prod` must reject pods that run as root or allow privilege escalation.",
+    "prompt": "What is the quickest built-in control?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`kubectl label ns prod pod-security.kubernetes.io/enforce=restricted`",
+        "explanation": "Correct. Pod Security Admission rejects non-compliant pods."
+      },
+      {
+        "id": "b",
+        "text": "Create a PodSecurityPolicy",
+        "explanation": "PSP was removed in v1.25."
+      },
+      {
+        "id": "c",
+        "text": "Add a NetworkPolicy",
+        "explanation": "NetworkPolicies control traffic, not pod specs."
+      },
+      {
+        "id": "d",
+        "text": "Set `--anonymous-auth=false`",
+        "explanation": "Unrelated."
+      }
+    ],
+    "correct": "a",
+    "explanation": "PSA labels: enforce, audit and warn, each with privileged, baseline or restricted."
+  },
+  {
+    "id": "q-018",
+    "domain": 4,
+    "difficulty": "hard",
+    "tags": [
+      "runtimeclass",
+      "gvisor"
+    ],
+    "scenario": "A pod with `runtimeClassName: gvisor` stays in ContainerCreating with `no runtime for \"runsc\" is configured`.",
+    "prompt": "Where is the problem?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The RuntimeClass name is wrong",
+        "explanation": "The error shows the RuntimeClass was found and resolved to handler runsc."
+      },
+      {
+        "id": "b",
+        "text": "containerd on that node has no `runsc` runtime handler configured",
+        "explanation": "Correct. The handler must exist in the containerd config on the node."
+      },
+      {
+        "id": "c",
+        "text": "gVisor needs privileged: true",
+        "explanation": "It does not."
+      },
+      {
+        "id": "d",
+        "text": "The pod needs an AppArmor profile",
+        "explanation": "Unrelated."
+      }
+    ],
+    "correct": "b",
+    "explanation": "RuntimeClass maps a name to a CRI handler. The node's container runtime must know that handler."
+  },
+  {
+    "id": "q-019",
+    "domain": 5,
+    "difficulty": "easy",
+    "tags": [
+      "trivy"
+    ],
+    "scenario": "You must find images in namespace `team` that have CRITICAL vulnerabilities.",
+    "prompt": "Which command lists only those findings for an image?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`trivy image --severity CRITICAL nginx:1.19`",
+        "explanation": "Correct."
+      },
+      {
+        "id": "b",
+        "text": "`trivy config nginx:1.19`",
+        "explanation": "`trivy config` scans IaC files, not images."
+      },
+      {
+        "id": "c",
+        "text": "`kube-bench run --targets node`",
+        "explanation": "kube-bench checks CIS configuration."
+      },
+      {
+        "id": "d",
+        "text": "`crictl images --critical`",
+        "explanation": "No such flag."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Combine with `kubectl get pods -n team -o jsonpath='{..image}'` to find the images to scan."
+  },
+  {
+    "id": "q-020",
+    "domain": 6,
+    "difficulty": "medium",
+    "tags": [
+      "falco"
+    ],
+    "scenario": "You need a custom output for the Falco rule `Terminal shell in container` without changing the default rules file.",
+    "prompt": "Where do you put the change?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`/etc/falco/falco_rules.yaml`",
+        "explanation": "This file is replaced on upgrade."
+      },
+      {
+        "id": "b",
+        "text": "`/etc/falco/falco_rules.local.yaml`, redefining the rule's output with an override",
+        "explanation": "Correct. Local rules load after the defaults."
+      },
+      {
+        "id": "c",
+        "text": "The kube-apiserver audit policy",
+        "explanation": "Unrelated to Falco."
+      },
+      {
+        "id": "d",
+        "text": "`/etc/falco/falco.yaml` under `stdout_output`",
+        "explanation": "That toggles the output channel, not the rule text."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Restart Falco (or send SIGHUP) after changing rules and check the logs for the new output format."
+  }
+]

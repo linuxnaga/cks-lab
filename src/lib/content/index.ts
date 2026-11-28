@@ -1,0 +1,27 @@
+/**
+ * Content registry. Each lab batch is a JSON file of 20 labs; add new batches to LAB_BATCHES.
+ */
+import type { DomainId, Flashcard, Lab, Question } from "../types";
+import { validateFlashcard, validateLab, validateQuestion } from "./validate";
+import labs001 from "@/data/labs/labs-001-020.json";
+import flashcardData from "@/data/flashcards/flashcards.json";
+import questionData from "@/data/questions/questions.json";
+
+const LAB_BATCHES: unknown[][] = [labs001 as unknown[]];
+
+export const LABS: Lab[] = LAB_BATCHES.flat().map((l) => validateLab(l as Lab)).sort((a, b) => a.number - b.number);
+export const FLASHCARDS: Flashcard[] = (flashcardData as unknown[]).map((c) => validateFlashcard(c as Flashcard));
+export const QUESTIONS: Question[] = (questionData as unknown[]).map((q) => validateQuestion(q as Question));
+
+export function getLab(id: string): Lab | undefined {
+  return LABS.find((l) => l.id === id);
+}
+
+export function labsByDomain(domain: DomainId): Lab[] {
+  return LABS.filter((l) => l.domain === domain);
+}
+
+export function nextLab(id: string): Lab | undefined {
+  const idx = LABS.findIndex((l) => l.id === id);
+  return idx >= 0 ? LABS[idx + 1] : undefined;
+}

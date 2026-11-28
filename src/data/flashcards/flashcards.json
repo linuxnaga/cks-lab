@@ -1,0 +1,311 @@
+[
+  {
+    "id": "fc-001",
+    "domain": 1,
+    "tags": [
+      "networkpolicy",
+      "default-deny"
+    ],
+    "front": "What does a NetworkPolicy with `podSelector: {}` and `policyTypes: [Ingress]` but no `ingress` rules do?",
+    "back": "It selects every pod in its namespace and denies all inbound traffic to them. Egress is unaffected because Egress is not listed in policyTypes.",
+    "code": "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny-ingress\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress"
+  },
+  {
+    "id": "fc-002",
+    "domain": 1,
+    "tags": [
+      "networkpolicy",
+      "namespaceselector"
+    ],
+    "front": "In a NetworkPolicy `from` list, what is the difference between one item with `namespaceSelector` + `podSelector` and two separate items?",
+    "back": "One item ANDs the selectors: matching pods inside matching namespaces. Two items (two dashes) are ORed: any pod in the namespaces OR matching pods in the policy's own namespace.",
+    "code": "from:\n- namespaceSelector: {matchLabels: {team: monitoring}}\n  podSelector: {matchLabels: {app: prometheus}}   # AND"
+  },
+  {
+    "id": "fc-003",
+    "domain": 1,
+    "tags": [
+      "networkpolicy",
+      "dns",
+      "egress"
+    ],
+    "front": "You applied an egress default-deny and now pods cannot resolve names. What do you add?",
+    "back": "An egress rule allowing UDP and TCP port 53, ideally limited to the CoreDNS pods (`k8s-app: kube-dns`) in `kube-system`.",
+    "code": "egress:\n- to:\n  - namespaceSelector:\n      matchLabels:\n        kubernetes.io/metadata.name: kube-system\n    podSelector:\n      matchLabels:\n        k8s-app: kube-dns\n  ports:\n  - {protocol: UDP, port: 53}\n  - {protocol: TCP, port: 53}"
+  },
+  {
+    "id": "fc-004",
+    "domain": 1,
+    "tags": [
+      "networkpolicy",
+      "metadata"
+    ],
+    "front": "How do you block pods from reaching the cloud metadata service while keeping other egress?",
+    "back": "Use an egress `ipBlock` with `cidr: 0.0.0.0/0` and `except: [169.254.169.254/32]`.",
+    "code": "egress:\n- to:\n  - ipBlock:\n      cidr: 0.0.0.0/0\n      except:\n      - 169.254.169.254/32"
+  },
+  {
+    "id": "fc-005",
+    "domain": 1,
+    "tags": [
+      "networkpolicy",
+      "labels"
+    ],
+    "front": "Which label can you always use to select a namespace by name in a NetworkPolicy?",
+    "back": "`kubernetes.io/metadata.name`. The API server sets it automatically on every namespace (since v1.22) and it cannot be changed."
+  },
+  {
+    "id": "fc-006",
+    "domain": 1,
+    "tags": [
+      "kube-bench",
+      "cis"
+    ],
+    "front": "How do you run only specific CIS checks with kube-bench on the control plane?",
+    "back": "Use `--targets` to pick components and `--check` with a comma-separated list of check IDs.",
+    "code": "kube-bench run --targets master --check 1.2.1,1.2.16"
+  },
+  {
+    "id": "fc-007",
+    "domain": 1,
+    "tags": [
+      "kube-bench",
+      "cis",
+      "apiserver"
+    ],
+    "front": "Which kube-apiserver flags does CIS 1.2.6 to 1.2.8 care about, and what is the usual fix?",
+    "back": "`--authorization-mode` must not contain AlwaysAllow and must include Node and RBAC. Set `--authorization-mode=Node,RBAC`."
+  },
+  {
+    "id": "fc-008",
+    "domain": 1,
+    "tags": [
+      "kubelet",
+      "cis"
+    ],
+    "front": "Which three kubelet config settings close anonymous access to the kubelet API?",
+    "back": "`authentication.anonymous.enabled: false`, `authorization.mode: Webhook` and `readOnlyPort: 0`. Then `systemctl restart kubelet`.",
+    "code": "# /var/lib/kubelet/config.yaml\nauthentication:\n  anonymous:\n    enabled: false\nauthorization:\n  mode: Webhook\nreadOnlyPort: 0"
+  },
+  {
+    "id": "fc-009",
+    "domain": 1,
+    "tags": [
+      "cis",
+      "etcd"
+    ],
+    "front": "What permissions and owner does CIS expect on the etcd data directory?",
+    "back": "Mode 700 or stricter (1.1.11) and ownership `etcd:etcd` (1.1.12). The data directory is the `--data-dir` flag, usually `/var/lib/etcd`.",
+    "code": "chmod 700 /var/lib/etcd\nchown etcd:etcd /var/lib/etcd"
+  },
+  {
+    "id": "fc-010",
+    "domain": 1,
+    "tags": [
+      "ingress",
+      "tls"
+    ],
+    "front": "How do you create a TLS Secret for an Ingress from existing files?",
+    "back": "`kubectl create secret tls` stores them under the `tls.crt` and `tls.key` keys with type `kubernetes.io/tls`. Reference it from `spec.tls[].secretName`.",
+    "code": "kubectl create secret tls shop-tls -n shop --cert=shop.crt --key=shop.key"
+  },
+  {
+    "id": "fc-011",
+    "domain": 1,
+    "tags": [
+      "tls",
+      "openssl"
+    ],
+    "front": "How do you check that a private key belongs to a certificate?",
+    "back": "Compare the RSA modulus of both. Matching hashes mean they are a pair.",
+    "code": "openssl x509 -noout -modulus -in tls.crt | sha256sum\nopenssl rsa  -noout -modulus -in tls.key | sha256sum"
+  },
+  {
+    "id": "fc-012",
+    "domain": 1,
+    "tags": [
+      "binaries",
+      "sha512sum"
+    ],
+    "front": "How do you verify a downloaded kubelet binary?",
+    "back": "Compare its SHA-512 with the value published at dl.k8s.io, for example with `sha512sum -c`.",
+    "code": "echo \"$(cat kubelet.sha512)  /usr/bin/kubelet\" | sha512sum -c"
+  },
+  {
+    "id": "fc-013",
+    "domain": 1,
+    "tags": [
+      "dashboard",
+      "rbac"
+    ],
+    "front": "Which Kubernetes Dashboard arguments must you remove to harden it?",
+    "back": "`--enable-skip-login` and `--enable-insecure-login`. Also keep the Service internal (ClusterIP) and give its ServiceAccount only read-only RBAC, never cluster-admin."
+  },
+  {
+    "id": "fc-014",
+    "domain": 2,
+    "tags": [
+      "rbac"
+    ],
+    "front": "What is the difference between a RoleBinding to a ClusterRole and a ClusterRoleBinding to the same ClusterRole?",
+    "back": "A RoleBinding grants the ClusterRole's permissions only inside the RoleBinding's namespace. A ClusterRoleBinding grants them in every namespace and for cluster-scoped resources."
+  },
+  {
+    "id": "fc-015",
+    "domain": 2,
+    "tags": [
+      "rbac"
+    ],
+    "front": "How do you test what a ServiceAccount is allowed to do?",
+    "back": "Impersonate it with `kubectl auth can-i`.",
+    "code": "kubectl auth can-i list secrets -n prod --as=system:serviceaccount:prod:app\nkubectl auth can-i --list --as=system:serviceaccount:prod:app -n prod"
+  },
+  {
+    "id": "fc-016",
+    "domain": 2,
+    "tags": [
+      "serviceaccount"
+    ],
+    "front": "How do you stop a pod from getting a ServiceAccount token mounted?",
+    "back": "Set `automountServiceAccountToken: false` on the ServiceAccount or on the pod spec. The pod setting wins.",
+    "code": "spec:\n  serviceAccountName: app\n  automountServiceAccountToken: false"
+  },
+  {
+    "id": "fc-017",
+    "domain": 2,
+    "tags": [
+      "audit"
+    ],
+    "front": "What are the four audit levels in a Kubernetes audit policy?",
+    "back": "`None`, `Metadata` (user, verb, resource), `Request` (adds the request body) and `RequestResponse` (adds the response body). The first matching rule wins."
+  },
+  {
+    "id": "fc-018",
+    "domain": 2,
+    "tags": [
+      "etcd",
+      "encryption"
+    ],
+    "front": "After enabling encryption at rest, why are existing Secrets still unencrypted and how do you fix it?",
+    "back": "Encryption only applies on write. Rewrite all Secrets so they are stored with the new provider.",
+    "code": "kubectl get secrets -A -o json | kubectl replace -f -"
+  },
+  {
+    "id": "fc-019",
+    "domain": 2,
+    "tags": [
+      "apiserver",
+      "upgrade"
+    ],
+    "front": "What is the kubeadm order for upgrading a control plane node?",
+    "back": "Upgrade the kubeadm package, run `kubeadm upgrade plan` then `kubeadm upgrade apply v1.x.y`, drain the node, upgrade kubelet and kubectl, `systemctl daemon-reload && systemctl restart kubelet`, then uncordon."
+  },
+  {
+    "id": "fc-020",
+    "domain": 3,
+    "tags": [
+      "apparmor"
+    ],
+    "front": "How do you attach an AppArmor profile to a container on Kubernetes v1.30+?",
+    "back": "Use the `securityContext.appArmorProfile` field (the annotation is deprecated). The profile must already be loaded on the node.",
+    "code": "securityContext:\n  appArmorProfile:\n    type: Localhost\n    localhostProfile: k8s-deny-write"
+  },
+  {
+    "id": "fc-021",
+    "domain": 3,
+    "tags": [
+      "apparmor"
+    ],
+    "front": "How do you load an AppArmor profile and confirm it is enforced?",
+    "back": "Load it with `apparmor_parser` and check `aa-status`.",
+    "code": "apparmor_parser -q /etc/apparmor.d/k8s-deny-write\naa-status | grep k8s-deny-write"
+  },
+  {
+    "id": "fc-022",
+    "domain": 3,
+    "tags": [
+      "seccomp"
+    ],
+    "front": "Where must a Localhost seccomp profile live and how is it referenced?",
+    "back": "Under the kubelet's seccomp directory (`/var/lib/kubelet/seccomp/`). `localhostProfile` is a path relative to that directory.",
+    "code": "securityContext:\n  seccompProfile:\n    type: Localhost\n    localhostProfile: profiles/audit.json"
+  },
+  {
+    "id": "fc-023",
+    "domain": 4,
+    "tags": [
+      "pss"
+    ],
+    "front": "How do you enforce the restricted Pod Security Standard on a namespace?",
+    "back": "Label the namespace for Pod Security Admission.",
+    "code": "kubectl label ns prod pod-security.kubernetes.io/enforce=restricted"
+  },
+  {
+    "id": "fc-024",
+    "domain": 4,
+    "tags": [
+      "securitycontext"
+    ],
+    "front": "Which securityContext settings does the restricted profile require for every container?",
+    "back": "`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and `seccompProfile.type` RuntimeDefault or Localhost."
+  },
+  {
+    "id": "fc-025",
+    "domain": 4,
+    "tags": [
+      "runtimeclass",
+      "gvisor"
+    ],
+    "front": "How do you run a pod in gVisor?",
+    "back": "Create a RuntimeClass whose `handler` is `runsc` and set `runtimeClassName` on the pod.",
+    "code": "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: gvisor\nhandler: runsc"
+  },
+  {
+    "id": "fc-026",
+    "domain": 4,
+    "tags": [
+      "secrets"
+    ],
+    "front": "Why is a Secret's base64 value not a security control?",
+    "back": "Base64 is an encoding, not encryption. Anyone who can `get` the Secret or read etcd sees the value. Protect Secrets with RBAC and encryption at rest."
+  },
+  {
+    "id": "fc-027",
+    "domain": 5,
+    "tags": [
+      "trivy"
+    ],
+    "front": "How do you list only HIGH and CRITICAL vulnerabilities for an image with Trivy?",
+    "back": "Use the `--severity` filter.",
+    "code": "trivy image --severity HIGH,CRITICAL nginx:1.19"
+  },
+  {
+    "id": "fc-028",
+    "domain": 5,
+    "tags": [
+      "imagepolicywebhook",
+      "admission"
+    ],
+    "front": "Which three things are needed to enable the ImagePolicyWebhook admission plugin?",
+    "back": "Add it to `--enable-admission-plugins`, point `--admission-control-config-file` to an AdmissionConfiguration that references a kubeconfig for the webhook backend, and mount those files into the API server pod."
+  },
+  {
+    "id": "fc-029",
+    "domain": 6,
+    "tags": [
+      "falco"
+    ],
+    "front": "How do you change the output of an existing Falco rule without editing the default rules file?",
+    "back": "Redefine it in `/etc/falco/falco_rules.local.yaml` with `override: {output: replace}` (or an older `append`), then restart Falco.",
+    "code": "- rule: Terminal shell in container\n  output: \"%evt.time,%user.name,%container.id\"\n  override:\n    output: replace"
+  },
+  {
+    "id": "fc-030",
+    "domain": 6,
+    "tags": [
+      "immutability"
+    ],
+    "front": "Which pod settings make a container immutable at runtime?",
+    "back": "`readOnlyRootFilesystem: true` plus `emptyDir` volumes for paths that must stay writable, and no privileged mode or extra capabilities."
+  }
+]

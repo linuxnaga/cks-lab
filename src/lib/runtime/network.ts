@@ -1,0 +1,213 @@
+/**
+ * NetworkPolicy evaluation following the Kubernetes semantics:
+ *  - A pod is isolated for ingress/egress if any policy selects it with that policyType.
+ *  - Traffic is allowed if any selecting policy has a rule whose peers AND ports match.
+ *  - Both the egress side of the source and the ingress side of the destination must allow it.
+ */
+import type { Cluster } from "./cluster";
+import { type K8sObject, cidrContains, matchesSelector, type LabelSelector, ipToInt } from "./k8s";
+
+type Spec = Record<string, unknown>;
+
+export interface Endpoint {
+  kind: "pod" | "external";
+  ip: string;
+  pod?: K8sObject;
+}
+
+export interface ConnectivityResult {
+  allowed: boolean;
+  reason: string;
+}
+
+function policyTypes(np: K8sObject): string[] {
+  const spec = np.spec as Spec;
+  const types = spec.policyTypes as string[] | undefined;
+  if (types && types.length) return types;
+  const t = ["Ingress"];
+  if (spec.egress) t.push("Egress");
+  return t;
+}
+
+function selecting(cluster: Cluster, pod: K8sObject, direction: "Ingress" | "Egress"): K8sObject[] {
+  return cluster
+    .list("NetworkPolicy", pod.metadata.namespace)
+    .filter((np) => policyTypes(np).includes(direction) && matchesSelector(pod.metadata.labels, (np.spec as Spec).podSelector as LabelSelector));
+}
+
+function peerMatches(cluster: Cluster, peer: Spec, policyNs: string, other: Endpoint): boolean {
+  if (peer.ipBlock) {
+    const ib = peer.ipBlock as { cidr: string; except?: string[] };
+    if (!cidrContains(ib.cidr, other.ip)) return false;
+    return !(ib.except ?? []).some((ex) => cidrContains(ex, other.ip));
+  }
+  if (other.kind !== "pod" || !other.pod) return false;
+  const podSel = peer.podSelector as LabelSelector | undefined;
+  const nsSel = peer.namespaceSelector as LabelSelector | undefined;
+  const otherNs = other.pod.metadata.namespace!;
+  if (nsSel === undefined && podSel === undefined) return true;
+  if (nsSel !== undefined) {
+    if (!matchesSelector(cluster.namespaceLabels(otherNs), nsSel)) return false;
+  } else if (otherNs !== policyNs) {
+    return false;
+  }
+  if (podSel !== undefined && !matchesSelector(other.pod.metadata.labels, podSel)) return false;
+  return true;
+}
+
+function namedPort(pod: K8sObject | undefined, name: string): number | undefined {
+  if (!pod) return undefined;
+  for (const c of ((pod.spec as Spec).containers as Spec[]) ?? []) {
+    for (const p of (c.ports as Spec[]) ?? []) if (p.name === name) return Number(p.containerPort);
+  }
+  return undefined;
+}
+
+function portMatches(ports: Spec[] | undefined, port: number, protocol: string, dstPod: K8sObject | undefined): boolean {
+  if (!ports || ports.length === 0) return true;
+  return ports.some((p) => {
+    const proto = (p.protocol as string | undefined) ?? "TCP";
+    if (proto !== protocol) return false;
+    if (p.port === undefined) return true;
+    let start: number | undefined;
+    if (typeof p.port === "number" || /^\d+$/.test(String(p.port))) start = Number(p.port);
+    else start = namedPort(dstPod, String(p.port));
+    if (start === undefined) return false;
+    const end = p.endPort !== undefined ? Number(p.endPort) : start;
+    return port >= start && port <= end;
+  });
+}
+
+function allowedBy(cluster: Cluster, policies: K8sObject[], direction: "Ingress" | "Egress", other: Endpoint, port: number, protocol: string, dstPod: K8sObject | undefined): K8sObject | undefined {
+  for (const np of policies) {
+    const spec = np.spec as Spec;
+    const rules = (direction === "Ingress" ? spec.ingress : spec.egress) as Spec[] | undefined;
+    for (const rule of rules ?? []) {
+      const peers = (direction === "Ingress" ? rule.from : rule.to) as Spec[] | undefined;
+      const peerOk = !peers || peers.length === 0 || peers.some((peer) => peerMatches(cluster, peer, np.metadata.namespace!, other));
+      if (peerOk && portMatches(rule.ports as Spec[] | undefined, port, protocol, dstPod)) return np;
+    }
+  }
+  return undefined;
+}
+
+export function evaluateConnectivity(cluster: Cluster, src: K8sObject, dst: Endpoint, port: number, protocol = "TCP"): ConnectivityResult {
+  const srcEp: Endpoint = { kind: "pod", ip: String(((src as Spec).status as Spec | undefined)?.podIP ?? ""), pod: src };
+  const hostNet = (p: K8sObject) => Boolean((p.spec as Spec).hostNetwork);
+  if (!hostNet(src)) {
+    const egress = selecting(cluster, src, "Egress");
+    if (egress.length) {
+      const ok = allowedBy(cluster, egress, "Egress", dst, port, protocol, dst.pod);
+      if (!ok) return { allowed: false, reason: `egress from ${src.metadata.namespace}/${src.metadata.name} denied by NetworkPolicy ${egress.map((e) => e.metadata.name).join(", ")}` };
+    }
+  }
+  if (dst.kind === "pod" && dst.pod && !hostNet(dst.pod)) {
+    const ingress = selecting(cluster, dst.pod, "Ingress");
+    if (ingress.length) {
+      const ok = allowedBy(cluster, ingress, "Ingress", srcEp, port, protocol, dst.pod);
+      if (!ok) return { allowed: false, reason: `ingress to ${dst.pod.metadata.namespace}/${dst.pod.metadata.name} denied by NetworkPolicy ${ingress.map((e) => e.metadata.name).join(", ")}` };
+    }
+  }
+  return { allowed: true, reason: "allowed" };
+}
+
+/** Whether a pod can resolve cluster DNS (egress to kube-dns on UDP 53). */
+export function canResolveDns(cluster: Cluster, src: K8sObject): boolean {
+  if ((src.spec as Spec).dnsPolicy === "None") return false;
+  const dnsPods = cluster.podsMatching("kube-system", { "k8s-app": "kube-dns" });
+  return dnsPods.some((dns) => evaluateConnectivity(cluster, src, { kind: "pod", ip: String(((dns as Spec).status as Spec).podIP), pod: dns }, 53, "UDP").allowed);
+}
+
+export interface ResolvedTarget {
+  endpoints: Endpoint[];
+  /** Port to test against the endpoints after Service targetPort translation. */
+  port: number;
+  needsDns: boolean;
+  display: string;
+  service?: K8sObject;
+  error?: string;
+}
+
+const EXTERNAL_HOSTS: Record<string, string> = {
+  "metadata.google.internal": "169.254.169.254",
+  "example.com": "93.184.215.14",
+  "www.example.com": "93.184.215.14",
+  "google.com": "142.250.74.46",
+  "www.google.com": "142.250.74.46",
+  "github.com": "140.82.121.4",
+  "registry-1.docker.io": "54.236.113.205",
+};
+
+/**
+ * Resolves a host (pod IP, service DNS name, cluster IP, external name) from the
+ * point of view of a pod in `fromNs`.
+ */
+export function resolveTarget(cluster: Cluster, host: string, port: number, fromNs: string): ResolvedTarget {
+  const pods = cluster.list("Pod", null);
+  if (ipToInt(host) !== null) {
+    const pod = pods.find((p) => ((p as Spec).status as Spec | undefined)?.podIP === host && !(p.spec as Spec).hostNetwork);
+    if (pod) return { endpoints: [{ kind: "pod", ip: host, pod }], port, needsDns: false, display: host };
+    const svc = cluster.list("Service", null).find((s) => (s.spec as Spec).clusterIP === host);
+    if (svc) return serviceTarget(cluster, svc, port, false, host);
+    return { endpoints: [{ kind: "external", ip: host }], port, needsDns: false, display: host };
+  }
+  const parts = host.replace(/\.$/, "").split(".");
+  // <svc>.<ns>.svc.cluster.local | <svc>.<ns>.svc | <svc>.<ns> | <svc>
+  if (parts.length === 1 || (parts.length >= 2 && cluster.get("Namespace", parts[1]) && (parts.length === 2 || parts[2] === "svc"))) {
+    const ns = parts.length === 1 ? fromNs : parts[1];
+    const svc = cluster.get("Service", parts[0], ns);
+    if (svc) return serviceTarget(cluster, svc, port, true, host);
+    // pod DNS: 10-244-1-5.ns.pod
+    if (parts.length >= 3 && parts[2] === "pod") {
+      const ip = parts[0].replace(/-/g, ".");
+      return { ...resolveTarget(cluster, ip, port, fromNs), needsDns: true, display: host };
+    }
+    if (parts.length <= 2 || parts[2] === "svc") return { endpoints: [], port, needsDns: true, display: host, error: `Could not resolve host: ${host}` };
+  }
+  const ext = EXTERNAL_HOSTS[host];
+  if (ext) return { endpoints: [{ kind: "external", ip: ext }], port, needsDns: true, display: host };
+  return { endpoints: [], port, needsDns: true, display: host, error: `Could not resolve host: ${host}` };
+}
+
+function serviceTarget(cluster: Cluster, svc: K8sObject, port: number, needsDns: boolean, display: string): ResolvedTarget {
+  const spec = svc.spec as Spec;
+  const ports = (spec.ports as Spec[]) ?? [];
+  const sp = ports.find((p) => Number(p.port) === port);
+  if (!sp) return { endpoints: [], port, needsDns, display, service: svc, error: `Failed to connect to ${display} port ${port}: Connection refused` };
+  const selector = spec.selector as Record<string, string> | undefined;
+  const backends = selector ? cluster.podsMatching(svc.metadata.namespace!, { matchLabels: selector }).filter((p) => ((p as Spec).status as Spec | undefined)?.phase === "Running") : [];
+  let target = sp.targetPort ?? sp.port;
+  let targetPort = Number(target);
+  if (Number.isNaN(targetPort) && backends[0]) {
+    target = namedPort(backends[0], String(target)) ?? port;
+    targetPort = Number(target);
+  }
+  if (svc.metadata.name === "kubernetes" && svc.metadata.namespace === "default") {
+    return { endpoints: [{ kind: "external", ip: "172.30.1.2" }], port: 6443, needsDns, display, service: svc };
+  }
+  if (!backends.length) return { endpoints: [], port: targetPort, needsDns, display, service: svc, error: `Failed to connect to ${display} port ${port}: Connection refused` };
+  return {
+    endpoints: backends.map((pod) => ({ kind: "pod" as const, ip: String(((pod as Spec).status as Spec).podIP), pod })),
+    port: targetPort,
+    needsDns,
+    display,
+    service: svc,
+  };
+}
+
+/** Whether a destination pod actually listens on a port (declared containerPort or well-known image port). */
+export function podListens(pod: K8sObject, port: number): boolean {
+  const containers = ((pod.spec as Spec).containers as Spec[]) ?? [];
+  const declared = containers.flatMap((c) => ((c.ports as Spec[]) ?? []).map((p) => Number(p.containerPort)));
+  if (declared.includes(port)) return true;
+  const images = containers.map((c) => String(c.image ?? ""));
+  const implicit: [RegExp, number[]][] = [
+    [/nginx|httpd|apache/, [80]],
+    [/redis/, [6379]],
+    [/postgres/, [5432]],
+    [/mysql|mariadb/, [3306]],
+    [/dashboard/, [8443, 9090]],
+    [/coredns/, [53]],
+  ];
+  return images.some((img) => implicit.some(([re, ports]) => re.test(img) && ports.includes(port)));
+}

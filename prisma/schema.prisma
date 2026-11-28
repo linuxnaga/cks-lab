@@ -1,0 +1,193 @@
+// Server-side persistence for CKS Lab. The app runs fully client-side today (LocalStorage +
+// IndexedDB); this schema is the target for account sync and leaderboards.
+// Usage: set DATABASE_URL, then `npx prisma migrate dev --name init`.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Difficulty {
+  easy
+  medium
+  hard
+  expert
+}
+
+enum LabStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+}
+
+enum ReviewGrade {
+  again
+  hard
+  good
+  easy
+}
+
+enum ExamMode {
+  exam
+  practice
+}
+
+enum XpSource {
+  lab
+  hint
+  flashcard
+  quiz
+  exam
+  streak
+  badge
+}
+
+model User {
+  id          String   @id @default(cuid())
+  email       String   @unique
+  displayName String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  progress   UserProgress?
+  labs       LabAttempt[]
+  cards      FlashcardState[]
+  reviews    FlashcardReview[]
+  answers    QuestionAnswer[]
+  exams      ExamAttempt[]
+  badges     UserBadge[]
+  xpEvents   XpEvent[]
+}
+
+/// Aggregates mirrored from the client UserProgress object.
+model UserProgress {
+  userId         String    @id
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  totalXp        Int       @default(0)
+  spendableXp    Int       @default(0)
+  level          Int       @default(1)
+  rank           String    @default("pod-rookie")
+  streakCurrent  Int       @default(0)
+  streakLongest  Int       @default(0)
+  lastActiveDay  DateTime? @db.Date
+  updatedAt      DateTime  @updatedAt
+
+  @@index([totalXp(sort: Desc)])
+}
+
+/// One row per user and lab; best time and hints are kept across replays.
+model LabAttempt {
+  id               String     @id @default(cuid())
+  userId           String
+  user             User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  labId            String     // e.g. "lab-001"
+  status           LabStatus  @default(NOT_STARTED)
+  attempts         Int        @default(0)
+  hintsRevealed    Int        @default(0)
+  xpSpentOnHints   Int        @default(0)
+  bestTimeSeconds  Int?
+  objectivesPassed String[]
+  completedAt      DateTime?
+  /// Optional compressed RuntimeState so a lab can be resumed on another device.
+  snapshot         Bytes?
+  updatedAt        DateTime   @updatedAt
+
+  @@unique([userId, labId])
+  @@index([labId])
+}
+
+/// Current SM-2 scheduling state of a card for a user.
+model FlashcardState {
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cardId         String   // e.g. "fc-001"
+  easeFactor     Float    @default(2.5)
+  interval       Int      @default(0)
+  repetitions    Int      @default(0)
+  lapses         Int      @default(0)
+  dueAt          DateTime
+  lastReviewedAt DateTime?
+
+  @@id([userId, cardId])
+  @@index([userId, dueAt])
+}
+
+/// Review log (append-only) for analytics and SM-2 tuning.
+model FlashcardReview {
+  id         String      @id @default(cuid())
+  userId     String
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cardId     String
+  grade      ReviewGrade
+  intervalAfter Int
+  reviewedAt DateTime    @default(now())
+
+  @@index([userId, reviewedAt])
+}
+
+model QuestionAnswer {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  questionId String   // e.g. "q-001"
+  optionId   String
+  correct    Boolean
+  examId     String?
+  exam       ExamAttempt? @relation(fields: [examId], references: [id], onDelete: SetNull)
+  answeredAt DateTime @default(now())
+
+  @@index([userId, questionId])
+}
+
+model ExamAttempt {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  mode         ExamMode
+  domain       Int?
+  total        Int
+  correct      Int
+  scorePercent Int
+  passed       Boolean
+  startedAt    DateTime
+  finishedAt   DateTime
+  answers      QuestionAnswer[]
+
+  @@index([userId, finishedAt])
+}
+
+/// Badge catalogue; definitions live in code (src/lib/gamification/badges.ts) and are seeded here.
+model Badge {
+  id          String      @id // e.g. "first-blood"
+  name        String
+  description String
+  tier        String
+  xpReward    Int
+  users       UserBadge[]
+}
+
+model UserBadge {
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  badgeId    String
+  badge      Badge    @relation(fields: [badgeId], references: [id])
+  unlockedAt DateTime @default(now())
+
+  @@id([userId, badgeId])
+}
+
+model XpEvent {
+  id     String   @id @default(cuid())
+  userId String
+  user   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  amount Int
+  reason String
+  source XpSource
+  at     DateTime @default(now())
+
+  @@index([userId, at])
+}
