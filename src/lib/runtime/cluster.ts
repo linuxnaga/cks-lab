@@ -958,7 +958,15 @@ export class Cluster {
     // A DaemonSet runs one pod on every node whose taints it tolerates and whose labels match its node selection.
     const dsNodes = w.kind === "DaemonSet" ? this.daemonSetNodes(tmpl.spec) : [];
     const replicas = w.kind === "DaemonSet" ? dsNodes.length : Number(spec.replicas ?? 1);
-    const owned = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
+    const ownedAll = this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name));
+    // A pod relabelled out of the selector is orphaned (released, not deleted), and a replacement is created.
+    const selector = spec.selector as LabelSelector | undefined;
+    const owned = selector ? ownedAll.filter((p) => {
+      if (matchesSelector(p.metadata.labels ?? {}, selector)) return true;
+      p.metadata.ownerReferences = p.metadata.ownerReferences?.filter((r) => !(r.kind === w.kind && r.name === w.metadata.name));
+      if (!p.metadata.ownerReferences?.length) delete p.metadata.ownerReferences;
+      return false;
+    }) : ownedAll;
     const current = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] === hash);
     let stale = owned.filter((p) => p.metadata.labels?.["pod-template-hash"] !== hash);
     const sig = () => this.state.objects.filter((p) => p.kind === "Pod" && p.metadata.namespace === ns && p.metadata.ownerReferences?.some((r) => r.kind === w.kind && r.name === w.metadata.name)).map((p) => p.metadata.name).sort().join(",");
