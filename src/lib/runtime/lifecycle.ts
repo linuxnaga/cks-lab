@@ -337,9 +337,11 @@ function resolvePort(c: Spec, port: unknown): number | undefined {
   return p ? Number(p.containerPort) : undefined;
 }
 
-function servesPath(c: Spec, path: string): boolean {
+function servesPath(pod: K8sObject, c: Spec, path: string): boolean {
   const image = String(c.image ?? "");
   const p = path.split("?")[0] || "/";
+  const listed = pod.metadata?.annotations?.["cks.lab/http-paths"];
+  if (listed) return listed.split(",").map((x) => x.trim()).includes(p);
   if (/nginx|httpd|apache/.test(image)) return ["/", "/index.html"].includes(p) || (/nginx/.test(image) && p === "/50x.html");
   if (/agnhost/.test(image)) return ["/", "/healthz", "/readyz", "/hostname"].includes(p);
   return true;
@@ -354,7 +356,7 @@ export function runProbe(pod: K8sObject, c: Spec, probe: Spec, kind: "Liveness" 
     const scheme = String(http.scheme ?? "HTTP").toLowerCase();
     if (port === undefined) return { ok: false, message: `${kind} probe failed: port "${http.port}" not found in container ports` };
     if (!podListens(single, port)) return { ok: false, message: `${kind} probe failed: Get "${scheme}://${(pod as Spec).status ? String((((pod as Spec).status as Spec).podIP) ?? "") : ""}:${port}${path}": dial tcp ${String((((pod as Spec).status as Spec | undefined)?.podIP) ?? "")}:${port}: connect: connection refused` };
-    if (!servesPath(c, path)) return { ok: false, message: `${kind} probe failed: HTTP probe failed with statuscode: 404` };
+    if (!servesPath(pod, c, path)) return { ok: false, message: `${kind} probe failed: HTTP probe failed with statuscode: 404` };
     return { ok: true };
   }
   const tcp = probe.tcpSocket as Spec | undefined;

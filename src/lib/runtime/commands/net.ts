@@ -96,7 +96,9 @@ function ingressProbe(rt: MockRuntime, url: ParsedUrl): Probe | null {
     }
     const svc = ((match?.backend as Spec | undefined)?.service ?? (!match ? (spec.defaultBackend as Spec | undefined)?.service : undefined)) as Spec | undefined;
     if (!svc) return { ok: true, status: 404, body: "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body></html>\n", ip: NODE_IP, tlsSubject: subject, tlsIssuer: issuer, selfSigned: subject === issuer };
-    const port = Number((svc.port as Spec | undefined)?.number ?? 80);
+    const portRef = (svc.port ?? {}) as Spec;
+    const named = portRef.name !== undefined ? ((((rt.cluster.get("Service", String(svc.name), ns)?.spec as Spec | undefined)?.ports as Spec[] | undefined) ?? []).find((p) => p.name === portRef.name)) : undefined;
+    const port = Number(named?.port ?? portRef.number ?? 80);
     const target = resolveTarget(rt.cluster, String(svc.name), port, ns);
     if (!target.endpoints.length) return { ok: true, status: 503, body: "<html><head><title>503 Service Temporarily Unavailable</title></head><body><center><h1>503 Service Temporarily Unavailable</h1></center><hr><center>nginx</center></body></html>\n", ip: NODE_IP, tlsSubject: subject, tlsIssuer: issuer, selfSigned: subject === issuer };
     return { ok: true, status: 200, body: httpBody(target.endpoints[0].pod, url.path), ip: NODE_IP, tlsSubject: subject, tlsIssuer: issuer, selfSigned: subject === issuer };

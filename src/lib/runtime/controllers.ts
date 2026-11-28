@@ -343,10 +343,10 @@ export function recordRevision(cluster: Cluster, d: K8sObject, existing: K8sObje
     if (old >= 0) list.splice(old, 1);
     const unchangedCause = existing?.metadata.annotations?.[CHANGE_CAUSE] === cause;
     list.push({ revision: next, template: tmpl, changeCause: unchangedCause && old >= 0 ? prevCause : cause });
-    // Deployment revisionHistoryLimit (default 10) bounds the old ReplicaSets kept.
-    const limit = Number((d.spec as Spec).revisionHistoryLimit ?? 10);
-    while (list.length > limit + 1) list.shift();
   }
+  // Deployment revisionHistoryLimit (default 10) bounds the old ReplicaSets kept; the controller prunes on every sync.
+  const limit = Number((d.spec as Spec).revisionHistoryLimit ?? 10);
+  while (list.length > limit + 1) list.shift();
   d.metadata.annotations = { ...(d.metadata.annotations ?? {}), [REVISION]: String(list[list.length - 1].revision) };
 }
 
