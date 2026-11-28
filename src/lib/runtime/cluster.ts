@@ -271,6 +271,8 @@ export class Cluster {
   seed(text: string): void {
     for (const o of this.parseManifests(text)) {
       this.normalize(o);
+      if ((o as Spec).spec !== undefined) (o.metadata as Spec).generation ??= 1;
+      if (o.kind === "Pod") this.admitPriority(o);
       const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
       if (existing) this.state.objects = this.state.objects.filter((x) => x !== existing);
       // Seeding a Deployment twice leaves a rollout history, as two applies would.
@@ -604,6 +606,10 @@ export class Cluster {
     if (o.kind === "Pod" && !existing && wantsSidecar(this, o.metadata.namespace!, o.metadata)) injectSidecar((o.spec ??= {}) as Spec);
     if (o.kind === "Pod" && !existing) applyLimitRanges(this, o.metadata.namespace!, (o.spec ??= {}) as Spec);
     if (o.kind === "Pod" && !existing) this.alwaysPullImages(o.spec as Spec);
+    if (o.kind === "Pod" && !existing) {
+      const denied = this.admitPriority(o);
+      if (denied) throw new ApiError(denied, 403);
+    }
     if (o.kind === "Pod") {
       if (existing && mode !== "replace") {
         const strip = (p: K8sObject) => {
@@ -611,12 +617,19 @@ export class Cluster {
           s.containers = ((s.containers as Container[]) ?? []).filter((c) => c.name !== "istio-proxy");
           for (const c of (s.containers as Container[]) ?? []) delete c.image;
           delete s.nodeName;
+          delete s.priority;
+          delete s.preemptionPolicy;
           if ((s.serviceAccountName ?? "default") === "default") delete s.serviceAccountName;
           return s;
         };
         if (!deepEqual(strip(existing), strip(o))) {
           throw new ApiError(`The Pod "${o.metadata.name}" is invalid: spec: Forbidden: pod updates may not change fields other than \`spec.containers[*].image\`,\`spec.initContainers[*].image\`,\`spec.activeDeadlineSeconds\`,\`spec.tolerations\` (only additions to existing tolerations),\`spec.terminationGracePeriodSeconds\` (allow it to be set to 1 if it was previously negative)`);
         }
+      }
+      if (existing) {
+        const es = (existing.spec ?? {}) as Spec;
+        const os = (o.spec ??= {}) as Spec;
+        for (const k of ["priority", "preemptionPolicy", "priorityClassName"]) if (os[k] === undefined && es[k] !== undefined) os[k] = es[k];
       }
       this.admitPod(o, warnings);
     }
@@ -673,6 +686,8 @@ export class Cluster {
       }
       o.metadata.uid = existing.metadata.uid;
       o.metadata.creationTimestamp = existing.metadata.creationTimestamp;
+      const gen = Number((existing.metadata as Spec).generation ?? 1);
+      (o.metadata as Spec).generation = deepEqual((existing as Spec).spec ?? null, (o as Spec).spec ?? null) ? gen : gen + 1;
       if (o.kind === "Pod" && (existing as Record<string, unknown>).status) (o as Record<string, unknown>).status = (existing as Record<string, unknown>).status;
       this.normalize(o);
       this.state.objects = this.state.objects.map((x) => (x === existing ? o : x));
@@ -680,11 +695,32 @@ export class Cluster {
       return { action: mode === "replace" ? "replaced" : "configured", object: o, warnings };
     }
     this.normalize(o);
+    if ((o as Spec).spec !== undefined) (o.metadata as Spec).generation = 1;
     if (o.kind === "Job") this.labelJob(o);
     this.state.objects.push(o);
     if (o.kind === "Namespace") this.ensureDefaultSa(o.metadata.name);
     this.reconcile();
     return { action: "created", object: o, warnings };
+  }
+
+  /** The Priority admission plugin: resolves priorityClassName (or the global default) into spec.priority. */
+  private admitPriority(o: K8sObject): string | undefined {
+    const spec = ((o.spec ??= {}) as Spec);
+    const name = spec.priorityClassName as string | undefined;
+    const builtin: Record<string, number> = { "system-cluster-critical": 2000000000, "system-node-critical": 2000001000 };
+    if (name) {
+      const pc = this.get("PriorityClass", name) as Spec | undefined;
+      if (!pc && builtin[name] === undefined) return `pods "${o.metadata.name}" is forbidden: no PriorityClass with name ${name} was found`;
+      spec.priority = pc ? Number(pc.value ?? 0) : builtin[name];
+      if (pc?.preemptionPolicy) spec.preemptionPolicy = pc.preemptionPolicy;
+      return undefined;
+    }
+    const def = this.list("PriorityClass").find((p) => (p as Spec).globalDefault === true) as Spec | undefined;
+    if (def) {
+      spec.priorityClassName = (def as unknown as K8sObject).metadata.name;
+      spec.priority = Number(def.value ?? 0);
+    } else spec.priority = 0;
+    return undefined;
   }
 
   /**
@@ -1015,6 +1051,8 @@ export class Cluster {
       try {
         const ipw = imagePolicyDenial(this, pod, this.env.imagePolicy?.());
         if (ipw) throw new AdmissionDenied(ipw);
+        const prio = this.admitPriority(pod);
+        if (prio) throw new AdmissionDenied(prio);
         runAdmissionPolicies(this, pod, undefined, "CREATE", `system:serviceaccount:kube-system:${w.kind === "DaemonSet" ? "daemon-set" : w.kind === "StatefulSet" ? "statefulset" : "replicaset"}-controller`);
         checkLimitRanges(this, pod);
         checkQuota(this, pod);

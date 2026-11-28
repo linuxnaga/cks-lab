@@ -16,7 +16,7 @@ import { capHex, confinementOf } from "../confinement";
 import { KERNEL_RELEASE } from "../host";
 import { lookupImage } from "../images";
 import { jobFromCronJob, revisions, validCron } from "../controllers";
-import { metricsAvailable, topNodes, topPods } from "../metrics";
+import { kubeletTlsOk, metricsAvailable, topNodes, topPods } from "../metrics";
 import { nodeAllocatable, nodeRequested, parseTaintArg, podRequests } from "../scheduler";
 import { KustomizeError, kustomizeBuild, kustomizeYaml, strategicMerge } from "../kustomize";
 import { containerScript, isSidecar, podScriptFiles, scriptFollows, scriptOutput } from "../lifecycle";
@@ -54,15 +54,16 @@ function nsOf(a: ParsedArgs): string {
 
 function allObjects(ctx: CmdCtx, kind: string, ns: string | null): K8sObject[] {
   const base = ctx.rt.cluster.list(kind, ns);
-  if (kind === "Pod" && (ns === null || ns === "kube-system")) {
-    return [...base, ...ctx.rt.staticPods()].sort((x, y) => (x.metadata.namespace ?? "").localeCompare(y.metadata.namespace ?? "") || x.metadata.name.localeCompare(y.metadata.name));
+  const mirrors = kind === "Pod" ? ctx.rt.staticPods().filter((p) => ns === null || p.metadata.namespace === ns) : [];
+  if (mirrors.length) {
+    return [...base, ...mirrors].sort((x, y) => (x.metadata.namespace ?? "").localeCompare(y.metadata.namespace ?? "") || x.metadata.name.localeCompare(y.metadata.name));
   }
   return base;
 }
 
 function getObject(ctx: CmdCtx, kind: string, name: string, ns: string): K8sObject | undefined {
-  if (kind === "Pod" && ns === "kube-system") {
-    const sp = ctx.rt.staticPods().find((p) => p.metadata.name === name);
+  if (kind === "Pod") {
+    const sp = ctx.rt.staticPods().find((p) => p.metadata.name === name && p.metadata.namespace === ns);
     if (sp) return sp;
   }
   return ctx.rt.cluster.get(kind, name, ns);
@@ -286,6 +287,14 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
     case "HTTPRoute":
       header = ["NAME", "HOSTNAMES", "AGE"];
       body = objs.map((o) => [o.metadata.name, JSON.stringify(((o.spec as Spec)?.hostnames as string[] | undefined) ?? []).replace(/,/g, ","), a(o)]);
+      break;
+    case "EndpointSlice":
+      header = ["NAME", "ADDRESSTYPE", "PORTS", "ENDPOINTS", "AGE"];
+      body = objs.map((o) => {
+        const ports = (((o as Spec).ports as Spec[] | undefined) ?? []).map((p) => String(p.port)).join(",") || "<unset>";
+        const addrs = (((o as Spec).endpoints as Spec[] | undefined) ?? []).flatMap((e) => (e.addresses as string[] | undefined) ?? []);
+        return [o.metadata.name, String((o as Spec).addressType ?? "IPv4"), ports, addrs.length ? addrs.slice(0, 3).join(",") + (addrs.length > 3 ? ` + ${addrs.length - 3} more...` : "") : "<unset>", a(o)];
+      });
       break;
     case "CustomResourceDefinition":
       header = ["NAME", "CREATED AT"];
@@ -1105,15 +1114,21 @@ function deleteObjects(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   for (const { info, names } of targets) {
     let list = names;
     if (!names.length) {
-      if (!a.flags.all && !a.flags.l) return fail('error: resource(s) were provided, but no name was specified');
+      const fieldSel = a.flags["field-selector"] as string | undefined;
+      if (!a.flags.all && !a.flags.l && !fieldSel) return fail('error: resource(s) were provided, but no name was specified');
       let objs = ctx.rt.cluster.list(info.kind, info.namespaced ? ns : null);
       if (a.flags.l) objs = objs.filter((o) => matchesSelector(o.metadata.labels, parseSelectorString(String(a.flags.l))));
+      for (const part of fieldSel ? fieldSel.split(",") : []) {
+        const [k, v] = part.split(/!?=/);
+        const neg = part.includes("!=");
+        objs = objs.filter((o) => (String(jsonpath(o, `{.${k}}`)) === v) !== neg);
+      }
       list = objs.map((o) => o.metadata.name);
       if (!list.length) return { stderr: `No resources found\n` };
     }
     for (const n of list) {
-      if (info.kind === "Pod" && ns === "kube-system" && ctx.rt.staticPods().some((p) => p.metadata.name === n)) {
-        out += `pod "${n}" deleted from kube-system namespace\n`;
+      if (info.kind === "Pod" && ctx.rt.staticPods().some((p) => p.metadata.name === n && p.metadata.namespace === ns)) {
+        out += `pod "${n}" deleted from ${ns} namespace\n`;
         continue;
       }
       del(info, n, ns);
@@ -2049,6 +2064,9 @@ function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   if (!pod) return fail(`error: pods "${token}" not found`);
   const custom = pod.metadata.annotations?.["cks.lab/logs"];
   if (custom) return ok(custom.endsWith("\n") ? custom : custom + "\n");
+  if (/metrics-server/.test(String((((pod.spec as Spec).containers as Spec[] | undefined) ?? [])[0]?.image ?? "")) && !kubeletTlsOk({ apiVersion: "apps/v1", kind: "Deployment", metadata: pod.metadata, spec: { template: { spec: pod.spec } } } as K8sObject)) {
+    return ok(["controlplane", "node01"].map((n) => `E0115 10:00:12.311522       1 scraper.go:149] "Failed to scrape node" err="Get \"https://${n === "controlplane" ? "172.30.1.2" : "172.30.2.2"}:10250/metrics/resource\": tls: failed to verify certificate: x509: cannot validate certificate for ${n === "controlplane" ? "172.30.1.2" : "172.30.2.2"} because it doesn't contain any IP SANs" node="${n}"\n`).join("") + `I0115 10:00:19.802114       1 server.go:191] "Failed probe" probe="metric-storage-ready" err="no metrics to serve"\n`);
+  }
   const spec = pod.spec as Spec;
   const containers = (spec.containers as Spec[]) ?? [];
   const inits = (spec.initContainers as Spec[]) ?? [];

@@ -81,6 +81,8 @@ function webApp(opts: { chart: string; image: (v: ChartVersion) => string; port:
         ports: [{ name: "http", containerPort: opts.containerPort }],
       };
       if (Object.keys(resources).length) container.resources = resources;
+      const args = get(values, "args") as unknown[] | undefined;
+      if (Array.isArray(args) && args.length) container.args = args.map(String);
       const podSpec: Spec = { containers: [container] };
       const nodeSelector = get(values, "nodeSelector") as Spec | undefined;
       if (nodeSelector && Object.keys(nodeSelector).length) podSpec.nodeSelector = nodeSelector;
@@ -276,6 +278,8 @@ function parseSetValue(raw: string): unknown {
   if (raw === "false") return false;
   if (raw === "null") return null;
   if (/^-?\d+$/.test(raw)) return Number(raw);
+  const list = raw.match(/^\{(.*)\}$/);
+  if (list) return list[1] === "" ? [] : list[1].split(",").map(parseSetValue);
   return raw;
 }
 
@@ -283,7 +287,7 @@ function parseSetValue(raw: string): unknown {
 function applySets(values: Values, sets: string[], asString: boolean): Values {
   const out = clone(values);
   for (const group of sets) {
-    for (const pair of group.split(/,(?=[^,=]+=)/)) {
+    for (const pair of group.split(/,(?=[^,={}]+=)(?![^{]*\})/)) {
       const eq = pair.indexOf("=");
       if (eq < 0) throw new Error(`Error: failed parsing --set data: key "${pair}" has no value`);
       const path = pair.slice(0, eq).split(".");
@@ -292,7 +296,13 @@ function applySets(values: Values, sets: string[], asString: boolean): Values {
         if (!cur[k] || typeof cur[k] !== "object") cur[k] = {};
         cur = cur[k] as Values;
       }
-      cur[path[path.length - 1]] = asString ? pair.slice(eq + 1) : parseSetValue(pair.slice(eq + 1));
+      const last = path[path.length - 1];
+      const value = asString ? pair.slice(eq + 1) : parseSetValue(pair.slice(eq + 1));
+      const idx = last.match(/^(.+)\[(\d+)\]$/);
+      if (idx) {
+        if (!Array.isArray(cur[idx[1]])) cur[idx[1]] = [];
+        (cur[idx[1]] as unknown[])[Number(idx[2])] = value;
+      } else cur[last] = value;
     }
   }
   return out;

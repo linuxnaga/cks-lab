@@ -606,6 +606,34 @@ export class MockRuntime {
       };
       out.push(doc);
     }
+    // Any other Pod manifest in the kubelet's staticPodPath becomes a mirror pod on the control plane node.
+    const dir = "/etc/kubernetes/manifests";
+    const known = new Set(Object.values(MANIFEST_PATH));
+    const created = new Date(this.state.startedAt).toISOString().replace(/\.\d+Z$/, "Z");
+    (this.vfs.isDir(dir) ? this.vfs.list(dir) : []).forEach((f, i) => {
+      const path = `${dir}/${f}`;
+      if (known.has(path) || !/\.(ya?ml|json)$/.test(f) || !this.vfs.isFile(path)) return;
+      let doc: K8sObject | undefined;
+      try {
+        doc = YAML.parse(this.vfs.read(path)) as K8sObject;
+      } catch {
+        return;
+      }
+      if (!doc || doc.kind !== "Pod" || !doc.metadata?.name) return;
+      const pod = clone(doc);
+      const ns = pod.metadata.namespace ?? "default";
+      const containers = (((pod.spec as Record<string, unknown> | undefined)?.containers as Record<string, unknown>[] | undefined) ?? []);
+      pod.metadata = { ...pod.metadata, name: `${doc.metadata.name}-controlplane`, namespace: ns, uid: `static-${ns}-${doc.metadata.name}`, creationTimestamp: created, annotations: { ...(pod.metadata.annotations ?? {}), "kubernetes.io/config.source": "file", "kubernetes.io/config.mirror": `static-${f}` }, ownerReferences: [{ kind: "Node", name: "controlplane" }] };
+      (pod.spec as Record<string, unknown>).nodeName = "controlplane";
+      (pod as Record<string, unknown>).status = {
+        phase: "Running",
+        podIP: `10.244.0.${200 + i}`,
+        hostIP: "172.30.1.2",
+        conditions: [{ type: "Ready", status: "True" }],
+        containerStatuses: containers.map((c) => ({ name: c.name, image: c.image, ready: true, restartCount: 0, state: { running: { startedAt: created } } })),
+      };
+      out.push(pod);
+    });
     return out;
   }
 

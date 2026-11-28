@@ -66,6 +66,7 @@ export const KINDS: KindInfo[] = [
   { kind: "StorageClass", plural: "storageclasses", singular: "storageclass", short: ["sc"], namespaced: false, apiVersion: "storage.k8s.io/v1" },
   { kind: "HorizontalPodAutoscaler", plural: "horizontalpodautoscalers", singular: "horizontalpodautoscaler", short: ["hpa"], namespaced: true, apiVersion: "autoscaling/v2", altVersions: ["autoscaling/v1"] },
   { kind: "Endpoints", plural: "endpoints", singular: "endpoints", short: ["ep"], namespaced: true, apiVersion: "v1" },
+  { kind: "EndpointSlice", plural: "endpointslices", singular: "endpointslice", short: [], namespaced: true, apiVersion: "discovery.k8s.io/v1" },
   { kind: "PriorityClass", plural: "priorityclasses", singular: "priorityclass", short: ["pc"], namespaced: false, apiVersion: "scheduling.k8s.io/v1" },
   { kind: "PodDisruptionBudget", plural: "poddisruptionbudgets", singular: "poddisruptionbudget", short: ["pdb"], namespaced: true, apiVersion: "policy/v1" },
   { kind: "CustomResourceDefinition", plural: "customresourcedefinitions", singular: "customresourcedefinition", short: ["crd", "crds"], namespaced: false, apiVersion: "apiextensions.k8s.io/v1" },

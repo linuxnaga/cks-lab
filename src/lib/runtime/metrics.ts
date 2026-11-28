@@ -11,7 +11,15 @@ type Spec = Record<string, unknown>;
 
 export function metricsAvailable(cluster: Cluster): boolean {
   const ms = cluster.get("Deployment", "metrics-server", "kube-system");
-  return !!ms && Number((((ms as Spec).status as Spec | undefined)?.readyReplicas) ?? 0) > 0;
+  if (!ms || Number((((ms as Spec).status as Spec | undefined)?.readyReplicas) ?? 0) === 0) return false;
+  return kubeletTlsOk(ms);
+}
+
+/** The kubelets serve self-signed certificates: metrics-server must skip verification (or trust a CA) to scrape them. */
+export function kubeletTlsOk(ms: K8sObject): boolean {
+  const c = ((((((ms.spec as Spec | undefined)?.template as Spec | undefined)?.spec as Spec | undefined)?.containers as Spec[] | undefined) ?? [])[0] ?? {}) as Spec;
+  const args = [...(((c.args as string[] | undefined) ?? [])), ...(((c.command as string[] | undefined) ?? []))].map(String);
+  return args.some((a) => a === "--kubelet-insecure-tls" || a === "--kubelet-insecure-tls=true" || a.startsWith("--kubelet-certificate-authority="));
 }
 
 function running(p: K8sObject): boolean {

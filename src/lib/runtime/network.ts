@@ -289,6 +289,34 @@ function serviceTarget(cluster: Cluster, svc: K8sObject, port: number, needsDns:
   if (svc.metadata.name === "kubernetes" && svc.metadata.namespace === "default") {
     return { endpoints: [{ kind: "external", ip: "172.30.1.2" }], port: 6443, needsDns, display, service: svc };
   }
+  if (!selector) {
+    // No selector: endpoints are whatever EndpointSlices (or a legacy Endpoints object) the user published.
+    const pods = cluster.list("Pod", null);
+    const manual: Endpoint[] = [];
+    let manualPort = targetPort;
+    const add = (ip: string) => {
+      const pod = pods.find((p) => podIpOf(p) === ip && !(p.spec as Spec).hostNetwork);
+      manual.push(pod ? { kind: "pod", ip, pod } : { kind: "external", ip });
+    };
+    for (const es of cluster.list("EndpointSlice", svc.metadata.namespace!).filter((e) => e.metadata.labels?.["kubernetes.io/service-name"] === svc.metadata.name)) {
+      const ports = ((es as Spec).ports as Spec[] | undefined) ?? [];
+      const mp = ports.find((p) => (p.name ?? "") === (sp.name ?? "")) ?? (ports.length === 1 && !sp.name ? ports[0] : undefined);
+      if (!mp) continue;
+      manualPort = Number(mp.port);
+      for (const e of ((es as Spec).endpoints as Spec[] | undefined) ?? []) if ((e.conditions as Spec | undefined)?.ready !== false) for (const ip of (e.addresses as string[] | undefined) ?? []) add(ip);
+    }
+    const ep = cluster.get("Endpoints", svc.metadata.name, svc.metadata.namespace);
+    if (!manual.length && ep && ep.metadata.annotations?.["cks.lab/managed"] !== "true") {
+      for (const sub of ((ep as Spec).subsets as Spec[] | undefined) ?? []) {
+        const ports = (sub.ports as Spec[] | undefined) ?? [];
+        const mp = ports.find((p) => (p.name ?? "") === (sp.name ?? "")) ?? (ports.length === 1 ? ports[0] : undefined);
+        if (!mp) continue;
+        manualPort = Number(mp.port);
+        for (const a of (sub.addresses as Spec[] | undefined) ?? []) add(String(a.ip));
+      }
+    }
+    if (manual.length) return { endpoints: manual, port: manualPort, needsDns, display, service: svc };
+  }
   if (!backends.length) return { endpoints: [], port: targetPort, needsDns, display, service: svc, error: `Failed to connect to ${display} port ${port}: Connection refused` };
   return {
     endpoints: backends.map((pod) => ({ kind: "pod" as const, ip: String(((pod as Spec).status as Spec).podIP), pod })),
