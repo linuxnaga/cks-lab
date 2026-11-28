@@ -1,6 +1,6 @@
 /** Tab completion for kubectl: subcommands, resource types, names, flags and files. */
 import type { MockRuntime } from "../runtime";
-import { KINDS, resolveKind } from "../k8s";
+import { allKinds, resolveKind } from "../k8s";
 
 const SUBCOMMANDS = ["get", "describe", "apply", "create", "delete", "edit", "exec", "logs", "run", "expose", "label", "annotate", "patch", "replace", "auth", "scale", "set", "rollout", "explain", "version", "config", "cluster-info", "api-resources", "certificate", "top"];
 const CREATE_SUBS = ["namespace", "secret", "serviceaccount", "configmap", "role", "clusterrole", "rolebinding", "clusterrolebinding", "deployment", "ingress", "service", "token"];
@@ -15,7 +15,7 @@ export function completeKubectl(rt: MockRuntime, words: string[], partial: strin
   const positional = words.filter((w, i) => !w.startsWith("-") && !["-n", "--namespace", "-o", "--output", "-l", "-f", "-c"].includes(words[i - 1] ?? ""));
   if (positional.length === 0) return SUBCOMMANDS;
   const sub = positional[0];
-  const resourceTypes = KINDS.flatMap((k) => [k.plural, k.singular, ...k.short]);
+  const resourceTypes = allKinds().flatMap((k) => [k.plural, k.singular, ...k.short]);
   if (sub === "create" && positional.length === 1) return CREATE_SUBS;
   if (sub === "create" && positional[1] === "secret" && positional.length === 2) return ["generic", "tls", "docker-registry"];
   if (sub === "auth" && positional.length === 1) return ["can-i", "whoami"];

@@ -28,6 +28,8 @@ export interface KindInfo {
   apiVersion: string;
   /** Other API versions the server still serves for this kind. */
   altVersions?: string[];
+  /** API group of a kind registered by a CustomResourceDefinition. */
+  group?: string;
 }
 
 export const KINDS: KindInfo[] = [
@@ -66,15 +68,38 @@ export const KINDS: KindInfo[] = [
   { kind: "Endpoints", plural: "endpoints", singular: "endpoints", short: ["ep"], namespaced: true, apiVersion: "v1" },
   { kind: "PriorityClass", plural: "priorityclasses", singular: "priorityclass", short: ["pc"], namespaced: false, apiVersion: "scheduling.k8s.io/v1" },
   { kind: "PodDisruptionBudget", plural: "poddisruptionbudgets", singular: "poddisruptionbudget", short: ["pdb"], namespaced: true, apiVersion: "policy/v1" },
+  { kind: "CustomResourceDefinition", plural: "customresourcedefinitions", singular: "customresourcedefinition", short: ["crd", "crds"], namespaced: false, apiVersion: "apiextensions.k8s.io/v1" },
+  { kind: "GatewayClass", plural: "gatewayclasses", singular: "gatewayclass", short: ["gc"], namespaced: false, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "Gateway", plural: "gateways", singular: "gateway", short: ["gtw"], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "HTTPRoute", plural: "httproutes", singular: "httproute", short: [], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "ReferenceGrant", plural: "referencegrants", singular: "referencegrant", short: ["refgrant"], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1beta1" },
 ];
 
+/** Kinds registered by the CustomResourceDefinitions of the cluster currently in use (see Cluster.syncCustomKinds). */
+let customKinds: KindInfo[] = [];
+
+export function setCustomKinds(kinds: KindInfo[]): void {
+  customKinds = kinds;
+}
+
+export function allKinds(): KindInfo[] {
+  return customKinds.length ? [...KINDS, ...customKinds] : KINDS;
+}
+
 export function resolveKind(token: string): KindInfo | undefined {
-  const t = token.toLowerCase().split(".")[0];
-  return KINDS.find((k) => k.plural === t || k.singular === t || k.short.includes(t) || k.kind.toLowerCase() === t);
+  const parts = token.toLowerCase().split(".");
+  const t = parts[0];
+  const group = parts.slice(1).join(".");
+  const match = (k: KindInfo) => k.plural === t || k.singular === t || k.short.includes(t) || k.kind.toLowerCase() === t;
+  if (group) {
+    const g = allKinds().find((k) => match(k) && (k.group ?? k.apiVersion.split("/")[0]) === group);
+    if (g) return g;
+  }
+  return KINDS.find(match) ?? customKinds.find(match);
 }
 
 export function kindInfo(kind: string): KindInfo | undefined {
-  return KINDS.find((k) => k.kind === kind);
+  return KINDS.find((k) => k.kind === kind) ?? customKinds.find((k) => k.kind === kind);
 }
 
 // ---------------------------------------------------------------------------

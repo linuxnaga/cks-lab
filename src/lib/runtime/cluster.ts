@@ -3,7 +3,7 @@
  * RuntimeClass) and lightweight controllers (Deployments, DaemonSets, ServiceAccounts).
  */
 import YAML from "yaml";
-import { type K8sObject, KINDS, clone, deepEqual, kindInfo, matchesSelector, shortHash, isValidCidr, type LabelSelector } from "./k8s";
+import { type K8sObject, KINDS, allKinds, setCustomKinds, clone, deepEqual, kindInfo, matchesSelector, shortHash, isValidCidr, type LabelSelector } from "./k8s";
 import { NODE_IP, WORKER_IP } from "./control-plane";
 import { sha256, toBase64 } from "./crypto";
 import { SAFE_POD_SYSCTLS, sysctlAllowed } from "./host";
@@ -17,6 +17,8 @@ import { admitClaim, checkStorageClassUpdate, deleteClaim, reconcileStorage, Sto
 import { ControllerError, defaultJob, jobLabels, reconcileCronJob, reconcileEndpoints, reconcileHpa, reconcileJob, recordRevision, type Revision, validateCronJob, validateHpa, validateJob } from "./controllers";
 import { containerOutcome, envReferenceProblem, initState, isSidecar, runProbe, undefinedMount, volumeProblem } from "./lifecycle";
 import { workloadUtilization } from "./metrics";
+import { reconcileGateways } from "./gateway";
+import { admitCustomResource, CrdError, crdKindInfo, validateCrd } from "./crd";
 import { LOCAL_REGISTRY, registryHas, registryImage } from "./commands/containers";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
@@ -192,6 +194,17 @@ export class Cluster {
   constructor(env: ClusterEnv, state?: ClusterState) {
     this.env = env;
     this.state = state ?? { objects: [], events: [], nextIp: 10, rv: 1000 };
+    this.syncCustomKinds();
+  }
+
+  /** Registers the kinds this cluster's CRDs define (kind lookups are global, so call this before using a cluster). */
+  syncCustomKinds(): void {
+    setCustomKinds(this.state.objects.filter((o) => o.kind === "CustomResourceDefinition").map(crdKindInfo).filter((k): k is NonNullable<typeof k> => !!k));
+  }
+
+  /** The CRD that defines a custom kind, if `kind` is one. */
+  crdFor(kind: string): K8sObject | undefined {
+    return this.state.objects.find((o) => o.kind === "CustomResourceDefinition" && ((o.spec as Spec | undefined)?.names as Spec | undefined)?.kind === kind);
   }
 
   // -------------------------------------------------------------------------
@@ -552,11 +565,31 @@ export class Cluster {
   }
 
   apply(input: K8sObject, mode: "apply" | "create" | "replace" = "apply"): ApplyResult {
+    this.syncCustomKinds();
     const o = clone(input);
     this.validate(o);
     const info = kindInfo(o.kind)!;
     if (info.namespaced) o.metadata.namespace ??= "default";
     const warnings: string[] = [];
+    const crd = this.crdFor(o.kind);
+    if (crd) {
+      try {
+        warnings.push(...admitCustomResource(o, crd));
+      } catch (e) {
+        if (e instanceof CrdError) throw new ApiError(e.message, e.code);
+        throw e;
+      }
+    }
+    if (o.kind === "CustomResourceDefinition") {
+      try {
+        validateCrd(o);
+      } catch (e) {
+        if (e instanceof CrdError) throw new ApiError(e.message, e.code);
+        throw e;
+      }
+      const names = ((o.spec as Spec).names ?? {}) as Spec;
+      (o as Spec).status = { acceptedNames: { kind: names.kind, plural: names.plural, singular: names.singular ?? String(names.kind).toLowerCase(), ...(names.shortNames ? { shortNames: names.shortNames } : {}) }, conditions: [{ type: "NamesAccepted", status: "True", reason: "NoConflicts", message: "no conflicts found" }, { type: "Established", status: "True", reason: "InitialNamesAccepted", message: "the initial names have been accepted" }], storedVersions: (((o.spec as Spec).versions as Spec[]) ?? []).filter((v) => v.storage).map((v) => v.name) };
+    }
     const tmplMeta = o.kind === "Pod" ? o.metadata : ((o.spec as Spec | undefined)?.template as { metadata?: K8sObject["metadata"] } | undefined)?.metadata;
     const prefix = o.kind === "Pod" ? "metadata" : "spec.template.metadata";
     for (const key of Object.keys(tmplMeta?.annotations ?? {})) {
@@ -729,6 +762,7 @@ export class Cluster {
   }
 
   delete(kind: string, name: string, namespace?: string): K8sObject {
+    this.syncCustomKinds();
     const info = kindInfo(kind)!;
     const o = this.get(kind, name, namespace);
     if (!o) throw new ApiError(`Error from server (NotFound): ${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${name}" not found`, 404);
@@ -740,6 +774,12 @@ export class Cluster {
     }
     this.state.objects = this.state.objects.filter((x) => x !== o);
     if (kind === "Namespace") this.state.objects = this.state.objects.filter((x) => x.metadata.namespace !== name);
+    if (kind === "CustomResourceDefinition") {
+      // Deleting a CRD deletes every custom resource of its kind.
+      const k = String(((o.spec as Spec | undefined)?.names as Spec | undefined)?.kind ?? "");
+      this.state.objects = this.state.objects.filter((x) => x.kind !== k);
+      this.syncCustomKinds();
+    }
     if (kind === "Deployment") delete this.state.revisions?.[`${namespace ?? "default"}/${name}`];
     if (kind === "CronJob") {
       const jobs = this.state.objects.filter((x) => x.kind === "Job" && x.metadata.namespace === namespace && x.metadata.ownerReferences?.some((r) => r.kind === "CronJob" && r.name === name)).map((j) => j.metadata.name);
@@ -828,6 +868,7 @@ export class Cluster {
   private controllersUp = true;
 
   reconcile(): void {
+    this.syncCustomKinds();
     this.schedulerUp = this.env.schedulerRunning?.() ?? true;
     this.controllersUp = this.env.controllerManagerRunning?.() ?? true;
     if (this.state.containers) {
@@ -854,6 +895,7 @@ export class Cluster {
       for (const hpa of this.list("HorizontalPodAutoscaler", null)) reconcileHpa(this, hpa, (t, r) => workloadUtilization(this, t, r));
       reconcileEndpoints(this);
     }
+    reconcileGateways(this);
     for (const q of this.list("ResourceQuota", null)) {
       const hard = (((q.spec as Spec | undefined)?.hard ?? {}) as Record<string, string>);
       const used = quotaUsage(this, q);
@@ -1335,7 +1377,7 @@ export class Cluster {
   }
 
   knownKinds(): string[] {
-    return KINDS.map((k) => k.kind);
+    return allKinds().map((k) => k.kind);
   }
 }
 

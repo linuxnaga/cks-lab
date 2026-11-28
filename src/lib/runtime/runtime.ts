@@ -188,6 +188,7 @@ export class MockRuntime {
   }
 
   exec(input: string, opts: { recordHistory?: boolean } = {}): ExecOutcome {
+    this.cluster.syncCustomKinds();
     const trimmed = input.trim();
     if (trimmed && opts.recordHistory !== false) {
       this.state.history.push(trimmed);

@@ -225,6 +225,7 @@ export function runCheck(rt: MockRuntime, check: Check): CheckResult {
 }
 
 export function verifyLab(rt: MockRuntime, lab: Lab): VerifyReport {
+  rt.cluster.syncCustomKinds();
   rt.cluster.reconcile();
   const objectives = lab.objectives.map((o) => {
     const results = o.checks.map((c) => runCheck(rt, c));

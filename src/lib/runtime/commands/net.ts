@@ -8,6 +8,7 @@ import { decodePem, formatSubject } from "../crypto";
 import { fromBase64 } from "../crypto";
 import { parseArgs } from "./util";
 import { NODE_IP } from "../control-plane";
+import { GATEWAY_IP, routeThroughGateway } from "../gateway";
 
 type Spec = Record<string, unknown>;
 
@@ -103,12 +104,48 @@ function ingressProbe(rt: MockRuntime, url: ParsedUrl): Probe | null {
   return null;
 }
 
+function tlsOf(rt: MockRuntime, ref: { name: string; namespace: string } | undefined): { tlsSubject?: string; tlsIssuer?: string; selfSigned?: boolean } {
+  if (!ref) return {};
+  const sec = rt.cluster.get("Secret", ref.name, ref.namespace) as (K8sObject & { data?: Record<string, string> }) | undefined;
+  const crt = sec?.data?.["tls.crt"];
+  if (!crt) return {};
+  try {
+    const meta = decodePem(fromBase64(crt));
+    if (meta?.kind === "cert") return { tlsSubject: meta.subject, tlsIssuer: meta.issuer, selfSigned: meta.subject === meta.issuer };
+  } catch {
+    /* unreadable certificate */
+  }
+  return {};
+}
+
+/** A request to the Gateway API data plane: the Gateway address, or a listener/route hostname. */
+function gatewayProbe(rt: MockRuntime, url: ParsedUrl, headers: Record<string, string>, method: string, resolved?: string): Probe | null {
+  if (!rt.cluster.list("Gateway", null).length) return null;
+  const viaAddress = url.host === GATEWAY_IP || resolved === GATEWAY_IP;
+  const host = (headers.host ?? url.host).split(":")[0];
+  const m = routeThroughGateway(rt.cluster, { host, port: url.port, path: url.path, scheme: url.scheme, headers, method, viaAddress });
+  const page0 = `<html>\n<head><title>404 Not Found</title></head>\n<body>\n<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>\n`;
+  if (!m) return viaAddress ? { ok: true, status: 404, body: page0, headers: "HTTP/1.1 404 Not Found\n", ip: GATEWAY_IP } : null;
+  const tls = url.scheme === "https" ? tlsOf(rt, m.certificate) : {};
+  const page = (code: number, text: string) => `<html>\r\n<head><title>${code} ${text}</title></head>\r\n<body>\r\n<center><h1>${code} ${text}</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n`.replace(/\r\n/g, "\n");
+  if (m.headers) return { ok: true, status: m.status, body: page(m.status, m.status === 301 ? "Moved Permanently" : "Found"), headers: m.headers, ip: GATEWAY_IP, ...tls };
+  if (!m.service) return { ok: true, status: m.status, body: m.status === 404 ? page(404, "Not Found") : page(500, "Internal Server Error"), headers: `HTTP/1.1 ${m.status} ${m.status === 404 ? "Not Found" : "Internal Server Error"}\n`, ip: GATEWAY_IP, ...tls };
+  const target = resolveTarget(rt.cluster, m.service.name, m.service.port, m.service.namespace);
+  const ep = target.endpoints.find((e) => e.pod && podListens(e.pod, target.port));
+  if (!ep) return { ok: true, status: 503, body: page(503, "Service Temporarily Unavailable"), headers: "HTTP/1.1 503 Service Temporarily Unavailable\n", ip: GATEWAY_IP, ...tls };
+  return { ok: true, status: 200, body: httpBody(ep.pod, m.path), headers: `HTTP/1.1 200 OK\nServer: nginx\nX-Backend: ${m.service.name}\n`, ip: GATEWAY_IP, ...tls };
+}
+
 function resolveTargetRt(rt: MockRuntime, host: string, port: number, ns: string) {
   return resolveTarget(rt.cluster, host, port, ns);
 }
 
-export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "TCP", method = "GET"): Probe {
+export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "TCP", method = "GET", headers: Record<string, string> = {}, resolved?: string): Probe {
   const fromNs = src.pod?.metadata.namespace ?? "default";
+  if (url.scheme !== "tcp") {
+    const gw = gatewayProbe(rt, url, headers, method, resolved);
+    if (gw) return gw;
+  }
   if (!src.pod) {
     const ing = ingressProbe(rt, url);
     if (ing) return ing;
@@ -172,7 +209,15 @@ export function curl(rt: MockRuntime, argv: string[], src: Source): CmdResult {
   if (!url) return { stderr: `curl: (3) URL rejected: Malformed input to a URL function\n`, code: 3 };
   const timeout = Number(a.flags.m ?? a.flags["max-time"] ?? a.flags["connect-timeout"] ?? 0);
   const method = String(a.flags.X ?? (a.flags.d !== undefined ? "POST" : a.flags.I || a.flags.head ? "HEAD" : "GET")).toUpperCase();
-  const res = probe(rt, src, url, "TCP", method);
+  const headers: Record<string, string> = {};
+  argv.forEach((x, i) => {
+    const v = x === "-H" || x === "--header" ? argv[i + 1] : x.startsWith("--header=") ? x.slice(9) : undefined;
+    const m = v?.match(/^([^:]+):\s*(.*)$/);
+    if (m) headers[m[1].trim().toLowerCase()] = m[2].trim();
+  });
+  const resolveFlag = typeof a.flags.resolve === "string" ? a.flags.resolve.split(":") : [];
+  const resolved = resolveFlag.length >= 3 && resolveFlag[0] === url.host ? resolveFlag.slice(2).join(":") : undefined;
+  const res = probe(rt, src, url, "TCP", method, headers, resolved);
   const silent = !!(a.flags.s || a.flags.silent) && !a.flags.S;
   if (!res.ok) {
     if (res.kind === "dns") return { stderr: silent ? "" : `curl: (6) Could not resolve host: ${url.host}\n`, code: 6 };
