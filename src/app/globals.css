@@ -87,6 +87,9 @@
 .prose-lab strong { @apply font-semibold text-foreground; }
 .prose-lab pre { @apply my-2 overflow-x-auto rounded-md bg-terminal p-3 font-mono text-xs; }
 .prose-lab pre code { @apply bg-transparent p-0 text-emerald-200; }
+.prose-lab table { @apply my-3 w-full border-collapse text-sm; }
+.prose-lab th { @apply border-b border-border px-2 py-1.5 text-left font-semibold text-foreground; }
+.prose-lab td { @apply border-b border-border/60 px-2 py-1.5 align-top; }
 
 /* 3D flashcard */
 .perspective { perspective: 1400px; }

@@ -1,11 +1,12 @@
 /** systemd, process/socket listing, crictl, kubeadm, etcdctl, editors and host networking. */
 import YAML from "yaml";
-import type { Command, CmdCtx } from "../shell";
+import type { Command, CmdCtx, CmdResult } from "../shell";
 import { abs, fail, ok, parseArgs, table, C } from "./util";
 import { COMPONENTS, K8S_VERSION, MANIFEST_PATH, NODE_IP, parseStaticPod } from "../control-plane";
+import { K8S_PATCH_RELEASES } from "../packages";
 import { shortHash, queryOne, type K8sObject } from "../k8s";
 import { lookupImage, normalizeImage } from "../images";
-import { decodePem, fromBase64 } from "../crypto";
+import { decodePem, fromBase64, sha256 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { falcoAlerts } from "./security";
 
@@ -27,7 +28,7 @@ function kubeletLogs(ctx: CmdCtx): string {
   const svc = ctx.rt.state.services.kubelet;
   const ts = "Jan 15 09:00:00 controlplane kubelet[2154]:";
   if (!svc?.active) return `${ts} E0115 09:00:00.123456    2154 run.go:74] "command failed" err="${svc?.error ?? "kubelet stopped"}"\nJan 15 09:00:00 controlplane systemd[1]: kubelet.service: Main process exited, code=exited, status=1/FAILURE\nJan 15 09:00:00 controlplane systemd[1]: kubelet.service: Failed with result 'exit-code'.\n`;
-  const lines = [`${ts} I0115 09:00:00.100000    2154 server.go:484] "Kubelet version" kubeletVersion="${K8S_VERSION}"`, `${ts} I0115 09:00:00.200000    2154 kubelet_node_status.go:76] "Successfully registered node" node="controlplane"`];
+  const lines = [`${ts} I0115 09:00:00.100000    2154 server.go:484] "Kubelet version" kubeletVersion="${ctx.rt.packageVersion("kubelet") ?? K8S_VERSION}"`, `${ts} I0115 09:00:00.200000    2154 kubelet_node_status.go:76] "Successfully registered node" node="controlplane"`];
   for (const c of COMPONENTS) {
     const h = ctx.rt.componentHealth(c);
     if (!h.running) lines.push(`${ts} E0115 09:00:01.000000    2154 pod_workers.go:1301] "Error syncing pod, skipping" err="failed to \\"StartContainer\\" for \\"${c}\\" with CrashLoopBackOff: \\"back-off 40s restarting failed container=${c} pod=${c}-controlplane_kube-system\\"" pod="kube-system/${c}-controlplane"`);
@@ -262,7 +263,7 @@ function containers(ctx: CmdCtx): CriContainer[] {
   for (const c of COMPONENTS) {
     const h = ctx.rt.componentHealth(c);
     const id = shortHash(`static-${c}`, 13) + shortHash(c, 13);
-    out.push({ id, podId: shortHash(`sandbox-${c}`, 13), name: c, image: c === "etcd" ? "2e96e5913fc06" : shortHash(c, 13), pod: `${c}-controlplane`, ns: "kube-system", state: h.running ? "Running" : "Exited", attempt: h.running ? 0 : 4, logs: h.running ? `I0115 09:00:00.000000       1 server.go:150] Version: ${K8S_VERSION}\n` : `${h.error}\n` });
+    out.push({ id, podId: shortHash(`sandbox-${c}`, 13), name: c, image: c === "etcd" ? "2e96e5913fc06" : shortHash(c, 13), pod: `${c}-controlplane`, ns: "kube-system", state: h.running ? "Running" : "Exited", attempt: h.running ? 0 : 4, logs: h.running ? `I0115 09:00:00.000000       1 server.go:150] Version: ${ctx.rt.apiServerVersion()}\n` : `${h.error}\n` });
   }
   for (const p of ctx.rt.cluster.list("Pod", null)) {
     const st = (p as Spec).status as Spec | undefined;
@@ -308,7 +309,7 @@ const crictl: Command = (ctx) => {
     case "images":
     case "img": {
       const imgs = new Set(list.map((c) => c.image).filter((i) => i.includes(":") || i.includes("/")));
-      for (const c of COMPONENTS) imgs.add(c === "etcd" ? "registry.k8s.io/etcd:3.5.15-0" : `registry.k8s.io/${c}:${K8S_VERSION}`);
+      for (const c of COMPONENTS) imgs.add(c === "etcd" ? "registry.k8s.io/etcd:3.5.15-0" : `registry.k8s.io/${c}:${ctx.rt.apiServerVersion()}`);
       imgs.add("registry.k8s.io/pause:3.10");
       return ok(table([["IMAGE", "TAG", "IMAGE ID", "SIZE"], ...[...imgs].sort().map((i) => {
         const n = normalizeImage(i);
@@ -359,9 +360,58 @@ const crictl: Command = (ctx) => {
 // kubeadm / kubelet / etcdctl
 // ---------------------------------------------------------------------------
 
+const semver = (v: string) => v.replace(/^v/, "").split(".").map(Number);
+const cmpSemver = (a: string, b: string) => {
+  const [x, y] = [semver(a), semver(b)];
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+};
+
+function kubeadmUpgrade(ctx: CmdCtx, sub: string | undefined, kubeadmVersion: string): CmdResult {
+  const cluster = ctx.rt.apiServerVersion();
+  const kubelet = String(queryOne(ctx.rt.cluster.get("Node", "controlplane") ?? {}, "status.nodeInfo.kubeletVersion") ?? K8S_VERSION);
+  const newest = `v${K8S_PATCH_RELEASES[K8S_PATCH_RELEASES.length - 1]}`;
+  const health = ctx.rt.apiServerHealth();
+  const preflight = "[upgrade/config] Making sure the configuration is correct:\n[preflight] Running pre-flight checks.\n";
+  if (!health.running) return fail(`${preflight}[upgrade/health] FATAL: the control plane is not healthy: kube-apiserver is not running: ${health.error}`);
+  if (sub === "plan") {
+    let out = `${preflight}[upgrade] Running cluster health checks\n[upgrade] Fetching available versions to upgrade to\n[upgrade/versions] Cluster version: ${cluster}\n[upgrade/versions] kubeadm version: ${kubeadmVersion}\n[upgrade/versions] Target version: ${newest}\n[upgrade/versions] Latest version in the v1.31 series: ${newest}\n\n`;
+    if (cmpSemver(cluster, newest) >= 0) return ok(out + "Awesome, you're up-to-date! Enjoy!\n");
+    out += `Components that must be upgraded manually after you have upgraded the control plane with 'kubeadm upgrade apply':\nCOMPONENT   NODE           CURRENT   TARGET\nkubelet     controlplane   ${kubelet}   ${newest}\nkubelet     node01         ${K8S_VERSION}   ${newest}\n\nUpgrade to the latest version in the v1.31 series:\n\nCOMPONENT                 NODE           CURRENT    TARGET\nkube-apiserver            controlplane   ${cluster}    ${newest}\nkube-controller-manager   controlplane   ${cluster}    ${newest}\nkube-scheduler            controlplane   ${cluster}    ${newest}\nkube-proxy                               ${cluster}    ${newest}\nCoreDNS                                  v1.11.3    v1.11.3\netcd                      controlplane   3.5.15-0   3.5.15-0\n\nYou can now apply the upgrade by executing the following command:\n\n\tkubeadm upgrade apply ${newest}\n\n`;
+    if (cmpSemver(kubeadmVersion, newest) < 0) out += `Note: Before you can perform this upgrade, you have to update kubeadm to ${newest}.\n\n`;
+    return ok(out + "_____________________________________________________________________\n");
+  }
+  if (sub === "apply") {
+    const args = ctx.argv.slice(3);
+    const target = args.find((x) => !x.startsWith("-"));
+    if (!target) return fail(`${preflight}[upgrade/version] FATAL: missing one or more required arguments. Required arguments: [version]`);
+    if (!/^v\d+\.\d+\.\d+$/.test(target)) return fail(`[upgrade/version] FATAL: unable to parse version "${target}": could not parse "${target}" as version`);
+    if (!K8S_PATCH_RELEASES.includes(target.slice(1)) && semver(target)[1] === 31) return fail(`[upgrade/version] FATAL: the version "${target}" does not exist in the v1.31 release channel`);
+    if (semver(target)[1] !== semver(cluster)[1]) return fail(`[upgrade/version] FATAL: the specified version to upgrade to "${target}" is not supported by this simulator: only patch upgrades within v1.31 are available`);
+    if (cmpSemver(target, kubeadmVersion) > 0) return fail(`${preflight}[upgrade/version] FATAL: the --version argument is invalid due to these errors:\n\n\t- Specified version to upgrade to "${target}" is higher than the kubeadm version "${kubeadmVersion}". Upgrade kubeadm first using the tool you used to install kubeadm\n\nCan be bypassed if you pass the --force flag`);
+    if (cmpSemver(target, cluster) <= 0) return fail(`${preflight}[upgrade/version] FATAL: the --version argument is invalid due to these errors:\n\n\t- Specified version to upgrade to "${target}" is equal to or lower than the cluster version "${cluster}". Downgrades are not supported yet`);
+    if (!args.includes("-y") && !args.includes("--yes") && !args.includes("-f") && !args.includes("--force")) {
+      return { stdout: `${preflight}[upgrade/version] You have chosen to change the cluster version to "${target}"\n[upgrade/versions] Cluster version: ${cluster}\n[upgrade/versions] kubeadm version: ${kubeadmVersion}\n[upgrade] Are you sure you want to proceed? [y/N]: `, stderr: "error: won't proceed; the user didn't answer (Y|y) in order to continue (use --yes to answer non-interactively)\n", code: 1 };
+    }
+    for (const c of ["kube-apiserver", "kube-controller-manager", "kube-scheduler"] as const) {
+      const path = MANIFEST_PATH[c];
+      if (!ctx.rt.vfs.isFile(path)) continue;
+      ctx.rt.vfs.write(path, ctx.rt.vfs.read(path).replace(new RegExp(`(image: registry\\.k8s\\.io/${c}):v[0-9.]+`), `$1:${target}`));
+    }
+    for (const ds of ctx.rt.cluster.list("DaemonSet", "kube-system").filter((d) => d.metadata.name === "kube-proxy")) {
+      const cs = (((ds.spec as Spec).template as Spec).spec as Spec).containers as Spec[];
+      for (const c of cs) c.image = String(c.image).replace(/:v[0-9.]+$/, `:${target}`);
+    }
+    return ok(`${preflight}[upgrade/version] You have chosen to change the cluster version to "${target}"\n[upgrade/versions] Cluster version: ${cluster}\n[upgrade/versions] kubeadm version: ${kubeadmVersion}\n[upgrade/prepull] Pulling images required for setting up a Kubernetes cluster\n[upgrade/apply] Upgrading your Static Pod-hosted control plane to version "${target}" (timeout: 5m0s)...\n[upgrade/staticpods] Writing new Static Pod manifests to "/etc/kubernetes/tmp/kubeadm-upgraded-manifests"\n[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml" and backing up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests"\n[upgrade/staticpods] Component "kube-apiserver" upgraded successfully!\n[upgrade/staticpods] Component "kube-controller-manager" upgraded successfully!\n[upgrade/staticpods] Component "kube-scheduler" upgraded successfully!\n[addons] Applied essential addon: CoreDNS\n[addons] Applied essential addon: kube-proxy\n\n[upgrade/successful] SUCCESS! Your cluster was upgraded to "${target}". Enjoy!\n\n[upgrade/kubelet] Now that your control plane is upgraded, please proceed with upgrading your kubelets if you haven't already done so.\n`);
+  }
+  if (sub === "node") return ok("[upgrade] Reading configuration from the cluster...\n[upgrade] Upgrading your Static Pod-hosted control plane instance to version \"" + cluster + "\"...\n[upgrade] The control plane instance for this node was successfully updated!\n[upgrade] The configuration for this node was successfully updated!\n");
+  return fail(`unknown command "${sub ?? ""}" for "kubeadm upgrade"`);
+}
+
 const kubeadm: Command = (ctx) => {
   const [sub, sub2] = ctx.argv.slice(1);
-  if (sub === "version") return ok(`kubeadm version: &version.Info{Major:"1", Minor:"31", GitVersion:"${K8S_VERSION}", GitTreeState:"clean", GoVersion:"go1.22.8", Compiler:"gc", Platform:"linux/amd64"}\n`);
+  const kubeadmVersion = ctx.rt.packageVersion("kubeadm");
+  if (!kubeadmVersion) return fail("bash: kubeadm: command not found", 127);
+  if (sub === "version") return ok(`kubeadm version: &version.Info{Major:"1", Minor:"31", GitVersion:"${kubeadmVersion}", GitTreeState:"clean", GoVersion:"go1.22.8", Compiler:"gc", Platform:"linux/amd64"}\n`);
   if (sub === "certs" && sub2 === "check-expiration") {
     const certs: [string, string][] = [["admin.conf", "/etc/kubernetes/pki/ca.crt"], ["apiserver", "/etc/kubernetes/pki/apiserver.crt"], ["apiserver-etcd-client", "/etc/kubernetes/pki/apiserver-etcd-client.crt"], ["apiserver-kubelet-client", "/etc/kubernetes/pki/apiserver-kubelet-client.crt"], ["front-proxy-client", "/etc/kubernetes/pki/front-proxy-client.crt"], ["etcd-server", "/etc/kubernetes/pki/etcd/server.crt"]];
     const rows = [["CERTIFICATE", "EXPIRES", "RESIDUAL TIME", "CERTIFICATE AUTHORITY", "EXTERNALLY MANAGED"]];
@@ -371,13 +421,13 @@ const kubeadm: Command = (ctx) => {
     }
     return ok("[check-expiration] Reading configuration from the cluster...\n\n" + table(rows));
   }
-  if (sub === "upgrade" && sub2 === "plan") return ok(`[upgrade/versions] Cluster version: ${K8S_VERSION}\n[upgrade/versions] kubeadm version: ${K8S_VERSION}\n[upgrade/versions] Target version: v1.31.4\n\nComponents that must be upgraded manually after you have upgraded the control plane with 'kubeadm upgrade apply':\nCOMPONENT   NODE           CURRENT   TARGET\nkubelet     controlplane   ${K8S_VERSION}   v1.31.4\n\nYou can now apply the upgrade by executing the following command:\n\n\tkubeadm upgrade apply v1.31.4\n`);
+  if (sub === "upgrade") return kubeadmUpgrade(ctx, sub2, kubeadmVersion);
   if (sub === "token" && sub2 === "list") return ok(table([["TOKEN", "TTL", "EXPIRES", "USAGES", "DESCRIPTION", "EXTRA GROUPS"], ["abcdef.0123456789abcdef", "23h", "2026-01-16T09:00:00Z", "authentication,signing", "<none>", "system:bootstrappers:kubeadm:default-node-token"]]));
   return fail(`unknown command "${sub ?? ""}" for "kubeadm"`);
 };
 
 const kubelet: Command = (ctx) => {
-  if (ctx.argv.includes("--version")) return ok(`Kubernetes ${K8S_VERSION}\n`);
+  if (ctx.argv.includes("--version")) return ok(`Kubernetes ${ctx.rt.packageVersion("kubelet") ?? K8S_VERSION}\n`);
   return fail("kubelet is managed by systemd. Use: systemctl status kubelet / systemctl restart kubelet");
 };
 
@@ -397,15 +447,88 @@ function encryptionState(ctx: CmdCtx): { provider: string; key?: string } {
   }
 }
 
+/** Mutual TLS between etcdctl and etcd, honouring etcd's --client-cert-auth and --trusted-ca-file. */
+function etcdTls(ctx: CmdCtx, flags: Record<string, string | boolean>): string | undefined {
+  const deadline = `{"level":"warn","ts":"2026-01-15T09:00:05Z","logger":"etcd-client","caller":"v3@v3.5.15/retry_interceptor.go:62","msg":"retrying of unary invoker failed","error":"rpc error: code = DeadlineExceeded desc = latest balancer error: last connection error: connection error: desc = \\"error reading server preface: EOF\\""}\nError: context deadline exceeded`;
+  if (!ctx.rt.componentHealth("etcd").running) return deadline.replace("error reading server preface: EOF", "transport: Error while dialing: dial tcp 127.0.0.1:2379: connect: connection refused");
+  const endpoints = String(flags.endpoints ?? "https://127.0.0.1:2379");
+  if (!endpoints.split(",").every((e) => /^(https:\/\/)?(127\.0\.0\.1|localhost|172\.30\.1\.2):2379$/.test(e))) return deadline;
+  const pem = (f: string) => {
+    const p = abs(ctx, String(flags[f]));
+    return ctx.rt.vfs.isFile(p) ? decodePem(ctx.rt.vfs.read(p)) : undefined;
+  };
+  for (const f of ["cacert", "cert", "key"]) if (flags[f] && !ctx.rt.vfs.isFile(abs(ctx, String(flags[f])))) return `Error: open ${flags[f]}: no such file or directory`;
+  if (!flags.cacert) return `${deadline.replace("error reading server preface: EOF", "tls: failed to verify certificate: x509: certificate signed by unknown authority")}`;
+  const etcdFlags = parseStaticPod(ctx.rt.vfs.read(MANIFEST_PATH.etcd)).flags;
+  const ca = pem("cacert");
+  const server = ctx.rt.vfs.isFile("/etc/kubernetes/pki/etcd/server.crt") ? decodePem(ctx.rt.vfs.read("/etc/kubernetes/pki/etcd/server.crt")) : undefined;
+  if (ca?.kind !== "cert" || (server?.kind === "cert" && ca.subject !== server.issuer)) return deadline.replace("error reading server preface: EOF", "tls: failed to verify certificate: x509: certificate signed by unknown authority");
+  if (etcdFlags.get("client-cert-auth") !== "true") return undefined;
+  const bad = deadline.replace("error reading server preface: EOF", "remote error: tls: bad certificate");
+  if (!flags.cert || !flags.key) return bad;
+  const cert = pem("cert");
+  const key = pem("key");
+  if (cert?.kind !== "cert" || key?.kind !== "key") return `Error: tls: failed to find any PEM data in certificate input`;
+  if (cert.keyId !== key.keyId) return `Error: tls: private key does not match public key`;
+  const trusted = etcdFlags.get("trusted-ca-file");
+  const trustedCa = trusted && ctx.rt.vfs.isFile(trusted) ? decodePem(ctx.rt.vfs.read(trusted)) : undefined;
+  if (trustedCa?.kind === "cert" && cert.issuer !== trustedCa.subject) return bad;
+  return undefined;
+}
+
+function snapshotStatus(ctx: CmdCtx, file: string | undefined, format: unknown, deprecated: boolean): CmdResult {
+  const warn = deprecated ? "Deprecated: Use `etcdutl snapshot status` instead.\n\n" : "";
+  if (!file) return fail("Error: snapshot filename expected");
+  const p = abs(ctx, file);
+  if (!ctx.rt.vfs.isFile(p)) return fail(`${warn}Error: stat ${file}: no such file or directory`);
+  const content = ctx.rt.vfs.read(p);
+  const rev = content.match(/revision=(\d+)/)?.[1];
+  if (!rev) return fail(`${warn}Error: invalid database`);
+  const hash = parseInt(sha256(content).slice(0, 8), 16).toString();
+  const keys = String(content.split("\n").length + 1200);
+  if (format === "table") return ok(warn + table([["HASH", "REVISION", "TOTAL KEYS", "TOTAL SIZE", "VERSION"], [hash, rev, keys, "5.2 MB", "3.5.0"]]));
+  if (format === "json") return ok(warn + JSON.stringify({ hash: Number(hash), revision: Number(rev), totalKey: Number(keys), totalSize: 5242880, version: "3.5.0" }) + "\n");
+  return ok(`${warn}${hash}, ${rev}, ${keys}, 5.2 MB, 3.5.0\n`);
+}
+
+const etcdutl: Command = (ctx) => {
+  const a = parseArgs(ctx.argv.slice(1), { string: ["w", "write-out", "data-dir"] });
+  const [sub, key, file] = a.positional;
+  if (sub === "version" || ctx.argv.includes("--version")) return ok("etcdutl version: 3.5.15\nAPI version: 3.5\n");
+  if (sub !== "snapshot") return fail(`Error: unknown command "${sub ?? ""}" for "etcdutl"`);
+  if (key === "status") return snapshotStatus(ctx, file, a.flags.w ?? a.flags["write-out"], false);
+  if (key === "restore") {
+    if (!file || !ctx.rt.vfs.isFile(abs(ctx, file))) return fail(`Error: stat ${file ?? ""}: no such file or directory`);
+    const dir = String(a.flags["data-dir"] ?? `${file}.etcd`);
+    const d = abs(ctx, dir);
+    if (ctx.rt.vfs.exists(d) && ctx.rt.vfs.list(d).length) return fail(`Error: data-dir "${dir}" not empty or could not be read`);
+    ctx.rt.vfs.mkdirp(`${d}/member/snap`, "700");
+    ctx.rt.vfs.write(`${d}/member/snap/db`, ctx.rt.vfs.read(abs(ctx, file)), { mode: "600" });
+    return ok(`{"level":"info","msg":"restored snapshot","path":"${file}","wal-dir":"${dir}/member/wal","data-dir":"${dir}","snap-dir":"${dir}/member/snap"}\n`);
+  }
+  return fail(`Error: unknown command "snapshot ${key ?? ""}"`);
+};
+
 const etcdctl: Command = (ctx) => {
   const a = parseArgs(ctx.argv.slice(1), { bool: ["prefix", "keys-only", "write-out", "print-value-only", "hex"], string: ["cacert", "cert", "key", "endpoints", "w"] });
   const [sub, key] = a.positional;
   if (sub === "version" || ctx.argv.includes("--version")) return ok("etcdctl version: 3.5.15\nAPI version: 3.5\n");
-  if (!a.flags.cacert || !a.flags.cert || !a.flags.key) return fail(`{"level":"warn","ts":"2026-01-15T09:00:05Z","logger":"etcd-client","caller":"v3@v3.5.15/retry_interceptor.go:62","msg":"retrying of unary invoker failed","error":"rpc error: code = DeadlineExceeded desc = latest balancer error: last connection error: connection error: desc = \\"error reading server preface: EOF\\""}\nError: context deadline exceeded`);
-  for (const f of ["cacert", "cert", "key"]) if (!ctx.rt.vfs.isFile(abs(ctx, String(a.flags[f])))) return fail(`Error: open ${a.flags[f]}: no such file or directory`);
+  if (sub === "snapshot" && key === "status") return snapshotStatus(ctx, a.positional[2], a.flags.w ?? a.flags["write-out"], true);
+  const tls = etcdTls(ctx, a.flags);
+  if (tls) return fail(tls);
   if (sub === "endpoint" && key === "health") return ok(`https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.2ms\n`);
+  if (sub === "endpoint" && key === "status") return ok(`https://127.0.0.1:2379, 8e9e05c52164694d, 3.5.15, 5.2 MB, true, false, 4, 18342, 18342, \n`);
   if (sub === "member" && key === "list") return ok(`8e9e05c52164694d, started, controlplane, https://${NODE_IP}:2380, https://${NODE_IP}:2379, false\n`);
-  if (sub === "snapshot") return ok(`{"level":"info","msg":"saved","path":"${a.positional[2] ?? "snapshot.db"}"}\nSnapshot saved at ${a.positional[2] ?? "snapshot.db"}\n`);
+  if (sub === "snapshot") {
+    const file = a.positional[2];
+    if (key !== "save" || !file) return fail(`Error: unknown command "snapshot ${key ?? ""}"; use "etcdctl snapshot save <file>"; restore with "etcdutl snapshot restore"`);
+    const p = abs(ctx, file);
+    const dir = p.slice(0, p.lastIndexOf("/")) || "/";
+    if (!ctx.rt.vfs.isDir(dir)) return fail(`Error: could not open ${p}.part (open ${p}.part: no such file or directory)`);
+    const secrets = ctx.rt.cluster.list("Secret", null).map((x) => `/registry/secrets/${x.metadata.namespace}/${x.metadata.name}`);
+    ctx.rt.vfs.write(p, `etcd-snapshot v3.5.15 revision=${18342 + ctx.rt.state.history.length}\n${secrets.join("\n")}\n`, { mode: "600" });
+    return ok(`{"level":"info","ts":"2026-01-15T09:00:05Z","caller":"snapshot/v3_snapshot.go:65","msg":"created temporary db file","path":"${p}.part"}\n{"level":"info","ts":"2026-01-15T09:00:05Z","caller":"snapshot/v3_snapshot.go:88","msg":"fetched snapshot","endpoint":"127.0.0.1:2379","size":"5.2 MB","took":"now"}\n{"level":"info","ts":"2026-01-15T09:00:05Z","caller":"snapshot/v3_snapshot.go:97","msg":"saved","path":"${p}"}\nSnapshot saved at ${p}\n`);
+  }
   if (sub !== "get" || !key) return fail(`Error: unknown command "${sub ?? ""}" for "etcdctl"`);
   const m = key.match(/^\/registry\/secrets\/([^/]+)\/([^/]+)$/);
   if (!m) {
@@ -459,6 +582,7 @@ export const SYSTEM_COMMANDS: Record<string, Command> = {
   kubeadm,
   kubelet,
   etcdctl,
+  etcdutl,
   vi: editor("vi"),
   vim: editor("vi"),
   "vim.tiny": editor("vi"),

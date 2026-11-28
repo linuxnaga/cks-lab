@@ -79,6 +79,8 @@ export interface LabSetup {
   hostname?: string;
   /** Extra systemd services present on the node (e.g. for footprint reduction labs). */
   services?: Record<string, { active: boolean; enabled?: boolean; port?: number; description?: string; command?: string }>;
+  /** Debian packages to install at a given version, or remove (null). */
+  packages?: Record<string, string | null>;
   /** Simulated syscall events that the Falco engine evaluates rules against. */
   falcoEvents?: Record<string, string | number | boolean>[];
 }
@@ -111,7 +113,8 @@ export type Check =
   | { type: "apparmorLoaded"; profile: string; mode?: "enforce" | "complain" }
   | { type: "serviceRestarted"; service: string }
   | { type: "apiServerHealthy" }
-  | { type: "rbacCan"; as: string; verb: string; resource: string; namespace?: string; expect: boolean };
+  | { type: "auditLevel"; user: string; groups?: string[]; verb: string; resource?: string; group?: string; namespace?: string; name?: string; path?: string; expect: "None" | "Metadata" | "Request" | "RequestResponse" }
+  | { type: "rbacCan"; as: string; groups?: string[]; verb: string; resource: string; namespace?: string; name?: string; expect: boolean };
 
 export interface LabObjective {
   id: string;

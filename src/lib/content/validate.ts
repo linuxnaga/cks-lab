@@ -3,6 +3,7 @@ import type { Check, Flashcard, Lab, Question } from "../types";
 
 const CHECK_TYPES: Check["type"][] = [
   "fileExists",
+  "auditLevel",
   "fileContains",
   "fileMode",
   "fileOwner",

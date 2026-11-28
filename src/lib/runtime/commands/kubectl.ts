@@ -5,17 +5,18 @@ import { abs, age, fail, ok, parseArgs, table, type ParsedArgs } from "./util";
 import { type K8sObject, KINDS, type KindInfo, clone, deepMerge, matchesSelector, parseSelectorString, resolveKind, shortHash, toYaml } from "../k8s";
 import { ApiError, podContainers } from "../cluster";
 import { jsonpath } from "./jsonpath";
-import { can, parseSubject } from "../rbac";
+import { parseSubject } from "../rbac";
+import { kubeconfigPath, loadKubeconfig, resolveIdentity, saveKubeconfig } from "../kubeconfig";
 import { K8S_VERSION, NODE_IP } from "../control-plane";
-import { decodePem, fromBase64, toBase64 } from "../crypto";
+import { decodePem, fromBase64, makeCert, toBase64 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { canResolveDns, EXTERNAL_HOSTS } from "../network";
 
 type Spec = Record<string, unknown>;
 
 const SPEC = {
-  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now"],
-  string: ["n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision"],
+  bool: ["A", "all-namespaces", "show-labels", "no-headers", "watch", "w", "all", "force", "i", "t", "stdin", "tty", "overwrite", "list", "recursive", "R", "export", "rm", "wait", "previous", "p", "local", "client", "ignore-not-found", "server-side", "save-config", "now", "ignore-daemonsets", "delete-emptydir-data", "disable-eviction", "embed-certs", "raw", "minify", "current"],
+  string: ["client-certificate", "client-key", "server", "certificate-authority", "token", "cluster", "n", "namespace", "o", "output", "l", "selector", "f", "filename", "dry-run", "image", "labels", "port", "restart", "as", "as-group", "c", "container", "from-literal", "from-file", "from-env-file", "cert", "key", "type", "verb", "resource", "resource-name", "role", "clusterrole", "user", "group", "serviceaccount", "replicas", "class", "rule", "annotation", "env", "grace-period", "field-selector", "target-port", "name", "protocol", "docker-server", "docker-username", "docker-password", "docker-email", "duration", "tcp", "template", "sort-by", "context", "kubeconfig", "subresource", "timeout", "tail", "since", "command", "patch", "s", "serviceaccount-name", "overrides", "to-revision"],
   alias: { "all-namespaces": "A", namespace: "n", output: "o", selector: "l", filename: "f", container: "c", stdin: "i", tty: "t", recursive: "R", "show-label": "show-labels" },
 };
 
@@ -64,7 +65,7 @@ function checkAs(ctx: CmdCtx, a: ParsedArgs, verb: string, info: KindInfo, ns: s
   const as = a.flags.as as string | undefined;
   if (!as) return undefined;
   const subject = parseSubject(as, a.multi["as-group"] ?? []);
-  const res = can(ctx.rt.cluster, subject, verb, info.plural + (a.flags.subresource ? `/${a.flags.subresource}` : ""), info.namespaced ? ns : undefined, name);
+  const res = ctx.rt.authorize(subject, verb, info.plural + (a.flags.subresource ? `/${a.flags.subresource}` : ""), info.namespaced ? ns : undefined, name);
   return res.allowed ? undefined : forbidden(as, verb, info, ns, name);
 }
 
@@ -108,9 +109,16 @@ function servicePorts(s: K8sObject): string {
   return (((s.spec as Spec).ports as Spec[]) ?? []).map((p) => `${p.port}${p.nodePort ? `:${p.nodePort}` : ""}/${p.protocol ?? "TCP"}`).join(",") || "<none>";
 }
 
+function durationOf(seconds: number): string {
+  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
+  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
 function nodeStatus(ctx: CmdCtx, n: K8sObject): string {
-  if (n.metadata.name === "controlplane" && !ctx.rt.state.services.kubelet?.active) return "NotReady";
-  return "Ready";
+  const base = n.metadata.name === "controlplane" && !ctx.rt.state.services.kubelet?.active ? "NotReady" : "Ready";
+  return (n.spec as Spec | undefined)?.unschedulable ? `${base},SchedulingDisabled` : base;
 }
 
 function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, withNs: boolean, showLabels: boolean): string[][] {
@@ -211,7 +219,7 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
       header = ["NAME", "AGE", "SIGNERNAME", "REQUESTOR", "REQUESTEDDURATION", "CONDITION"];
       body = objs.map((o) => {
         const conds = ((((o as Spec).status as Spec | undefined)?.conditions as Spec[]) ?? []).map((c) => c.type);
-        return [o.metadata.name, a(o), String((o.spec as Spec).signerName ?? ""), "kubernetes-admin", "<none>", conds.length ? conds.join(",") + (conds.includes("Approved") ? ",Issued" : "") : "Pending"];
+        return [o.metadata.name, a(o), String((o.spec as Spec).signerName ?? ""), "kubernetes-admin", (o.spec as Spec).expirationSeconds ? durationOf(Number((o.spec as Spec).expirationSeconds)) : "<none>", conds.length ? conds.join(",") + (conds.includes("Approved") ? ",Issued" : "") : "Pending"];
       });
       break;
     default:
@@ -335,6 +343,10 @@ function kGet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
       objs = allObjects(ctx, info.kind, info.namespaced ? (allNs ? null : ns) : null);
     }
     if (selector) objs = objs.filter((o) => matchesSelector(o.metadata.labels, selector));
+    if (info.kind === "Secret") {
+      const broken = objs.map((o) => ctx.rt.secretReadError(o.metadata.namespace ?? "default", o.metadata.name)).find(Boolean);
+      if (broken) return fail(broken);
+    }
     const fieldSel = a.flags["field-selector"] as string | undefined;
     if (fieldSel) {
       for (const part of fieldSel.split(",")) {
@@ -1092,7 +1104,8 @@ function kAuth(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const [sub, verb, resource] = a.positional;
   if (sub === "whoami") {
     const as = a.flags.as as string | undefined;
-    return ok(table([["ATTRIBUTE", "VALUE"], ["Username", as ?? "kubernetes-admin"], ["Groups", `[${as ? "system:authenticated" : "kubeadm:cluster-admins system:authenticated"}]`]]));
+    const who = parseSubject(as ?? "kubernetes-admin", a.multi["as-group"] ?? []);
+    return ok(table([["ATTRIBUTE", "VALUE"], ["Username", who.user], ["Groups", `[${[...new Set(who.groups)].join(" ")}]`]]));
   }
   if (sub !== "can-i") return fail(`error: unknown command "${sub}" for "kubectl auth"`);
   const as = (a.flags.as as string) || "kubernetes-admin";
@@ -1127,7 +1140,7 @@ function kAuth(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   }
   const info = resolveKind(res.split("/")[0]);
   const ns = a.flags.A ? undefined : nsOf(a);
-  const result = can(ctx.rt.cluster, subject, verb, res, info?.namespaced === false ? undefined : ns, name);
+  const result = ctx.rt.authorize(subject, verb, res, info?.namespaced === false ? undefined : ns, name);
   if (!info && !res.includes(".") && res !== "*") return { stdout: "no\n", stderr: `Warning: the server doesn't have a resource type '${res}'\n`, code: 1 };
   return { stdout: result.allowed ? "yes\n" : "no\n", code: result.allowed ? 0 : 1 };
 }
@@ -1321,6 +1334,7 @@ function kScale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 
 function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const [what, target, ...pairs] = a.positional;
+  if (what === "serviceaccount" || what === "sa") return kSetServiceAccount(ctx, a);
   if (what !== "image") return fail(`error: unknown command "${what}" for "kubectl set"`);
   const [t, n] = (target ?? "").split("/");
   const info = resolveKind(t);
@@ -1337,6 +1351,27 @@ function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   }
   ctx.rt.cluster.update(c);
   return ok(`${qualified(info)}/${n} image updated\n`);
+}
+
+function kSetServiceAccount(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const args = a.positional.slice(1);
+  let kindTok: string;
+  let name: string;
+  let sa: string | undefined;
+  if (args[0]?.includes("/")) [kindTok, name] = args[0].split("/"), (sa = args[1]);
+  else [kindTok, name, sa] = args;
+  const info = resolveKind(kindTok ?? "");
+  if (!info || !name || !sa) return fail("error: serviceaccount is required\nUsage: kubectl set serviceaccount (-f FILENAME | TYPE NAME) SERVICE_ACCOUNT");
+  const o = ctx.rt.cluster.get(info.kind, name, nsOf(a));
+  if (!o) return fail(notFound(info, name));
+  if (info.kind === "Pod") return fail(`The Pod "${name}" is invalid: spec: Forbidden: pod updates may not change fields other than \`spec.containers[*].image\`, \`spec.initContainers[*].image\`, \`spec.activeDeadlineSeconds\`, \`spec.tolerations\` (only additions to existing tolerations) or \`spec.terminationGracePeriodSeconds\` (allow it to be set to 1 if it was previously negative)`);
+  const c = clone(o);
+  const podSpec = (((c.spec as Spec).template as Spec | undefined)?.spec as Spec | undefined);
+  if (!podSpec) return fail(`error: ${info.plural} "${name}" has no pod template`);
+  podSpec.serviceAccountName = sa;
+  delete podSpec.serviceAccount;
+  ctx.rt.cluster.update(c);
+  return ok(`${qualified(info)}/${name} serviceaccount updated\n`);
 }
 
 function kRollout(ctx: CmdCtx, a: ParsedArgs): CmdResult {
@@ -1359,6 +1394,151 @@ function kRollout(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   return fail(`error: unknown command "${sub}" for "kubectl rollout"`);
 }
 
+/** The kube-controller-manager signer: issues a client certificate from the CSR's PKCS#10 request. */
+function signCsr(ctx: CmdCtx, csr: Spec): { cert?: string; error?: string } {
+  const spec = (csr.spec as Spec | undefined) ?? {};
+  let meta: ReturnType<typeof decodePem> = null;
+  try {
+    meta = decodePem(fromBase64(String(spec.request ?? "")));
+  } catch {
+    meta = null;
+  }
+  if (!meta || meta.kind !== "csr") return { error: `error: certificatesigningrequests.certificates.k8s.io "${(csr.metadata as Spec).name}": spec.request: Invalid value: []byte{...}: PEM block type must be CERTIFICATE REQUEST` };
+  const ca = ctx.rt.vfs.isFile("/etc/kubernetes/pki/ca.crt") ? decodePem(ctx.rt.vfs.read("/etc/kubernetes/pki/ca.crt")) : null;
+  const seconds = Number(spec.expirationSeconds ?? 365 * 86400);
+  const days = Math.max(1, Math.round(seconds / 86400));
+  return { cert: toBase64(makeCert({ subject: meta.subject, issuer: ca?.kind === "cert" ? ca.subject : "/CN=kubernetes", days, keyId: meta.keyId, now: ctx.rt.clock() })) };
+}
+
+function kConfig(ctx: CmdCtx, a: ParsedArgs): CmdResult {
+  const [cmd, name] = a.positional;
+  const path = kubeconfigPath(ctx.rt, a.flags.kubeconfig as string | undefined);
+  const cfg = loadKubeconfig(ctx.rt, path);
+  const save = () => saveKubeconfig(ctx.rt, path, cfg);
+  const file = (f: unknown) => abs(ctx, String(f));
+  switch (cmd) {
+    case "view": {
+      let view = cfg;
+      if (a.flags.minify) {
+        const c = cfg.contexts.find((x) => x.name === cfg["current-context"]);
+        view = { ...cfg, contexts: c ? [c] : [], clusters: cfg.clusters.filter((x) => x.name === c?.context.cluster), users: cfg.users.filter((x) => x.name === c?.context.user) };
+      }
+      const text = toYaml(view);
+      if (a.flags.o === "jsonpath" || String(a.flags.o ?? "").startsWith("jsonpath")) return ok(jsonpath(view, String(a.flags.o).replace(/^jsonpath=/, "")));
+      return ok(a.flags.raw ? text : text.replace(/(client-key-data|client-certificate-data|certificate-authority-data): .+/g, "$1: DATA+OMITTED"));
+    }
+    case "current-context":
+      return cfg["current-context"] ? ok(cfg["current-context"] + "\n") : fail("error: current-context is not set");
+    case "get-contexts": {
+      const list = cfg.contexts.filter((c) => !name || c.name === name);
+      if (name && !list.length) return fail(`error: context ${name} not found`);
+      if (a.flags.o === "name") return ok(list.map((c) => c.name).join("\n") + "\n");
+      return ok(table([["CURRENT", "NAME", "CLUSTER", "AUTHINFO", "NAMESPACE"], ...list.map((c) => [c.name === cfg["current-context"] ? "*" : "", c.name, c.context.cluster ?? "", c.context.user ?? "", c.context.namespace ?? ""])]));
+    }
+    case "get-users":
+      return ok(["NAME", ...cfg.users.map((u) => u.name)].join("\n") + "\n");
+    case "get-clusters":
+      return ok(["NAME", ...cfg.clusters.map((c) => c.name)].join("\n") + "\n");
+    case "use-context":
+      if (!name) return fail("error: Unexpected args: []");
+      if (!cfg.contexts.some((c) => c.name === name)) return fail(`error: no context exists with the name: "${name}"`);
+      cfg["current-context"] = name;
+      save();
+      return ok(`Switched to context "${name}".\n`);
+    case "set-context": {
+      const target = a.flags.current ? cfg["current-context"] : name;
+      if (!target) return fail("error: you must specify a non-empty context name or --current");
+      let c = cfg.contexts.find((x) => x.name === target);
+      const created = !c;
+      if (!c) cfg.contexts.push((c = { name: target, context: {} }));
+      if (a.flags.cluster) c.context.cluster = String(a.flags.cluster);
+      if (a.flags.user) c.context.user = String(a.flags.user);
+      if (a.flags.namespace ?? a.flags.n) c.context.namespace = String(a.flags.namespace ?? a.flags.n);
+      save();
+      return ok(`Context "${target}" ${created ? "created" : "modified"}.\n`);
+    }
+    case "set-credentials": {
+      if (!name) return fail("error: you must specify a non-empty user name");
+      let u = cfg.users.find((x) => x.name === name);
+      const created = !u;
+      if (!u) cfg.users.push((u = { name, user: {} }));
+      for (const [flag, key] of [["client-certificate", "client-certificate"], ["client-key", "client-key"]] as const) {
+        const f = a.flags[flag];
+        if (!f) continue;
+        if (!ctx.rt.vfs.isFile(file(f))) return fail(`error: error reading ${f}: open ${f}: no such file or directory`);
+        if (a.flags["embed-certs"]) {
+          u.user[`${key}-data`] = toBase64(ctx.rt.vfs.read(file(f)));
+          delete u.user[key];
+        } else {
+          u.user[key] = file(f);
+          delete u.user[`${key}-data`];
+        }
+      }
+      if (a.flags.token) u.user.token = String(a.flags.token);
+      save();
+      return ok(`User "${name}" ${created ? "set" : "set"}.\n`);
+    }
+    case "set-cluster": {
+      if (!name) return fail("error: you must specify a non-empty cluster name");
+      let c = cfg.clusters.find((x) => x.name === name);
+      const created = !c;
+      if (!c) cfg.clusters.push((c = { name, cluster: {} }));
+      if (a.flags.server) c.cluster.server = String(a.flags.server);
+      if (a.flags["certificate-authority"]) {
+        const f = a.flags["certificate-authority"];
+        if (!ctx.rt.vfs.isFile(file(f))) return fail(`error: could not stat certificate-authority file ${f}: stat ${f}: no such file or directory`);
+        if (a.flags["embed-certs"]) c.cluster["certificate-authority-data"] = toBase64(ctx.rt.vfs.read(file(f)));
+        else c.cluster["certificate-authority"] = file(f);
+      }
+      save();
+      return ok(`Cluster "${name}" ${created ? "set" : "set"}.\n`);
+    }
+    case "delete-context":
+    case "delete-user":
+    case "delete-cluster": {
+      const key = cmd === "delete-context" ? "contexts" : cmd === "delete-user" ? "users" : "clusters";
+      const list = cfg[key] as { name: string }[];
+      if (!list.some((x) => x.name === name)) return fail(`error: cannot delete ${key.slice(0, -1)} ${name}, not in ${path}`);
+      (cfg[key] as { name: string }[]) = list.filter((x) => x.name !== name);
+      save();
+      return ok(`deleted ${key.slice(0, -1)} ${name} from ${path}\n`);
+    }
+    default:
+      return fail(`error: unknown command "${cmd ?? ""}"\nAvailable Commands: current-context, delete-cluster, delete-context, delete-user, get-clusters, get-contexts, get-users, set-cluster, set-context, set-credentials, use-context, view`);
+  }
+}
+
+function kCordon(ctx: CmdCtx, a: ParsedArgs, sub: "cordon" | "uncordon" | "drain"): CmdResult {
+  const name = a.positional[0];
+  if (!name) return fail(`error: USAGE: ${sub} NODE [flags]`);
+  const node = ctx.rt.cluster.get("Node", name);
+  if (!node) return fail(`Error from server (NotFound): nodes "${name}" not found`);
+  const denied = checkAs(ctx, a, "patch", resolveKind("nodes")!, "", name);
+  if (denied) return fail(denied);
+  const spec = ((node as Spec).spec ??= {}) as Spec;
+  const was = !!spec.unschedulable;
+  if (sub === "uncordon") {
+    delete spec.unschedulable;
+    return ok(`node/${name} ${was ? "uncordoned" : "already uncordoned"}\n`);
+  }
+  const pods = ctx.rt.cluster.list("Pod", null).filter((p) => (p.spec as Spec).nodeName === name && !p.metadata.annotations?.["kubernetes.io/config.mirror"]);
+  const dsPods = pods.filter((p) => p.metadata.ownerReferences?.some((o) => o.kind === "DaemonSet"));
+  if (sub === "drain" && dsPods.length && !a.flags["ignore-daemonsets"]) {
+    spec.unschedulable = true;
+    return { stdout: `node/${name} ${was ? "already cordoned" : "cordoned"}\n`, stderr: `error: unable to drain node "${name}" due to error: cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): ${dsPods.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}, continuing command...\nThere are pending nodes to be drained:\n ${name}\n`, code: 1 };
+  }
+  spec.unschedulable = true;
+  let out = `node/${name} ${was ? "already cordoned" : "cordoned"}\n`;
+  if (sub === "drain") {
+    if (dsPods.length) out += `Warning: ignoring DaemonSet-managed Pods: ${dsPods.map((p) => `${p.metadata.namespace}/${p.metadata.name}`).join(", ")}\n`;
+    const evict = pods.filter((p) => !dsPods.includes(p) && p.metadata.namespace !== "kube-system");
+    for (const p of evict) out += `evicting pod ${p.metadata.namespace}/${p.metadata.name}\n`;
+    for (const p of evict) out += `pod/${p.metadata.name} evicted\n`;
+    out += `node/${name} drained\n`;
+  }
+  return ok(out);
+}
+
 function kCertificate(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const [sub, ...names] = a.positional;
   let out = "";
@@ -1366,7 +1546,12 @@ function kCertificate(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     const o = ctx.rt.cluster.get("CertificateSigningRequest", n);
     if (!o) return fail(`Error from server (NotFound): certificatesigningrequests.certificates.k8s.io "${n}" not found`);
     const c = clone(o) as Spec;
-    c.status = { conditions: [{ type: sub === "approve" ? "Approved" : "Denied", status: "True", reason: sub === "approve" ? "KubectlApprove" : "KubectlDeny", message: `This CSR was ${sub === "approve" ? "approved" : "denied"} by kubectl certificate ${sub}.` }], ...(sub === "approve" ? { certificate: toBase64("issued-certificate") } : {}) };
+    c.status = { conditions: [{ type: sub === "approve" ? "Approved" : "Denied", status: "True", reason: sub === "approve" ? "KubectlApprove" : "KubectlDeny", message: `This CSR was ${sub === "approve" ? "approved" : "denied"} by kubectl certificate ${sub}.`, lastUpdateTime: new Date(ctx.rt.clock()).toISOString().replace(/\.\d+Z$/, "Z") }] };
+    if (sub === "approve") {
+      const issued = signCsr(ctx, c);
+      if (issued.error) return fail(issued.error);
+      (c.status as Spec).certificate = issued.cert;
+    }
     ctx.rt.cluster.state.objects = ctx.rt.cluster.state.objects.map((x) => (x === o ? (c as K8sObject) : x));
     out += `certificatesigningrequest.certificates.k8s.io/${n} ${sub === "approve" ? "approved" : "denied"}\n`;
   }
@@ -1395,8 +1580,22 @@ function kExplain(a: ParsedArgs): CmdResult {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/** Moves global flags given before the subcommand (`kubectl --context x get pods`) behind it. */
+function hoistGlobalFlags(args: string[]): string[] {
+  const valued = new Set(["--context", "--kubeconfig", "--namespace", "-n", "--as", "--as-group", "--user", "--cluster", "-s", "--server", "--token", "--request-timeout", "-v", "--v"]);
+  const lead: string[] = [];
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-") && args[i] !== "--help" && args[i] !== "-h") {
+    lead.push(args[i]);
+    if (valued.has(args[i]) && i + 1 < args.length) lead.push(args[++i]);
+    i++;
+  }
+  if (!lead.length || i >= args.length) return args;
+  return [args[i], ...lead, ...args.slice(i + 1)];
+}
+
 export const kubectl: Command = (ctx) => {
-  const argv = ctx.argv.slice(1);
+  const argv = hoistGlobalFlags(ctx.argv.slice(1));
   const sub = argv[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
     return ok("kubectl controls the Kubernetes cluster manager.\n\nBasic Commands:\n  create, expose, run, set, explain, get, edit, delete\n\nTroubleshooting and Debugging Commands:\n  describe, logs, exec, auth\n\nAdvanced Commands:\n  apply, patch, replace\n\nSettings Commands:\n  label, annotate\n\nOther Commands:\n  api-resources, config, version, cluster-info\n");
@@ -1405,25 +1604,34 @@ export const kubectl: Command = (ctx) => {
   const spec = sub === "patch" ? { ...SPEC, bool: SPEC.bool.filter((b) => b !== "p"), string: [...SPEC.string, "p"] } : SPEC;
   const a = parseArgs(argv.slice(1), spec);
   if (sub === "version") {
-    const client = `Client Version: ${K8S_VERSION}\nKustomize Version: v5.4.2\n`;
+    const client = `Client Version: ${ctx.rt.packageVersion("kubectl") ?? K8S_VERSION}\nKustomize Version: v5.4.2\n`;
     if (a.flags.client) return ok(client);
     const h = ctx.rt.apiServerHealth();
     if (!h.running) return { stdout: client, stderr: CONN_REFUSED, code: 1 };
-    return ok(`${client}Server Version: ${K8S_VERSION}\n`);
+    return ok(`${client}Server Version: ${ctx.rt.apiServerVersion()}\n`);
   }
-  if (sub === "config") {
-    const [cmd] = a.positional;
-    if (cmd === "view") return ok(ctx.rt.vfs.read("/root/.kube/config").replace(/(client-key-data|client-certificate-data|certificate-authority-data): .+/g, "$1: DATA+OMITTED"));
-    if (cmd === "current-context") return ok("kubernetes-admin@kubernetes\n");
-    if (cmd === "get-contexts") return ok(table([["CURRENT", "NAME", "CLUSTER", "AUTHINFO", "NAMESPACE"], ["*", "kubernetes-admin@kubernetes", "kubernetes", "kubernetes-admin", ""]]));
-    if (cmd === "use-context") return ok(`Switched to context "${a.positional[1]}".\n`);
-    if (cmd === "set-context") return ok(`Context "kubernetes-admin@kubernetes" modified.\n`);
-    return fail(`error: unknown command "${cmd}"`);
-  }
+  if (sub === "config") return kConfig(ctx, a);
   if (sub === "completion") return ok("# kubectl bash completion loaded\n");
   if (sub === "api-resources") return ok(table([["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"], ...KINDS.map((k) => [k.plural, k.short.join(","), k.apiVersion, String(k.namespaced), k.kind])]));
   const health = ctx.rt.apiServerHealth();
   if (!health.running) return { stderr: CONN_REFUSED, code: 1 };
+  const id = resolveIdentity(ctx.rt, { kubeconfig: a.flags.kubeconfig as string | undefined, context: a.flags.context as string | undefined, user: sub === "create" ? undefined : (a.flags.user as string | undefined) });
+  if ("error" in id) return fail(id.error);
+  if (!a.flags.n && !a.flags.namespace && id.namespace) a.flags.n = id.namespace;
+  if (!id.admin) {
+    if (a.flags.as) {
+      const target = String(a.flags.as);
+      const sa = target.match(/^system:serviceaccount:([^:]+):(.+)$/);
+      const allowed = sa ? ctx.rt.authorize(parseSubject(id.user, id.groups), "impersonate", "serviceaccounts", sa[1], sa[2]) : ctx.rt.authorize(parseSubject(id.user, id.groups), "impersonate", "users", undefined, target);
+      if (!allowed.allowed) return fail(`Error from server (Forbidden): ${sa ? "serviceaccounts" : "users"} "${sa ? sa[2] : target}" is forbidden: User "${id.user}" cannot impersonate resource "${sa ? "serviceaccounts" : "users"}" in API group ""${sa ? ` in the namespace "${sa[1]}"` : " at the cluster scope"}`);
+      for (const g of a.multi["as-group"] ?? []) {
+        if (!ctx.rt.authorize(parseSubject(id.user, id.groups), "impersonate", "groups", undefined, g).allowed) return fail(`Error from server (Forbidden): groups "${g}" is forbidden: User "${id.user}" cannot impersonate resource "groups" in API group "" at the cluster scope`);
+      }
+    } else {
+      a.flags.as = id.user;
+      a.multi["as-group"] = [...id.groups, ...(a.multi["as-group"] ?? [])];
+    }
+  }
   try {
     switch (sub) {
       case "get":
@@ -1491,7 +1699,7 @@ export const kubectl: Command = (ctx) => {
       case "cordon":
       case "uncordon":
       case "drain":
-        return ok(`node/${a.positional[0] ?? ""} ${sub === "uncordon" ? "uncordoned" : "cordoned"}\n`);
+        return kCordon(ctx, a, sub);
       default:
         return fail(`error: unknown command "${sub}" for "kubectl"\n\nDid you mean this?\n\tget\n\tapply`);
     }
