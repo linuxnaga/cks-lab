@@ -107,4 +107,13 @@ describe("shell and node forensics", () => {
     expect(run(rt, `crictl inspect -o go-template --template '{{.status.labels.io}}' ${id}`)).toContain("<no value>");
     expect(run(rt, "kubectl scale deploy/a deploy/b -n shop --replicas=0")).toContain("not found");
   });
+
+  test("jq formats rows as TSV/CSV and falco --validate accepts overrides of default rules", () => {
+    const rt = MockRuntime.fromSetup({}, clock);
+    rt.vfs.put("/root/x.json", '{"a":"x","b":2,"c":null}\n');
+    expect(run(rt, "jq -r '[.a, .b, .c] | @tsv' /root/x.json")).toBe("x\t2\t\n");
+    expect(run(rt, "jq -r '[.a, .b] | @csv' /root/x.json")).toBe('"x",2\n');
+    rt.vfs.write("/etc/falco/falco_rules.local.yaml", "- rule: Terminal shell in container\n  priority: WARNING\n  override:\n    priority: replace\n");
+    expect(run(rt, "falco --validate /etc/falco/falco_rules.local.yaml")).toContain(": Ok");
+  });
 });

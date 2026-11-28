@@ -315,7 +315,9 @@ export const falco: Command = (ctx) => {
       const merged = loadRuleset([...falcoRuleFiles(ctx).filter((x) => x.path !== p), { path: f, content: ctx.rt.vfs.read(p) }]);
       const { errors } = evaluate(merged, []);
       void base;
-      const errs = [...rs.errors, ...errors.filter((e) => e.includes(f))];
+      // Overrides of rules defined in other loaded files are valid in context.
+      const errs = [...merged.errors.filter((e) => e.startsWith(`${f}:`)), ...errors.filter((e) => e.includes(f))];
+      void rs;
       if (errs.length) {
         bad = true;
         out += `${f}: Invalid\n${errs.map((e) => `  ERROR ${e}`).join("\n")}\n`;

@@ -113,6 +113,6 @@ Levels follow `50 · L · (L − 1)` XP. Ranks unlock at 0, 2,000, 7,500, 20,000
 | 3 System Hardening | 15% | 061–090 | 061–090 |
 | 4 Minimize Microservice Vulnerabilities | 20% | 091–130 | 091–130 |
 | 5 Supply Chain Security | 20% | 131–170 | 131–170 |
-| 6 Monitoring, Logging and Runtime Security | 15% | 171–200 | 171–180 |
+| 6 Monitoring, Logging and Runtime Security | 15% | 171–200 | 171–200 |
 
 All manifests use current APIs (Kubernetes v1.30+): `networking.k8s.io/v1`, `securityContext.appArmorProfile` and Pod Security Admission labels. Deprecated beta APIs and PodSecurityPolicy are not used.

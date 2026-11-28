@@ -4,6 +4,7 @@
  */
 import type { Command } from "../shell";
 import { abs, fail } from "./util";
+import { toBase64 } from "../crypto";
 
 type J = unknown;
 
@@ -40,8 +41,8 @@ function lex(src: string): Tok[] {
       i += m[0].length;
       continue;
     }
-    if (/[A-Za-z_$]/.test(c)) {
-      const m = src.slice(i).match(/^[A-Za-z_$][A-Za-z0-9_]*/)!;
+    if (/[A-Za-z_$@]/.test(c)) {
+      const m = src.slice(i).match(/^[A-Za-z_$@][A-Za-z0-9_]*/)!;
       out.push({ t: "id", v: m[0] });
       i += m[0].length;
       continue;
@@ -309,7 +310,21 @@ class P {
         case "type":
           return (x) => [typeName(x)];
         case "tostring":
+        case "@text":
           return (x) => [typeof x === "string" ? x : JSON.stringify(x)];
+        case "@json":
+          return (x) => [JSON.stringify(x)];
+        case "@tsv":
+        case "@csv": {
+          const csv = tk.v === "@csv";
+          const cell = (v: J) => (v === null ? "" : typeof v === "string" ? (csv ? `"${v.replace(/"/g, '""')}"` : v.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n")) : typeof v === "object" ? JSON.stringify(v) : String(v));
+          return (x) => {
+            if (!Array.isArray(x)) throw new JqError(`${typeName(x)} (${JSON.stringify(x)}) cannot be ${csv ? "csv" : "tsv"}-formatted, only an array can be`);
+            return [x.map(cell).join(csv ? "," : "\t")];
+          };
+        }
+        case "@base64":
+          return (x) => [toBase64(typeof x === "string" ? x : JSON.stringify(x))];
         case "tonumber":
           return (x) => [Number(x)];
         case "ascii_downcase":
