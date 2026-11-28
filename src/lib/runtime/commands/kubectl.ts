@@ -221,6 +221,10 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
       header = ["NAME", "CONTROLLER", "PARAMETERS", "AGE"];
       body = objs.map((o) => [o.metadata.name, String((o.spec as Spec)?.controller ?? ""), "<none>", a(o)]);
       break;
+    case "PeerAuthentication":
+      header = ["NAME", "MODE", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((((o.spec as Spec | undefined)?.mtls as Spec | undefined)?.mode) ?? ""), a(o)]);
+      break;
     case "RuntimeClass":
       header = ["NAME", "HANDLER", "AGE"];
       body = objs.map((o) => [o.metadata.name, String((o as Spec).handler), a(o)]);
@@ -1242,21 +1246,42 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     const cmv = vol?.configMap as Spec | undefined;
     if (sec) {
       const s = ctx.rt.cluster.get("Secret", String(sec.secretName), pod.metadata.namespace) as Spec | undefined;
-      for (const [k, v] of Object.entries((s?.data as Record<string, string>) ?? {})) files[`${vm.mountPath}/${k}`] = fromBase64(v);
+      const items = sec.items as { key: string; path: string }[] | undefined;
+      for (const [k, v] of Object.entries((s?.data as Record<string, string>) ?? {})) {
+        const item = items?.find((i) => i.key === k);
+        if (items && !item) continue;
+        files[`${vm.mountPath}/${item?.path ?? k}`] = fromBase64(v);
+      }
     }
     if (cmv) {
       const c = ctx.rt.cluster.get("ConfigMap", String(cmv.name), pod.metadata.namespace) as Spec | undefined;
-      for (const [k, v] of Object.entries((c?.data as Record<string, string>) ?? {})) files[`${vm.mountPath}/${k}`] = v;
+      const items = cmv.items as { key: string; path: string }[] | undefined;
+      for (const [k, v] of Object.entries((c?.data as Record<string, string>) ?? {})) {
+        const item = items?.find((i) => i.key === k);
+        if (items && !item) continue;
+        files[`${vm.mountPath}/${item?.path ?? k}`] = v;
+      }
     }
   }
   const env: Record<string, string> = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOSTNAME: pod.metadata.name, KUBERNETES_SERVICE_HOST: "10.96.0.1", KUBERNETES_SERVICE_PORT: "443" };
+  const dataOf = (kind: "Secret" | "ConfigMap", name: unknown): Record<string, string> => {
+    const o = ctx.rt.cluster.get(kind, String(name), pod.metadata.namespace) as Spec | undefined;
+    const data = (o?.data as Record<string, string> | undefined) ?? {};
+    return kind === "Secret" ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, fromBase64(v)])) : data;
+  };
+  for (const f of (container.envFrom as Spec[]) ?? []) {
+    const cm = f.configMapRef as Spec | undefined;
+    const sr = f.secretRef as Spec | undefined;
+    const data = cm ? dataOf("ConfigMap", cm.name) : sr ? dataOf("Secret", sr.name) : {};
+    for (const [k, v] of Object.entries(data)) env[`${f.prefix ?? ""}${k}`] = v;
+  }
   for (const e of (container.env as Spec[]) ?? []) {
     if (e.value !== undefined) env[String(e.name)] = String(e.value);
-    const ref = (e.valueFrom as Spec | undefined)?.secretKeyRef as Spec | undefined;
+    const vf = e.valueFrom as Spec | undefined;
+    const ref = (vf?.secretKeyRef ?? vf?.configMapKeyRef) as Spec | undefined;
     if (ref) {
-      const s = ctx.rt.cluster.get("Secret", String(ref.name), pod.metadata.namespace) as Spec | undefined;
-      const v = (s?.data as Record<string, string> | undefined)?.[String(ref.key)];
-      if (v) env[String(e.name)] = fromBase64(v);
+      const v = dataOf(vf?.secretKeyRef ? "Secret" : "ConfigMap", ref.name)[String(ref.key)];
+      if (v !== undefined) env[String(e.name)] = v;
     }
   }
   const src = { pod };
@@ -1267,7 +1292,9 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
   const target = args.filter((x) => !x.startsWith("-"))[0] ?? "";
   const eperm = (msg: string) => fail(`${msg}: Operation not permitted`);
   const writable = ((spec.volumes as Spec[]) ?? []).filter((v) => v.emptyDir).map((v) => ((container.volumeMounts as Spec[]) ?? []).find((m) => m.name === v.name)?.mountPath).filter(Boolean) as string[];
-  const readOnly = (path: string) => podReadOnly(pod, container) && !writable.some((w) => path === w || path.startsWith(w.replace(/\/$/, "") + "/"));
+  const under = (path: string, dir: string) => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/");
+  const roMounts = ((container.volumeMounts as Spec[]) ?? []).filter((m) => m.readOnly === true || ((spec.volumes as Spec[]) ?? []).some((v) => v.name === m.name && (v.secret || v.configMap || v.projected || v.downwardAPI))).map((m) => String(m.mountPath));
+  const readOnly = (path: string) => roMounts.some((d) => under(path, d)) || (podReadOnly(pod, container) && !writable.some((w) => under(path, w)));
   const procSys = (path: string) => (path.startsWith("/proc/sys/") ? path.slice(10).replace(/\//g, ".") : undefined);
   /** Shared checks for a write to `path`; returns the error to print, if any. */
   const writeError = (path: string, denied: (reason: string) => string): string | undefined => {
@@ -1359,12 +1386,13 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     }
     case "uname": {
       const handler = runtimeHandler(ctx, pod);
-      const release = handler === "runsc" ? "4.4.0" : KERNEL_RELEASE;
+      const release = handler === "runsc" ? "4.4.0" : handler.startsWith("kata") ? "6.1.62" : KERNEL_RELEASE;
       if (args.includes("-r")) return ok(release + "\n");
       return ok(args.includes("-a") ? `Linux ${pod.metadata.name} ${release} #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux\n` : "Linux\n");
     }
     case "dmesg": {
       if (runtimeHandler(ctx, pod) === "runsc") return ok("[    0.000000] Starting gVisor...\n[    0.512379] Checking naughty and nice process list...\n[    0.972146] Waiting for children...\n[    1.205543] Creating bureaucratic processes...\n[    1.642110] Setting up VFS...\n[    2.011385] Ready!\n");
+      if (runtimeHandler(ctx, pod).startsWith("kata")) return ok("[    0.000000] Linux version 6.1.62 (kata@kata-containers) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) #1 SMP\n[    0.000000] Command line: tsc=reliable no_timer_check rcupdate.rcu_expedited=1 console=hvc0 agent.log=debug\n[    0.000000] Hypervisor detected: KVM\n[    0.312004] virtio-fs: tag </kataShared> mounted\n");
       const restrict = ctx.rt.state.sysctls?.["kernel.dmesg_restrict"] ?? "0";
       if (!conf.privileged && (conf.seccomp.type !== "Unconfined" || restrict === "1" || !conf.caps.effective.length)) return fail("dmesg: klogctl: Operation not permitted");
       return ok(`[    0.000000] Linux version ${KERNEL_RELEASE} (buildd@lcy02-amd64-051) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) #132-Ubuntu SMP\n[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-${KERNEL_RELEASE} root=/dev/sda1 ro console=ttyS0\n[    2.481920] EXT4-fs (sda1): mounted filesystem with ordered data mode\n[   14.120004] IPv6: ADDRCONF(NETDEV_CHANGE): cni0: link becomes ready\n`);

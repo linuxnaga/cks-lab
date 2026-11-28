@@ -46,6 +46,7 @@ export const KINDS: KindInfo[] = [
   { kind: "ClusterRole", plural: "clusterroles", singular: "clusterrole", short: [], namespaced: false, apiVersion: "rbac.authorization.k8s.io/v1" },
   { kind: "RoleBinding", plural: "rolebindings", singular: "rolebinding", short: [], namespaced: true, apiVersion: "rbac.authorization.k8s.io/v1" },
   { kind: "ClusterRoleBinding", plural: "clusterrolebindings", singular: "clusterrolebinding", short: [], namespaced: false, apiVersion: "rbac.authorization.k8s.io/v1" },
+  { kind: "PeerAuthentication", plural: "peerauthentications", singular: "peerauthentication", short: ["pa"], namespaced: true, apiVersion: "security.istio.io/v1" },
   { kind: "RuntimeClass", plural: "runtimeclasses", singular: "runtimeclass", short: [], namespaced: false, apiVersion: "node.k8s.io/v1" },
   { kind: "ValidatingWebhookConfiguration", plural: "validatingwebhookconfigurations", singular: "validatingwebhookconfiguration", short: [], namespaced: false, apiVersion: "admissionregistration.k8s.io/v1" },
   { kind: "CertificateSigningRequest", plural: "certificatesigningrequests", singular: "certificatesigningrequest", short: ["csr"], namespaced: false, apiVersion: "certificates.k8s.io/v1" },

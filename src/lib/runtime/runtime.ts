@@ -39,6 +39,8 @@ export interface RuntimeState {
   vfs: VfsState;
   cluster: ClusterState;
   kubeletLoaded: Record<string, unknown>;
+  /** /etc/containerd/config.toml as containerd last loaded it (changes need a restart). */
+  containerdLoaded?: string;
   apparmor: Record<string, "enforce" | "complain">;
   services: Record<string, ServiceState>;
   history: string[];
@@ -75,6 +77,8 @@ export interface EditorSession {
   isNew: boolean;
 }
 
+const CONTAINERD_CONFIG = "/etc/containerd/config.toml";
+
 export class MockRuntime {
   state: RuntimeState;
   vfs: Vfs;
@@ -100,6 +104,7 @@ export class MockRuntime {
         encryptionProvider: () => this.encryptionProvider(),
         kubeletConfig: () => this.state.kubeletLoaded,
         podSecurityDefaults: () => this.podSecurityDefaults(),
+        containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
       },
       state.cluster,
     );
@@ -130,6 +135,7 @@ export class MockRuntime {
       startedAt: clock(),
     };
     const rt = new MockRuntime(state, clock);
+    rt.state.containerdLoaded = rt.vfs.isFile(CONTAINERD_CONFIG) ? rt.vfs.read(CONTAINERD_CONFIG) : "";
     for (const [name, version] of Object.entries(setup.packages ?? {})) {
       if (version === null) {
         rt.removePackage(name);
@@ -623,6 +629,20 @@ export class MockRuntime {
     }
     if (name === "ssh") {
       this.loadSshd(svc);
+      return { ok: true };
+    }
+    if (name === "containerd") {
+      const toml = this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : "";
+      const bad = toml.split("\n").findIndex((l) => /^\s*\[[^\]]*$/.test(l) || /^\s*[A-Za-z_]+\s*=\s*$/.test(l));
+      if (bad >= 0) {
+        svc.active = false;
+        svc.error = `containerd: failed to load TOML: ${CONTAINERD_CONFIG}: (${bad + 1}, 1): parsing error`;
+        return { ok: true };
+      }
+      svc.active = true;
+      svc.error = undefined;
+      this.state.containerdLoaded = toml;
+      this.cluster.reconcile();
       return { ok: true };
     }
     svc.active = true;

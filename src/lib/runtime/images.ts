@@ -105,6 +105,7 @@ export const IMAGE_DB: Record<string, ImageInfo> = {
   "nginxinc/nginx-unprivileged:1.27": { os: "debian 12.8", size: "193MB", user: "101", digest: "sha256:8b5ef9e4a3f2c1d1b0b4e5f8a2e46d6d0e2a3c8c9b6f8f4e8d1a0c7b4f3e2d10", vulns: [] },
   "nginxinc/nginx-unprivileged:1.27-alpine": { os: "alpine 3.20.3", size: "48MB", user: "101", digest: "sha256:4f5c2a9d1e7b3c8a6d0f2e4b9c1a7d3e5f8b0c2a4d6e8f1b3c5a7d9e0f2b4c61", vulns: [] },
   "gcr.io/distroless/static-debian12:nonroot": { os: "distroless", size: "2MB", user: "65532", digest: "sha256:6ec5aa99dc335666e79dc64e4a6c8b89c33a543a1967f20d360922a80dd21f02", vulns: [] },
+  "registry.corp.example.com/payments/ledger:2.4.1": { os: "debian 12.8", size: "86MB", user: "10001", digest: "sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13", vulns: [] },
   "bitnami/redis:7.4": { os: "debian 12.8", size: "112MB", user: "1001", digest: "sha256:1c3a5e7f9b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f41", vulns: [] },
 };
 
@@ -130,4 +131,14 @@ export function normalizeImage(ref: string): string {
 
 export function lookupImage(ref: string): ImageInfo | undefined {
   return IMAGE_DB[normalizeImage(ref)];
+}
+
+/** Registries that refuse anonymous pulls, with the only credentials they accept. */
+export const PRIVATE_REGISTRIES: Record<string, { username: string; password: string }> = {
+  "registry.corp.example.com": { username: "robot-k8s-pull", password: "Zq8u4Kp2vW7tR1xe" },
+};
+
+export function imageRegistry(ref: string): string {
+  const first = ref.split("/")[0];
+  return ref.includes("/") && (first.includes(".") || first.includes(":") || first === "localhost") ? first : "docker.io";
 }

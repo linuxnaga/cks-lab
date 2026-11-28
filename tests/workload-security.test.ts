@@ -138,3 +138,71 @@ describe("node hardening", () => {
     expect(run(rt, "kubectl exec -n t u -- unshare -r whoami")).toContain("Operation not permitted");
   });
 });
+
+describe("secrets, registries and sandboxes", () => {
+  test("immutable Secrets reject data changes and un-setting immutable", () => {
+    const rt = MockRuntime.fromSetup({ resources: [ns("t"), "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: t\nimmutable: true\nstringData:\n  k: v\n"] }, clock);
+    expect(run(rt, `kubectl patch secret s -n t -p '{"stringData":{"k":"w"}}'`)).toContain("data: Forbidden: field is immutable when `immutable` is set");
+    expect(run(rt, `kubectl patch secret s -n t -p '{"immutable":false}'`)).toContain("immutable: Forbidden");
+  });
+
+  test("private registries need a matching docker-registry pull secret", () => {
+    const img = "registry.corp.example.com/payments/ledger:2.4.1";
+    const rt = MockRuntime.fromSetup({ resources: [ns("t"), pod("p", "t", "", "", img)] }, clock);
+    expect(run(rt, "kubectl describe pod p -n t")).toContain("no basic auth credentials");
+    rt.exec("kubectl create secret docker-registry bad -n t --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=wrong");
+    rt.exec(`kubectl patch sa default -n t -p '{"imagePullSecrets":[{"name":"bad"}]}'`);
+    expect(run(rt, "kubectl get pod p -n t")).toContain("ImagePullBackOff");
+    rt.exec("kubectl create secret docker-registry good -n t --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=Zq8u4Kp2vW7tR1xe");
+    rt.exec(`kubectl patch sa default -n t -p '{"imagePullSecrets":[{"name":"good"}]}'`);
+    expect(run(rt, "kubectl get pod p -n t")).toContain("Running");
+  });
+
+  test("containerd picks up new runtimes only after a restart; kata and gVisor show their own kernels", () => {
+    const rc = (name: string, handler: string) => `apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: ${name}\nhandler: ${handler}\n`;
+    const rt = MockRuntime.fromSetup({ resources: [ns("t"), rc("kata", "kata"), rc("gvisor", "runsc"), pod("k", "t", "  runtimeClassName: kata\n"), pod("g", "t", "  runtimeClassName: gvisor\n")] }, clock);
+    expect(run(rt, "kubectl exec -n t g -- uname -r")).toBe("4.4.0\n");
+    expect(run(rt, "kubectl get pod k -n t")).toContain("ContainerCreating");
+    rt.exec(`printf '        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata]\\n          runtime_type = "io.containerd.kata.v2"\\n' >> /etc/containerd/config.toml`);
+    expect(run(rt, "kubectl get pod k -n t")).toContain("ContainerCreating");
+    rt.exec("systemctl restart containerd");
+    expect(run(rt, "kubectl get pod k -n t")).toContain("Running");
+    expect(run(rt, "kubectl exec -n t k -- uname -r")).toBe("6.1.62\n");
+  });
+
+  test("read-only mounts refuse writes", () => {
+    const rt = MockRuntime.fromSetup({ resources: [ns("t"), pod("p", "t", "  volumes:\n  - name: logs\n    hostPath:\n      path: /var/log\n", "    volumeMounts:\n    - name: logs\n      mountPath: /host/log\n      readOnly: true\n")] }, clock);
+    expect(run(rt, "kubectl exec -n t p -- touch /host/log/x")).toContain("Read-only file system");
+    expect(run(rt, "kubectl exec -n t p -- touch /tmp/x")).toBe("");
+  });
+});
+
+describe("service mesh", () => {
+  const istio = [ns("istio-system"), ns("app", "    istio-injection: enabled\n"), ns("legacy"),
+    "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: app\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n",
+    "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: app\nspec:\n  selector:\n    app: web\n  ports:\n  - port: 80\n",
+    pod("client", "app"), pod("client", "legacy")];
+
+  test("sidecars are injected at creation and STRICT mTLS rejects plaintext clients", () => {
+    const rt = MockRuntime.fromSetup({ resources: istio }, clock);
+    expect(run(rt, "kubectl get pod web -n app")).toContain("1/1");
+    rt.exec("kubectl get pod web -n app -o yaml > /root/web.yaml");
+    rt.exec("kubectl replace --force -f /root/web.yaml");
+    expect(run(rt, "kubectl get pod web -n app")).toContain("2/2");
+    rt.exec("kubectl delete pod client -n app");
+    rt.vfs.put("/root/client.yaml", istio[istio.length - 2]);
+    rt.exec("kubectl apply -f /root/client.yaml");
+    expect(run(rt, "kubectl exec -n legacy client -- curl -s http://web.app")).toContain("Welcome to nginx");
+    rt.vfs.put("/root/pa.yaml", "apiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: app\nspec:\n  mtls:\n    mode: STRICT\n");
+    rt.exec("kubectl apply -f /root/pa.yaml");
+    expect(run(rt, "kubectl get peerauthentication -n app")).toContain("STRICT");
+    expect(run(rt, "kubectl exec -n legacy client -- curl http://web.app")).toContain("Connection reset by peer");
+    expect(run(rt, "kubectl exec -n app client -- curl -s http://web")).toContain("Welcome to nginx");
+  });
+
+  test("PeerAuthentication needs the Istio CRDs", () => {
+    const rt = MockRuntime.fromSetup({ resources: [ns("app")] }, clock);
+    rt.vfs.put("/root/pa.yaml", "apiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: app\nspec:\n  mtls:\n    mode: STRICT\n");
+    expect(run(rt, "kubectl apply -f /root/pa.yaml")).toContain("ensure CRDs are installed first");
+  });
+});

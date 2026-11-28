@@ -8,11 +8,24 @@ import { NODE_IP, WORKER_IP } from "./control-plane";
 import { toBase64 } from "./crypto";
 import { SAFE_POD_SYSCTLS, sysctlAllowed } from "./host";
 import { parseSeccompProfile, seccompAction } from "./seccomp";
-import { imageUser } from "./images";
+import { imageRegistry, imageUser, PRIVATE_REGISTRIES } from "./images";
+import { fromBase64 } from "./crypto";
+import { injectSidecar, meshInstalled, wantsSidecar } from "./mesh";
 
 function queryBool(obj: Record<string, unknown> | undefined, key: string): boolean {
   return obj?.[key] === true || obj?.[key] === "true";
 }
+
+
+/** kubectl reads manifests as YAML 1.1, where a plain `0400` is octal (defaultMode: 0400 = 256). */
+const YAML11_OCTAL = {
+  identify: () => false,
+  default: true,
+  tag: "tag:yaml.org,2002:int",
+  format: "OCT",
+  test: /^0[0-7]+$/,
+  resolve: (s: string) => parseInt(s, 8),
+};
 
 export class ApiError extends Error {
   constructor(message: string, public code = 422) {
@@ -30,6 +43,8 @@ export interface ClusterEnv {
   encryptionProvider?(): string;
   /** Cluster-wide Pod Security defaults and exemptions from the API server's AdmissionConfiguration. */
   podSecurityDefaults?(): PodSecurityDefaults | undefined;
+  /** containerd configuration as the running containerd loaded it. */
+  containerdConfig?(): string;
 }
 
 export interface PodSecurityDefaults {
@@ -158,7 +173,7 @@ export class Cluster {
   parseManifests(text: string): K8sObject[] {
     let docs: unknown[];
     try {
-      docs = YAML.parseAllDocuments(text).map((d) => {
+      docs = YAML.parseAllDocuments(text, { customTags: (tags) => [YAML11_OCTAL, ...tags] }).map((d) => {
         if (d.errors.length) throw new ApiError(`error converting YAML to JSON: yaml: ${d.errors[0].message.split("\n")[0]}`, 400);
         return d.toJSON();
       });
@@ -305,6 +320,14 @@ export class Cluster {
         if (!(o as Record<string, unknown>).handler) throw invalid("handler", "Required value");
         break;
       }
+      case "PeerAuthentication": {
+        if (!meshInstalled(this)) throw new ApiError(`error: resource mapping not found for name: "${source}" namespace: "${o.metadata?.namespace ?? ""}" from "STDIN": no matches for kind "PeerAuthentication" in version "security.istio.io/v1"\nensure CRDs are installed first`, 404);
+        const modes = [(spec.mtls as Spec | undefined)?.mode, ...Object.values((spec.portLevelMtls as Record<string, Spec> | undefined) ?? {}).map((x) => x?.mode)].filter((m) => m !== undefined);
+        const bad = modes.find((m) => !["UNSET", "DISABLE", "PERMISSIVE", "STRICT"].includes(String(m)));
+        if (bad !== undefined) throw new ApiError(`Error from server (BadRequest): error when creating "STDIN": PeerAuthentication in version "v1" cannot be handled as a PeerAuthentication: unknown value "${bad}" for enum istio.security.v1beta1.PeerAuthentication_MutualTLS_Mode`, 400);
+        if (spec.portLevelMtls && !spec.selector) throw new ApiError(`admission webhook "validation.istio.io" denied the request: configuration is invalid: portLevelMtls requires selector`, 400);
+        break;
+      }
     }
   }
 
@@ -420,10 +443,12 @@ export class Cluster {
     const existing = this.get(o.kind, o.metadata.name, o.metadata.namespace);
     if (existing && mode === "create") throw new ApiError(`${info.plural}${info.apiVersion.includes("/") ? "." + info.apiVersion.split("/")[0] : ""} "${o.metadata.name}" already exists`, 409);
     if (!existing && mode === "replace") throw new ApiError(`${info.plural} "${o.metadata.name}" not found`, 404);
+    if (o.kind === "Pod" && !existing && wantsSidecar(this, o.metadata.namespace!, o.metadata)) injectSidecar((o.spec ??= {}) as Spec);
     if (o.kind === "Pod") {
       if (existing && mode !== "replace") {
         const strip = (p: K8sObject) => {
           const s = clone((p.spec ?? {}) as Spec);
+          s.containers = ((s.containers as Container[]) ?? []).filter((c) => c.name !== "istio-proxy");
           for (const c of (s.containers as Container[]) ?? []) delete c.image;
           delete s.nodeName;
           if ((s.serviceAccountName ?? "default") === "default") delete s.serviceAccountName;
@@ -446,6 +471,13 @@ export class Cluster {
         const v = this.podSecurityViolations(tmplSpec, level);
         if (v.length) warnings.push(`Warning: would violate PodSecurity "${level}:${levels.version[lvl]}": ${v.join(", ")}`);
       }
+    }
+    if (existing && (existing.kind === "Secret" || existing.kind === "ConfigMap") && (existing as Spec).immutable === true) {
+      const next = clone(o);
+      if (next.kind === "Secret") this.normalizeSecret(next);
+      const bad = (field: string) => new ApiError(`The ${o.kind} "${o.metadata.name}" is invalid: ${field}: Forbidden: field is immutable when \`immutable\` is set`);
+      if ((next as Spec).immutable !== true) throw bad("immutable");
+      if (!deepEqual((next as Spec).data ?? {}, (existing as Spec).data ?? {}) || !deepEqual((next as Spec).binaryData ?? {}, (existing as Spec).binaryData ?? {})) throw bad("data");
     }
     if (existing) {
       const comparable = (x: K8sObject) => {
@@ -586,6 +618,7 @@ export class Cluster {
         spec: clone(tmpl.spec),
       };
       if (!Object.keys(pod.metadata.annotations ?? {}).length) delete pod.metadata.annotations;
+      if (wantsSidecar(this, ns, pod.metadata)) injectSidecar(pod.spec as Spec);
       if (w.kind === "DaemonSet") (pod.spec as Spec).nodeName = i === 0 ? "controlplane" : "node01";
       this.normalize(pod);
       this.state.objects.push(pod);
@@ -660,6 +693,33 @@ export class Cluster {
           else if (!/^\d+$/.test(u)) problems.push({ phase: "Pending", reason: "CreateContainerConfigError", message: `Error: container has runAsNonRoot and image has non-numeric user (${u}), cannot verify user is non-root (${podRef})` });
         }
       }
+      const registry = imageRegistry(c.image ?? "");
+      const want = PRIVATE_REGISTRIES[registry];
+      if (want && c.image) {
+        const sa = this.get("ServiceAccount", String(spec.serviceAccountName ?? "default"), ns) as Spec | undefined;
+        const refs = [...((spec.imagePullSecrets as { name?: string }[] | undefined) ?? []), ...((sa?.imagePullSecrets as { name?: string }[] | undefined) ?? [])].map((r) => String(r.name ?? ""));
+        let found = false;
+        let valid = false;
+        for (const name of refs) {
+          const sec = this.get("Secret", name, ns) as Spec | undefined;
+          const raw = (sec?.data as Record<string, string> | undefined)?.[".dockerconfigjson"];
+          if (!sec || sec.type !== "kubernetes.io/dockerconfigjson" || !raw) continue;
+          try {
+            const auths = (JSON.parse(fromBase64(raw)).auths ?? {}) as Record<string, { username?: string; password?: string; auth?: string }>;
+            const entry = Object.entries(auths).find(([k]) => k.replace(/^https?:\/\//, "").replace(/\/.*$/, "") === registry)?.[1];
+            if (!entry) continue;
+            found = true;
+            const [u, ...p] = entry.auth ? fromBase64(entry.auth).split(":") : [entry.username ?? "", entry.password ?? ""];
+            if (u === want.username && p.join(":") === want.password) valid = true;
+          } catch {
+            continue;
+          }
+        }
+        if (!valid) {
+          const why = found ? `failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://${registry}/service/token: 401 Unauthorized` : "pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials";
+          problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Failed to pull image "${c.image}": failed to pull and unpack image "${c.image}": failed to resolve reference "${c.image}": ${why}` });
+        }
+      }
       if (!c.image || /:(does-not-exist|invalid)$/.test(c.image)) {
         problems.push({ phase: "Pending", reason: "ImagePullBackOff", message: `Back-off pulling image "${c.image}"` });
       }
@@ -677,7 +737,7 @@ export class Cluster {
     if (rc) {
       const rco = this.get("RuntimeClass", rc);
       const handler = (rco as Record<string, unknown> | undefined)?.handler as string | undefined;
-      const toml = this.env.readFile("/etc/containerd/config.toml") ?? "";
+      const toml = this.env.containerdConfig?.() ?? this.env.readFile("/etc/containerd/config.toml") ?? "";
       if (rco && handler && !toml.includes(`runtimes.${handler}]`)) {
         problems.push({ phase: "Pending", reason: "ContainerCreating", message: `Failed to create pod sandbox: rpc error: code = Unknown desc = failed to get sandbox runtime: no runtime for "${handler}" is configured` });
       }
