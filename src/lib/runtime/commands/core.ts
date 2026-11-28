@@ -41,8 +41,15 @@ const printf: Command = ({ argv }) => {
 };
 
 const cat: Command = (ctx) => {
-  const a = parseArgs(ctx.argv.slice(1), { bool: ["n", "A", "e"] });
-  if (!a.positional.length) return ok(ctx.stdin);
+  const a = parseArgs(ctx.argv.slice(1), { bool: ["n", "A", "e", "T"] });
+  // -A shows tabs as ^I and line ends as $; -e only the line ends, -T only the tabs.
+  const visible = (text: string) => {
+    let t = text;
+    if (a.flags.A || a.flags.T) t = t.replace(/\t/g, "^I");
+    if (a.flags.A || a.flags.e) t = t.replace(/\n/g, "$\n");
+    return t;
+  };
+  if (!a.positional.length) return ok(visible(ctx.stdin));
   let out = "";
   let err = "";
   for (const f of a.positional) {
@@ -61,6 +68,7 @@ const cat: Command = (ctx) => {
     }
     out += ctx.rt.vfs.read(p);
   }
+  out = visible(out);
   if (a.flags.n) out = joinLines(lines(out).map((l, i) => `${String(i + 1).padStart(6)}\t${l}`));
   return { stdout: out, stderr: err, code: err ? 1 : 0 };
 };
@@ -543,7 +551,7 @@ function parseSedScript(script: string, extended: boolean): SedCmd[] {
 }
 
 function sedReplace(line: string, c: SedCmd): string {
-  const repl = (c.repl ?? "").replace(/\\(\d)/g, "$$$1").replace(/(^|[^\\])&/g, "$1$$&").replace(/\\&/g, "&").replace(/\\n/g, "\n").replace(/\\\//g, "/");
+  const repl = (c.repl ?? "").replace(/\\(\d)/g, "$$$1").replace(/(^|[^\\])&/g, "$1$$&").replace(/\\&/g, "&").replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\\//g, "/");
   const re = c.global ? new RegExp(c.re!.source, c.re!.flags + "g") : c.re!;
   return line.replace(re, repl);
 }
