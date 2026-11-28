@@ -20,6 +20,10 @@ const UNIT_DESC: Record<string, string> = {
   ssh: "OpenBSD Secure Shell server",
 };
 
+function unitFile(n: string): string {
+  return /\.(socket|timer|target|path)$/.test(n) ? n : `${n}.service`;
+}
+
 function unitName(n: string): string {
   return n.replace(/\.service$/, "").replace(/^falco-modern-bpf$/, "falco");
 }
@@ -43,10 +47,23 @@ const systemctl: Command = (ctx) => {
   const [verb, ...units] = args;
   const svcs = ctx.rt.state.services;
   if (!verb || verb === "list-units" || verb === "list-unit-files") {
-    const rows = [["UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"], ...Object.entries(svcs).filter(([, s]) => !ctx.argv.includes("--state=running") || s.active).map(([n, s]) => [`${n}.service`, "loaded", s.active ? "active" : "failed", s.active ? "running" : "failed", UNIT_DESC[n] ?? s.description ?? n])];
+    const entries = Object.entries(svcs).sort(([a], [b]) => unitFile(a).localeCompare(unitFile(b)));
+    const typeArg = ctx.argv.find((x) => x.startsWith("--type="))?.slice(7) ?? (ctx.argv.includes("-t") ? ctx.argv[ctx.argv.indexOf("-t") + 1] : undefined);
+    const ofType = ([n]: [string, unknown]) => !typeArg || unitFile(n).endsWith("." + typeArg);
+    if (verb === "list-unit-files") {
+      const rows = [["UNIT FILE", "STATE", "VENDOR PRESET"], ...entries.filter(ofType).map(([n, s]) => [unitFile(n), s.masked ? "masked" : s.enabled === false ? "disabled" : "enabled", "enabled"])];
+      return ok(table(rows, 1) + `\n${rows.length - 1} unit files listed.\n`);
+    }
+    const stateArg = ctx.argv.find((x) => x.startsWith("--state="))?.slice(8);
+    const sub = (s: { active: boolean; error?: string }) => (s.active ? "running" : s.error ? "failed" : "dead");
+    const rows = [["UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"], ...entries.filter(ofType).filter(([, s]) => (stateArg ? stateArg.split(",").includes(sub(s)) || (stateArg === "active" && s.active) : s.active || !!s.error || ctx.argv.includes("--all"))).map(([n, s]) => [unitFile(n), s.masked ? "masked" : "loaded", s.active ? "active" : s.error ? "failed" : "inactive", n.endsWith(".socket") && s.active ? "listening" : sub(s), UNIT_DESC[n] ?? s.description ?? n])];
     return ok(table(rows, 1));
   }
   if (verb === "daemon-reload" || verb === "daemon-reexec") return ok();
+  if (verb === "reboot") {
+    ctx.rt.reboot();
+    return ok("\x1b[33mnote:\x1b[0m the node rebooted. Kernel parameters, modules, AppArmor profiles and enabled services were reloaded from disk; anything changed only at runtime is gone.\n");
+  }
   if (!units.length) return fail(`Too few arguments.`);
   let out = "";
   let code = 0;
@@ -55,11 +72,16 @@ const systemctl: Command = (ctx) => {
     const svc = svcs[name];
     if (!svc) {
       if (verb === "status") {
-        out += `Unit ${name}.service could not be found.\n`;
+        out += `Unit ${unitFile(name)} could not be found.\n`;
         code = 4;
         continue;
       }
-      return fail(`Failed to ${verb} ${name}.service: Unit ${name}.service not found.`, 5);
+      return fail(`Failed to ${verb} ${unitFile(name)}: Unit ${unitFile(name)} not found.`, 5);
+    }
+    if (svc.masked && ["restart", "start", "reload", "try-restart", "enable"].includes(verb)) {
+      out += `Failed to ${verb} ${unitFile(name)}: Unit ${unitFile(name)} is masked.\n`;
+      code = 1;
+      continue;
     }
     switch (verb) {
       case "restart":
@@ -67,6 +89,10 @@ const systemctl: Command = (ctx) => {
       case "reload":
       case "try-restart":
         ctx.rt.restartService(name);
+        if (name === "ssh" && !svcs.ssh.active) {
+          out += `Job for ssh.service failed because the control process exited with error code.\nSee "systemctl status ssh.service" and "journalctl -xeu ssh.service" for details.\n`;
+          code = 1;
+        }
         if (name === "falco" && !svcs.falco.active) {
           out += `Job for falco-modern-bpf.service failed because the control process exited with error code.\nSee "systemctl status falco-modern-bpf.service" and "journalctl -xeu falco-modern-bpf.service" for details.\n`;
           code = 1;
@@ -74,28 +100,29 @@ const systemctl: Command = (ctx) => {
         break;
       case "stop":
         svc.active = false;
+        if (svcs[`${name}.socket`]?.active) out += `Warning: Stopping ${unitFile(name)}, but it can still be activated by:\n  ${name}.socket\n`;
         svc.error = undefined;
         if (name === "kubelet") svc.error = "stopped by administrator";
         break;
       case "enable":
         svc.enabled = true;
         if (now) ctx.rt.restartService(name);
-        out += `Created symlink /etc/systemd/system/multi-user.target.wants/${name}.service → /lib/systemd/system/${name}.service.\n`;
+        out += `Created symlink /etc/systemd/system/multi-user.target.wants/${unitFile(name)} → /lib/systemd/system/${unitFile(name)}.\n`;
         break;
       case "disable":
         svc.enabled = false;
         if (now) svc.active = false;
-        out += `Removed /etc/systemd/system/multi-user.target.wants/${name}.service.\n`;
+        out += `Removed /etc/systemd/system/multi-user.target.wants/${unitFile(name)}.\n`;
         break;
       case "mask":
         svc.enabled = false;
         svc.masked = true;
         svc.active = false;
-        out += `Created symlink /etc/systemd/system/${name}.service → /dev/null.\n`;
+        out += `Created symlink /etc/systemd/system/${unitFile(name)} → /dev/null.\n`;
         break;
       case "unmask":
         svc.masked = false;
-        out += `Removed /etc/systemd/system/${name}.service.\n`;
+        out += `Removed /etc/systemd/system/${unitFile(name)}.\n`;
         break;
       case "is-active":
         out += svc.active ? "active\n" : name === "kubelet" && svc.error ? "activating\n" : "inactive\n";
@@ -109,11 +136,12 @@ const systemctl: Command = (ctx) => {
         const since = new Date(svc.restartedAt ?? ctx.rt.state.startedAt).toUTCString();
         const dot = svc.active ? C.green("●") : C.red("●");
         const activeLine = svc.active ? `${C.green("active (running)")} since ${since}` : svc.error && name === "kubelet" ? `${C.red("activating (auto-restart)")} (Result: exit-code) since ${since}` : svc.error ? `${C.red("failed")} (Result: exit-code) since ${since}` : "inactive (dead)";
-        out += `${dot} ${name}.service - ${UNIT_DESC[name] ?? svc.description ?? name}\n     Loaded: loaded (/lib/systemd/system/${name}.service; ${svc.masked ? "masked" : svc.enabled === false ? "disabled" : "enabled"}; vendor preset: enabled)\n`;
+        out += `${dot} ${unitFile(name)} - ${UNIT_DESC[name] ?? svc.description ?? name}\n     Loaded: loaded (/lib/systemd/system/${unitFile(name)}; ${svc.masked ? "masked" : svc.enabled === false ? "disabled" : "enabled"}; vendor preset: enabled)\n`;
         if (name === "kubelet") out += `    Drop-In: /etc/systemd/system/kubelet.service.d\n             └─10-kubeadm.conf\n`;
         out += `     Active: ${activeLine}\n       Docs: https://kubernetes.io/docs/\n   Main PID: ${svc.active ? 2154 + svc.restarts : "(code=exited, status=1/FAILURE)"}\n`;
         if (name === "kubelet") out += "\n" + kubeletLogs(ctx).split("\n").slice(-4).join("\n") + "\n";
         if (name === "falco" && svc.error) out += `\nJan 15 09:41:10 controlplane falco[3121]: Error: ${svc.error}\n`;
+        if (name === "ssh" && svc.error) out += "\n" + svc.error.split("\n").map((l) => `Jan 15 09:41:10 controlplane sshd[3319]: ${l}`).join("\n") + "\n";
         if (!svc.active) code = 3;
         break;
       }
@@ -141,6 +169,9 @@ const journalctl: Command = (ctx) => {
       const { alerts } = falcoAlerts(ctx);
       text = `Jan 15 09:41:10 controlplane falco[3121]: Falco version: 0.39.1 (x86_64)\nJan 15 09:41:10 controlplane falco[3121]: Loading rules from file /etc/falco/falco_rules.yaml\nJan 15 09:41:10 controlplane falco[3121]: Loading rules from file /etc/falco/falco_rules.local.yaml\n` + alerts.map((l) => `Jan 15 09:41:12 controlplane falco[3121]: ${l}`).join("\n") + (alerts.length ? "\n" : "");
     } else text = "-- No entries --\n";
+  } else if (unit === "ssh" || unit === "sshd") {
+    const svc = ctx.rt.state.services.ssh;
+    text = svc?.error ? svc.error.split("\n").map((l) => `Jan 15 09:41:10 controlplane sshd[3319]: ${l}`).join("\n") + "\nJan 15 09:41:10 controlplane systemd[1]: ssh.service: Failed with result 'exit-code'.\n" : `Jan 15 09:41:10 controlplane sshd[790]: Server listening on 0.0.0.0 port ${svc?.port ?? 22}.\nJan 15 09:41:10 controlplane sshd[790]: Server listening on :: port ${svc?.port ?? 22}.\n`;
   } else if (unit === "containerd") text = 'Jan 15 09:00:00 controlplane containerd[812]: time="2026-01-15T09:00:00Z" level=info msg="containerd successfully booted in 0.071s"\n';
   else if (unit) text = "-- No entries --\n";
   else text = kubeletLogs(ctx);
@@ -152,8 +183,8 @@ function processes(ctx: CmdCtx): { user: string; pid: number; cmd: string }[] {
   const procs: { user: string; pid: number; cmd: string }[] = [
     { user: "root", pid: 1, cmd: "/sbin/init" },
     { user: "root", pid: 712, cmd: "/usr/sbin/chronyd -F 1" },
-    { user: "root", pid: 790, cmd: "/usr/sbin/sshd -D" },
   ];
+  if (ctx.rt.state.services.ssh?.active) procs.push({ user: "root", pid: 790, cmd: "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups" });
   if (ctx.rt.state.services.containerd?.active) procs.push({ user: "root", pid: 812, cmd: "/usr/bin/containerd" });
   if (ctx.rt.state.services.kubelet?.active) {
     const env = ctx.rt.vfs.isFile("/var/lib/kubelet/kubeadm-flags.env") ? ctx.rt.vfs.read("/var/lib/kubelet/kubeadm-flags.env") : "";
@@ -169,7 +200,7 @@ function processes(ctx: CmdCtx): { user: string; pid: number; cmd: string }[] {
   }
   if (ctx.rt.state.services.falco?.active) procs.push({ user: "root", pid: 3121, cmd: "/usr/bin/falco -o engine.kind=modern_ebpf" });
   for (const [name, s] of Object.entries(ctx.rt.state.services)) {
-    if (["kubelet", "containerd", "falco", "apparmor"].includes(name) || !s.active) continue;
+    if (["kubelet", "containerd", "falco", "apparmor", "ssh"].includes(name) || name.includes(".") || !s.active) continue;
     procs.push({ user: "root", pid: pid++, cmd: s.command ?? `/usr/sbin/${name}` });
   }
   for (const p of ctx.rt.cluster.list("Pod", null)) {
@@ -200,7 +231,7 @@ const pgrep: Command = (ctx) => {
 };
 
 function listeners(ctx: CmdCtx): { port: number; addr: string; proc: string; pid: number }[] {
-  const l: { port: number; addr: string; proc: string; pid: number }[] = [{ port: 22, addr: "0.0.0.0", proc: "sshd", pid: 790 }];
+  const l: { port: number; addr: string; proc: string; pid: number }[] = [];
   const k = ctx.rt.state.kubeletLoaded;
   if (ctx.rt.state.services.kubelet?.active) {
     l.push({ port: 10250, addr: "*", proc: "kubelet", pid: 2154 }, { port: 10248, addr: "127.0.0.1", proc: "kubelet", pid: 2154 });
@@ -218,7 +249,13 @@ function listeners(ctx: CmdCtx): { port: number; addr: string; proc: string; pid
     const bind = parseStaticPod(ctx.rt.vfs.read(MANIFEST_PATH["kube-scheduler"])).flags.get("bind-address") ?? "0.0.0.0";
     l.push({ port: 10259, addr: bind === "0.0.0.0" ? "*" : bind, proc: "kube-scheduler", pid: 3003 });
   }
-  for (const [name, s] of Object.entries(ctx.rt.state.services)) if (s.active && s.port) l.push({ port: s.port, addr: "0.0.0.0", proc: name, pid: 3500 });
+  const svcs = ctx.rt.state.services;
+  Object.entries(svcs).forEach(([name, s], i) => {
+    if (name.endsWith(".socket")) return;
+    const sock = svcs[`${name}.socket`];
+    if (s.active && s.port) l.push({ port: s.port, addr: "0.0.0.0", proc: name === "ssh" ? "sshd" : (s.command?.split(/\s+/)[0].split("/").pop()?.replace(/:$/, "") ?? name).slice(0, 15), pid: name === "ssh" ? 790 : 3500 + i });
+    else if (sock?.active && s.port) l.push({ port: s.port, addr: "0.0.0.0", proc: "systemd", pid: 1 });
+  });
   return l.sort((a, b) => a.port - b.port);
 }
 
@@ -591,15 +628,4 @@ export const SYSTEM_COMMANDS: Record<string, Command> = {
   wget: (ctx) => wget(ctx.rt, ctx.argv, {}),
   nc: (ctx) => nc(ctx.rt, ctx.argv, {}),
   ip: (ctx) => (ctx.argv[1]?.startsWith("a") ? ok(`1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet ${NODE_IP}/24 brd 172.30.1.255 scope global eth0\n`) : ok(`default via 172.30.1.1 dev eth0\n10.244.1.0/24 via ${"172.30.2.2"} dev eth0\n172.30.1.0/24 dev eth0 proto kernel scope link src ${NODE_IP}\n`)),
-  sysctl: (ctx) => {
-    const sysctls: Record<string, string> = { "net.ipv4.ip_forward": "1", "kernel.panic": "10", "kernel.panic_on_oops": "1", "vm.overcommit_memory": "1", "kernel.keys.root_maxkeys": "1000000", "kernel.keys.root_maxbytes": "25000000", "net.ipv4.conf.all.forwarding": "1" };
-    const arg = ctx.argv.slice(1).filter((x) => !x.startsWith("-"))[0];
-    if (ctx.argv.includes("-a")) return ok(Object.entries(sysctls).map(([k, v]) => `${k} = ${v}`).join("\n") + "\n");
-    if (!arg) return fail("sysctl: no variables specified");
-    if (arg.includes("=")) {
-      const [k, v] = arg.split("=");
-      return ok(`${k} = ${v}\n`);
-    }
-    return sysctls[arg] !== undefined ? ok(`${arg} = ${sysctls[arg]}\n`) : fail(`sysctl: cannot stat /proc/sys/${arg.replace(/\./g, "/")}: No such file or directory`, 255);
-  },
 };

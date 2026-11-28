@@ -1,0 +1,2760 @@
+[
+  {
+    "id": "lab-061",
+    "number": 61,
+    "title": "Confine a Pod with an AppArmor Profile",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "apparmor",
+      "pods",
+      "security-context"
+    ],
+    "summary": "Load an AppArmor profile into the kernel and attach it to a container with the securityContext field.",
+    "scenario": "The security team wrote an AppArmor profile that forbids every file write and saved it as `/etc/apparmor.d/k8s-deny-write`. It has not been loaded yet.\n\n1. Load the profile into the kernel in **enforce** mode.\n2. Create Pod `writer` in namespace `secure` running `busybox:1.36` with command `sleep 3600`. Its container must run under the profile, set through `securityContext.appArmorProfile` (not the deprecated annotation).\n3. Confirm that a write inside the container is refused.\n\nA manifest skeleton is waiting at `/root/writer.yaml`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: secure\n"
+      ],
+      "files": [
+        {
+          "path": "/etc/apparmor.d/k8s-deny-write",
+          "content": "#include <tunables/global>\n\nprofile k8s-deny-write flags=(attach_disconnected) {\n  #include <abstractions/base>\n\n  file,\n\n  # Deny all file writes.\n  deny /** w,\n}\n"
+        },
+        {
+          "path": "/root/writer.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: writer\n  namespace: secure\nspec:\n  containers:\n  - name: writer\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Profile k8s-deny-write is loaded in enforce mode",
+        "checks": [
+          {
+            "type": "apparmorLoaded",
+            "profile": "k8s-deny-write",
+            "mode": "enforce"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod writer runs with the Localhost profile set in its securityContext",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "writer",
+            "query": "spec.containers[0].securityContext.appArmorProfile.type",
+            "namespace": "secure",
+            "equals": "Localhost"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "writer",
+            "query": "spec.containers[0].securityContext.appArmorProfile.localhostProfile",
+            "namespace": "secure",
+            "equals": "k8s-deny-write"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "writer",
+            "query": "status.phase",
+            "namespace": "secure",
+            "equals": "Running"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Writes inside the container are denied",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n secure writer -- touch /tmp/test",
+            "contains": "Permission denied"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`apparmor_parser -q /etc/apparmor.d/k8s-deny-write` loads (or replaces with `-r`) a profile. `aa-status` lists what is loaded.",
+        "cost": 10
+      },
+      {
+        "text": "The profile name is the word after `profile` inside the file, not the file name. Here both are `k8s-deny-write`.",
+        "cost": 10
+      },
+      {
+        "text": "Under `containers[].securityContext` add `appArmorProfile: {type: Localhost, localhostProfile: k8s-deny-write}`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "apparmor_parser -q /etc/apparmor.d/k8s-deny-write",
+      "aa-status | grep k8s-deny-write",
+      "cat <<'EOF' > /root/writer.yaml\napiVersion: v1\nkind: Pod\nmetadata:\n  name: writer\n  namespace: secure\nspec:\n  containers:\n  - name: writer\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    securityContext:\n      appArmorProfile:\n        type: Localhost\n        localhostProfile: k8s-deny-write\nEOF",
+      "kubectl apply -f /root/writer.yaml",
+      "kubectl exec -n secure writer -- touch /tmp/test"
+    ],
+    "explanation": "AppArmor is a Linux Security Module: the kernel checks every file, network and capability operation of a confined process against its profile. Kubernetes does not ship profiles to nodes. The profile must already be **loaded on the node** where the pod runs, otherwise the kubelet refuses to start the container (`CreateContainerError: apparmor profile not found`).\n\nSince v1.30 the profile is set with the `appArmorProfile` field, at pod level (`spec.securityContext`) or per container. `type` is `RuntimeDefault` (the container runtime's profile), `Localhost` (a profile loaded on the node, named in `localhostProfile`) or `Unconfined`. The per-container AppArmor annotation used before v1.30 still works but is deprecated.\n\nIn the exam, profiles are usually prepared under `/etc/apparmor.d/` and you load them with `apparmor_parser`. Check with `aa-status` that the profile is in enforce mode, and remember the profile name is declared inside the file.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/apparmor/",
+      "https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context-1"
+    ]
+  },
+  {
+    "id": "lab-062",
+    "number": 62,
+    "title": "Switch an AppArmor Profile from Complain to Enforce",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "apparmor",
+      "troubleshooting",
+      "persistence"
+    ],
+    "summary": "A profile running in complain mode only logs violations. Enforce it and make sure the mode survives a reboot.",
+    "scenario": "Pod `storefront` in namespace `shop` runs nginx under the AppArmor profile `k8s-nginx-restricted`, which forbids writes to the web root and to `/etc/nginx`. Last night an attacker replaced `index.html` anyway: the profile was loaded in **complain** mode, which only logs.\n\n1. Put `k8s-nginx-restricted` into **enforce** mode.\n2. The change must survive a node reboot: the profile file `/etc/apparmor.d/k8s-nginx-restricted` must no longer declare complain mode.\n3. Writes to `/usr/share/nginx/html` inside the pod must now be denied, while nginx can still write its cache under `/var/cache/nginx`.\n\nDo not recreate the pod: profile changes apply to running containers immediately.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: storefront\n  namespace: shop\n  labels:\n    app: storefront\nspec:\n  containers:\n  - name: storefront\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n    securityContext:\n      appArmorProfile:\n        type: Localhost\n        localhostProfile: k8s-nginx-restricted\n"
+      ],
+      "files": [
+        {
+          "path": "/etc/apparmor.d/k8s-nginx-restricted",
+          "content": "#include <tunables/global>\n\nprofile k8s-nginx-restricted flags=(attach_disconnected,complain) {\n  #include <abstractions/base>\n\n  file,\n  network inet tcp,\n  network inet6 tcp,\n\n  # Content and configuration are read-only for the web server.\n  deny /usr/share/nginx/html/** w,\n  deny /etc/nginx/** w,\n}\n"
+        }
+      ],
+      "apparmorLoaded": [
+        "k8s-nginx-restricted"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "k8s-nginx-restricted is loaded in enforce mode",
+        "checks": [
+          {
+            "type": "apparmorLoaded",
+            "profile": "k8s-nginx-restricted",
+            "mode": "enforce"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The profile on disk no longer requests complain mode",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/etc/apparmor.d/k8s-nginx-restricted",
+            "pattern": "complain",
+            "negate": true
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/apparmor.d/k8s-nginx-restricted",
+            "pattern": "deny /usr/share/nginx/html/\\*\\* w"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The web root is protected and the cache is writable",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n shop storefront -- touch /usr/share/nginx/html/index.html",
+            "contains": "Permission denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n shop storefront -- touch /var/cache/nginx/probe",
+            "notContains": "denied"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Enforcement survives a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; kubectl exec -n shop storefront -- touch /usr/share/nginx/html/index.html",
+            "contains": "Permission denied"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`aa-status` shows which profiles are in complain mode.",
+        "cost": 5
+      },
+      {
+        "text": "`aa-enforce /etc/apparmor.d/k8s-nginx-restricted` rewrites the profile flags on disk and reloads it.",
+        "cost": 15
+      },
+      {
+        "text": "Without apparmor-utils you can edit `flags=(...)` yourself and run `apparmor_parser -r` on the file. After a reboot, apparmor.service loads every profile in /etc/apparmor.d with the flags written in the file.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "aa-status | grep -A3 complain",
+      "kubectl exec -n shop storefront -- touch /usr/share/nginx/html/index.html",
+      "aa-enforce /etc/apparmor.d/k8s-nginx-restricted",
+      "grep profile /etc/apparmor.d/k8s-nginx-restricted",
+      "kubectl exec -n shop storefront -- touch /usr/share/nginx/html/index.html",
+      "kubectl exec -n shop storefront -- touch /var/cache/nginx/probe"
+    ],
+    "explanation": "Complain mode (`flags=(complain)`) is a learning mode: violations are allowed and only logged to the audit log, which is useful while writing a profile and useless as a control. `aa-status` lists profiles per mode.\n\nThere are two places where the mode lives. The kernel holds the **running** mode, which `apparmor_parser -r`, `aa-enforce` and `aa-complain` change immediately, including for processes that already run under the profile. The **file** decides what happens at the next boot, because apparmor.service reloads every profile from `/etc/apparmor.d`. `aa-enforce` updates both: it removes `complain` from the flags in the file and reloads the profile. Running `apparmor_parser -r` on an unchanged file would only reload complain mode again.\n\nDeny rules always take precedence over allow rules, so `file,` (allow all file access) plus targeted `deny ... w,` rules is a quick way to protect a few paths without listing everything the application needs.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/apparmor/",
+      "https://gitlab.com/apparmor/apparmor/-/wikis/QuickProfileLanguage"
+    ]
+  },
+  {
+    "id": "lab-063",
+    "number": 63,
+    "title": "Write an AppArmor Profile from Scratch",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "apparmor",
+      "profiles",
+      "least-privilege"
+    ],
+    "summary": "Author an allow-list profile: reads everywhere, writes only to two directories.",
+    "scenario": "A log shipper in namespace `logging` reads files from all over the container filesystem but must only ever write to `/tmp/` and `/var/log/shipper/`.\n\n1. Write an AppArmor profile named `k8s-log-shipper` in `/etc/apparmor.d/k8s-log-shipper` that allows reading any file, allows read/write under `/tmp/` and `/var/log/shipper/`, allows TCP networking, and denies every other write.\n2. Load it in enforce mode.\n3. Create the pod from `/root/shipper.yaml` with the profile applied at **pod level** (`spec.securityContext`).\n\nTest it: writes to `/tmp` and `/var/log/shipper` succeed, a write to `/etc` fails, and reading `/etc/hostname` still works.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: logging\n"
+      ],
+      "files": [
+        {
+          "path": "/root/shipper.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: shipper\n  namespace: logging\nspec:\n  containers:\n  - name: shipper\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "k8s-log-shipper is loaded in enforce mode",
+        "checks": [
+          {
+            "type": "apparmorLoaded",
+            "profile": "k8s-log-shipper",
+            "mode": "enforce"
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/apparmor.d/k8s-log-shipper"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod shipper runs with the profile at pod level",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "shipper",
+            "query": "spec.securityContext.appArmorProfile.localhostProfile",
+            "namespace": "logging",
+            "equals": "k8s-log-shipper"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "shipper",
+            "query": "status.phase",
+            "namespace": "logging",
+            "equals": "Running"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Allowed writes succeed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging shipper -- touch /tmp/buffer",
+            "notContains": "denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging shipper -- touch /var/log/shipper/out.log",
+            "notContains": "denied"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Other writes are denied and reads still work",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging shipper -- touch /etc/evil",
+            "contains": "Permission denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging shipper -- touch /usr/bin/evil",
+            "contains": "Permission denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging shipper -- cat /etc/hostname",
+            "contains": "shipper"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Start from `/etc/apparmor.d/k8s-apparmor-example-deny-write` for the header and `#include` lines.",
+        "cost": 5
+      },
+      {
+        "text": "AppArmor denies anything not allowed, so an allow-list needs no deny rule: `/** r,` plus `rw` rules for the two directories.",
+        "cost": 15
+      },
+      {
+        "text": "Careful: `deny /** w,` combined with `/tmp/** rw,` blocks /tmp as well, because deny rules always win.",
+        "cost": 15
+      },
+      {
+        "text": "Pod level: `spec.securityContext.appArmorProfile: {type: Localhost, localhostProfile: k8s-log-shipper}`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /etc/apparmor.d/k8s-log-shipper\n#include <tunables/global>\n\nprofile k8s-log-shipper flags=(attach_disconnected) {\n  #include <abstractions/base>\n\n  network inet tcp,\n\n  # Read anything, write only to scratch space and the shipper's own log directory.\n  /** r,\n  /tmp/** rw,\n  /var/log/shipper/** rw,\n}\nEOF",
+      "apparmor_parser -r /etc/apparmor.d/k8s-log-shipper",
+      "aa-status | grep k8s-log-shipper",
+      "sed -i 's/^spec:$/spec:\\n  securityContext:\\n    appArmorProfile:\\n      type: Localhost\\n      localhostProfile: k8s-log-shipper/' /root/shipper.yaml",
+      "kubectl apply -f /root/shipper.yaml",
+      "kubectl exec -n logging shipper -- touch /tmp/buffer",
+      "kubectl exec -n logging shipper -- touch /var/log/shipper/out.log",
+      "kubectl exec -n logging shipper -- touch /etc/evil"
+    ],
+    "explanation": "AppArmor is default-deny: once a process is confined, only what the profile allows is permitted. That makes allow-lists natural. `/** r,` grants read access everywhere, `/tmp/** rw,` grants read and write below /tmp, and everything else is refused without any explicit deny rule.\n\nThe most common mistake is mixing the two styles. `deny` rules have absolute precedence, so a profile with `deny /** w,` and `/tmp/** rw,` denies writes to /tmp too. Use deny rules only to carve exceptions out of broad allows (such as `file,`), never the other way round.\n\nGlobbing: `*` matches within one path segment, `**` matches across `/`, `{a,b}` is an alternation. Permissions include `r` read, `w` write, `a` append, `l` link, `k` lock, `m` mmap exec, and `ix`/`px`/`ux` for exec transitions. The kernel checks rules on every access, so a reloaded profile takes effect at once, but a pod referencing a profile that is not loaded will not start.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/apparmor/",
+      "https://manpages.ubuntu.com/manpages/jammy/man5/apparmor.d.5.html"
+    ]
+  },
+  {
+    "id": "lab-064",
+    "number": 64,
+    "title": "Migrate AppArmor Annotations to the securityContext Field",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "apparmor",
+      "deployments",
+      "migration"
+    ],
+    "summary": "Replace the deprecated beta annotation with appArmorProfile fields, per container.",
+    "scenario": "Deployment `api` in namespace `payments` still confines its `api` container with the beta annotation `container.apparmor.security.beta.kubernetes.io/api`, deprecated since Kubernetes v1.30. Its `metrics` sidecar is not confined at all.\n\n1. Remove the AppArmor annotation from the pod template.\n2. Give container `api` the same protection with `securityContext.appArmorProfile` (Localhost profile `k8s-apparmor-example-deny-write`, already loaded on the node).\n3. Give container `metrics` the container runtime's default profile.\n4. The rollout must finish with both replicas ready and the `api` container still unable to write files.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n      annotations:\n        container.apparmor.security.beta.kubernetes.io/api: localhost/k8s-apparmor-example-deny-write\n    spec:\n      containers:\n      - name: api\n        image: nginx:1.27\n      - name: metrics\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+      ],
+      "apparmorLoaded": [
+        "k8s-apparmor-example-deny-write"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The deprecated annotation is gone from the pod template",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.metadata.annotations['container.apparmor.security.beta.kubernetes.io/api']",
+            "namespace": "payments",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Each container declares its AppArmor profile",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].securityContext.appArmorProfile.type",
+            "namespace": "payments",
+            "equals": "Localhost"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].securityContext.appArmorProfile.localhostProfile",
+            "namespace": "payments",
+            "equals": "k8s-apparmor-example-deny-write"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[1].securityContext.appArmorProfile.type",
+            "namespace": "payments",
+            "equals": "RuntimeDefault"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The rollout completed and confinement still works",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "status.readyReplicas",
+            "namespace": "payments",
+            "equals": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n payments deploy/api -c api -- touch /tmp/x",
+            "contains": "Permission denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n payments deploy/api -c metrics -- touch /tmp/x",
+            "notContains": "denied"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl apply` already warns about the deprecated annotation. `kubectl edit deployment api -n payments` lets you change the template in place.",
+        "cost": 5
+      },
+      {
+        "text": "The annotation value `localhost/<name>` maps to `type: Localhost` plus `localhostProfile: <name>`; `runtime/default` maps to `type: RuntimeDefault`.",
+        "cost": 15
+      },
+      {
+        "text": "Changing the template rolls out new pods. `kubectl rollout status deployment api -n payments` waits for it.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get deployment api -n payments -o yaml > /root/api-backup.yaml",
+      "cat <<'EOF' > /root/api.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: nginx:1.27\n        securityContext:\n          appArmorProfile:\n            type: Localhost\n            localhostProfile: k8s-apparmor-example-deny-write\n      - name: metrics\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        securityContext:\n          appArmorProfile:\n            type: RuntimeDefault\nEOF",
+      "kubectl apply -f /root/api.yaml",
+      "kubectl rollout status deployment api -n payments",
+      "kubectl exec -n payments deploy/api -c api -- touch /tmp/x"
+    ],
+    "explanation": "Kubernetes v1.30 graduated AppArmor support to GA and introduced `securityContext.appArmorProfile`. The old annotations (`container.apparmor.security.beta.kubernetes.io/<container>: localhost/<profile> | runtime/default | unconfined`) are deprecated: the API server warns on every write and they will eventually stop working.\n\nThe field can be set at pod level, where it applies to every container, and overridden per container. Mapping: `localhost/<p>` becomes `type: Localhost` with `localhostProfile: <p>`, `runtime/default` becomes `type: RuntimeDefault`, and `unconfined` becomes `type: Unconfined`.\n\nFor a Deployment, the change goes into `spec.template`. Any template change triggers a rolling update, so the new confinement only applies once the new pods replace the old ones. Check that the rollout finished before you test from inside a pod.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/apparmor/#securing-a-pod",
+      "https://kubernetes.io/docs/reference/labels-annotations-taints/#container-apparmor-security-beta-kubernetes-io"
+    ]
+  },
+  {
+    "id": "lab-065",
+    "number": 65,
+    "title": "Fix Pods Stuck in CreateContainerError",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "apparmor",
+      "troubleshooting",
+      "persistence"
+    ],
+    "summary": "Pods reference an AppArmor profile that is not loaded. Find out why, fix the profile and make it survive reboots.",
+    "scenario": "After a node rebuild, the pods of Deployment `frontend` in namespace `web` no longer start. Someone left the profile they need in `/root/profiles/k8s-frontend`.\n\n1. Find out why the pods do not start.\n2. Install the profile so the node loads it at every boot, fix whatever stops it from loading, and load it in enforce mode.\n3. Both replicas must be running, must keep running after a node reboot, and must not be able to write below `/etc`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: web\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      securityContext:\n        appArmorProfile:\n          type: Localhost\n          localhostProfile: k8s-frontend\n      containers:\n      - name: frontend\n        image: nginx:1.27\n"
+      ],
+      "files": [
+        {
+          "path": "/root/profiles/k8s-frontend",
+          "content": "#include <tunables/global>\n\nprofile k8s-frontend flags=(attach_disconnected) {\n  #include <abstractions/base>\n\n  file,\n  network inet tcp\n  deny /etc/** w,\n  deny /usr/** w,\n}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The profile is installed in /etc/apparmor.d and loaded in enforce mode",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/apparmor.d/k8s-frontend"
+          },
+          {
+            "type": "apparmorLoaded",
+            "profile": "k8s-frontend",
+            "mode": "enforce"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Both frontend replicas are running",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "status.readyReplicas",
+            "namespace": "web",
+            "equals": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n web",
+            "notContains": "CreateContainerError"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The pods are confined",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n web deploy/frontend -- touch /etc/nginx/conf.d/evil.conf",
+            "contains": "Permission denied"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The pods still start after a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; kubectl get pods -n web -l app=frontend",
+            "notContains": "CreateContainerError"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; kubectl get pods -n web -l app=frontend",
+            "contains": "Running"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod -n web <pod>` shows the event from the kubelet.",
+        "cost": 5
+      },
+      {
+        "text": "`apparmor_parser` prints the file and line number of a syntax error. Every rule ends with a comma.",
+        "cost": 15
+      },
+      {
+        "text": "Profiles in /root are not loaded at boot. apparmor.service loads `/etc/apparmor.d/*`.",
+        "cost": 10
+      },
+      {
+        "text": "Once the profile is loaded, the kubelet retries and the containers start without recreating the pods.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n web",
+      "kubectl describe pod -n web -l app=frontend | grep -i apparmor",
+      "apparmor_parser -r /root/profiles/k8s-frontend",
+      "sed -i 's/^  network inet tcp$/  network inet tcp,/' /root/profiles/k8s-frontend",
+      "cp /root/profiles/k8s-frontend /etc/apparmor.d/k8s-frontend",
+      "apparmor_parser -r /etc/apparmor.d/k8s-frontend",
+      "aa-status | grep k8s-frontend",
+      "kubectl get pods -n web"
+    ],
+    "explanation": "`CreateContainerError` with `apparmor profile not found` means the kubelet asked the runtime for a profile the kernel does not know. Kubernetes never distributes profiles. Every node that may run the pod needs the profile loaded, which is why profiles are usually installed by configuration management, a DaemonSet, or the node image.\n\nLoading is in-memory only. The kernel forgets every profile on reboot, and apparmor.service reloads what is under `/etc/apparmor.d`. A profile loaded from `/root` works until the next reboot and then the same outage returns. Install the file under `/etc/apparmor.d`, then load it with `apparmor_parser -r` (or `systemctl reload apparmor`).\n\n`apparmor_parser` validates syntax before loading. Each rule must end with a comma. The parser reports the file, the profile and the line, so read its output instead of guessing. Once the profile exists, the kubelet's retry loop starts the containers. Deleting the pods is not needed.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/apparmor/#setting-up-nodes-with-profiles",
+      "https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/"
+    ]
+  },
+  {
+    "id": "lab-066",
+    "number": 66,
+    "title": "Apply the RuntimeDefault Seccomp Profile",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "seccomp",
+      "deployments",
+      "security-context"
+    ],
+    "summary": "Filter syscalls for a workload with the container runtime's default seccomp profile, and remove an override that disables it.",
+    "scenario": "Deployment `checkout` in namespace `shop` runs without any syscall filtering. A pentest showed that a shell inside the container can create new user namespaces with `unshare`, a common first step of container escapes.\n\n1. Set the `RuntimeDefault` seccomp profile at **pod level** in the Deployment's pod template.\n2. Make sure no container overrides it.\n3. After the rollout, `unshare -r whoami` inside the container must fail.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: checkout\n  template:\n    metadata:\n      labels:\n        app: checkout\n    spec:\n      containers:\n      - name: checkout\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        securityContext:\n          seccompProfile:\n            type: Unconfined\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pod template requests RuntimeDefault at pod level",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "checkout",
+            "query": "spec.template.spec.securityContext.seccompProfile.type",
+            "namespace": "shop",
+            "equals": "RuntimeDefault"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No container overrides the pod-level profile",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "checkout",
+            "query": "spec.template.spec.containers[0].securityContext.seccompProfile",
+            "namespace": "shop",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Namespace creation is blocked inside the container",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "checkout",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n shop deploy/checkout -- unshare -r whoami",
+            "contains": "Operation not permitted"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Try it first: `kubectl exec -n shop deploy/checkout -- unshare -r whoami` prints `root`.",
+        "cost": 5
+      },
+      {
+        "text": "Container settings win over pod settings. Look at `containers[0].securityContext`.",
+        "cost": 15
+      },
+      {
+        "text": "`kubectl edit deployment checkout -n shop` or `kubectl patch` with a JSON patch both work.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl exec -n shop deploy/checkout -- unshare -r whoami",
+      "kubectl get deployment checkout -n shop -o yaml > /root/checkout.yaml",
+      "sed -i '/seccompProfile:/,/type: Unconfined/d' /root/checkout.yaml",
+      "sed -i '/^        securityContext: {}$/d' /root/checkout.yaml",
+      "sed -i 's/^      containers:$/      securityContext:\\n        seccompProfile:\\n          type: RuntimeDefault\\n      containers:/' /root/checkout.yaml",
+      "kubectl apply -f /root/checkout.yaml",
+      "kubectl rollout status deployment checkout -n shop",
+      "kubectl exec -n shop deploy/checkout -- unshare -r whoami"
+    ],
+    "explanation": "Seccomp filters the system calls a process may make. Kubernetes runs containers **Unconfined** by default unless the kubelet's `seccompDefault` is enabled, so every workload should request a profile. `RuntimeDefault` is the container runtime's built-in profile (containerd and CRI-O ship one modelled on Docker's): it allows the roughly 300 syscalls ordinary applications use and blocks dangerous ones such as `unshare`, `mount`, `keyctl`, `bpf`, `ptrace` and kernel module loading.\n\n`seccompProfile` exists at pod level (`spec.securityContext`) and container level, and the container value wins. A forgotten `type: Unconfined` on a container silently cancels the pod-level setting, so after changing the pod level always check the containers too. The Pod Security `restricted` level requires `RuntimeDefault` or `Localhost` and rejects `Unconfined` anywhere in the pod.\n\nSeccomp is fixed when the container starts. Changing the template triggers a rollout, and only the new pods are filtered.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/seccomp/",
+      "https://kubernetes.io/docs/concepts/security/pod-security-standards/"
+    ]
+  },
+  {
+    "id": "lab-067",
+    "number": 67,
+    "title": "Install a Localhost Seccomp Profile",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "seccomp",
+      "troubleshooting",
+      "kubelet"
+    ],
+    "summary": "A pod references a Localhost seccomp profile the kubelet cannot find. Put it where the kubelet looks.",
+    "scenario": "Pod `scanner` in namespace `forensics` is stuck in `CreateContainerError`. It references the Localhost seccomp profile `profiles/strict.json`, which the security team saved as `/root/seccomp/strict.json`.\n\n1. Find out where the kubelet looks for Localhost seccomp profiles and install the profile there, without changing the pod's `localhostProfile`.\n2. The pod must start, and the profile must be in effect: creating a directory inside the container fails, while creating files in `/tmp` works.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: forensics\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: scanner\n  namespace: forensics\nspec:\n  securityContext:\n    seccompProfile:\n      type: Localhost\n      localhostProfile: profiles/strict.json\n  containers:\n  - name: scanner\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ],
+      "files": [
+        {
+          "path": "/root/seccomp/strict.json",
+          "content": "{\n  \"defaultAction\": \"SCMP_ACT_ALLOW\",\n  \"architectures\": [\"SCMP_ARCH_X86_64\"],\n  \"syscalls\": [\n    {\n      \"names\": [\"mkdir\", \"mkdirat\", \"unshare\", \"mount\"],\n      \"action\": \"SCMP_ACT_ERRNO\"\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The profile is installed in the kubelet's seccomp directory",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/var/lib/kubelet/seccomp/profiles/strict.json"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/seccomp/profiles/strict.json",
+            "query": "defaultAction",
+            "equals": "SCMP_ACT_ALLOW"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod scanner is running with its original profile reference",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "scanner",
+            "query": "status.phase",
+            "namespace": "forensics",
+            "equals": "Running"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "scanner",
+            "query": "spec.securityContext.seccompProfile.localhostProfile",
+            "namespace": "forensics",
+            "equals": "profiles/strict.json"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The profile filters syscalls",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n forensics scanner -- mkdir /tmp/loot",
+            "contains": "Operation not permitted"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n forensics scanner -- touch /tmp/report",
+            "notContains": "not permitted"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod scanner -n forensics` shows the full path the kubelet tried to open.",
+        "cost": 10
+      },
+      {
+        "text": "`localhostProfile` is relative to `<kubelet root-dir>/seccomp`, which is `/var/lib/kubelet/seccomp` on kubeadm nodes.",
+        "cost": 15
+      },
+      {
+        "text": "Pod security settings are immutable, but you do not need to change the pod: the kubelet retries once the file exists.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl describe pod scanner -n forensics | tail -3",
+      "ls /var/lib/kubelet/seccomp/profiles",
+      "cp /root/seccomp/strict.json /var/lib/kubelet/seccomp/profiles/strict.json",
+      "kubectl get pod scanner -n forensics",
+      "kubectl exec -n forensics scanner -- mkdir /tmp/loot"
+    ],
+    "explanation": "A `Localhost` seccomp profile is a JSON file on the node. `localhostProfile` is a path **relative to the kubelet's seccomp root**, `<root-dir>/seccomp`, which defaults to `/var/lib/kubelet/seccomp`. `profiles/strict.json` therefore means `/var/lib/kubelet/seccomp/profiles/strict.json`. Absolute paths and files elsewhere on the node are not used.\n\nIf the file is missing, the container cannot be created and the pod sits in `CreateContainerError` with `cannot load seccomp profile`. The kubelet keeps retrying, so the pod starts once the file exists. As with AppArmor, nothing distributes profiles for you: every node that may run the pod needs the file. The Security Profiles Operator can manage that in real clusters.\n\nThe profile format is the OCI/Docker one: a `defaultAction` and a list of `syscalls` entries with `names` and an `action` (`SCMP_ACT_ALLOW`, `SCMP_ACT_ERRNO`, `SCMP_ACT_KILL_PROCESS`, `SCMP_ACT_LOG`...). This profile allows everything except a deny list. That makes it easy to adopt, but weaker than an allow-list.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/seccomp/#create-a-pod-with-a-seccomp-profile-for-syscall-auditing",
+      "https://kubernetes.io/docs/reference/node/seccomp/"
+    ]
+  },
+  {
+    "id": "lab-068",
+    "number": 68,
+    "title": "Write a Seccomp Profile That Blocks chmod",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "seccomp",
+      "profiles",
+      "syscalls"
+    ],
+    "summary": "Author a Localhost seccomp profile that refuses permission changes and kills processes that try to change namespaces.",
+    "scenario": "Uploaded files in the `uploader` workload must never become executable. Write a seccomp profile that enforces it.\n\n1. Create `/var/lib/kubelet/seccomp/profiles/no-chmod.json`:\n   - allow every syscall by default,\n   - make every syscall that changes file permissions fail with an error,\n   - kill the process if it calls `unshare` or `setns`.\n2. Create the pod from `/root/uploader.yaml` with this profile on its container.\n3. Inside the container, `chmod 755 /tmp/upload` must fail with `Operation not permitted`, `unshare -r whoami` must be killed, and ordinary file writes must keep working.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: media\n"
+      ],
+      "files": [
+        {
+          "path": "/root/uploader.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: uploader\n  namespace: media\nspec:\n  containers:\n  - name: uploader\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The profile allows by default",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/seccomp/profiles/no-chmod.json",
+            "query": "defaultAction",
+            "equals": "SCMP_ACT_ALLOW"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod uploader uses the profile on its container",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "uploader",
+            "query": "spec.containers[0].securityContext.seccompProfile.type",
+            "namespace": "media",
+            "equals": "Localhost"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "uploader",
+            "query": "spec.containers[0].securityContext.seccompProfile.localhostProfile",
+            "namespace": "media",
+            "equals": "profiles/no-chmod.json"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "uploader",
+            "query": "status.phase",
+            "namespace": "media",
+            "equals": "Running"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Permission changes fail and file writes still work",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n media uploader -- touch /tmp/upload",
+            "notContains": "not permitted"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n media uploader -- chmod 755 /tmp/upload",
+            "contains": "Operation not permitted"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Namespace changes kill the process",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n media uploader -- unshare -r whoami",
+            "contains": "exit code 159"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Copy the structure of `/var/lib/kubelet/seccomp/profiles/fine-grained.json`.",
+        "cost": 5
+      },
+      {
+        "text": "The `chmod` binary does not call the `chmod` syscall: coreutils uses `fchmodat`. Block the whole family: chmod, fchmod, fchmodat, fchmodat2.",
+        "cost": 15
+      },
+      {
+        "text": "Use `SCMP_ACT_ERRNO` for the error and `SCMP_ACT_KILL_PROCESS` for the kill. A seccomp kill shows up as exit code 159 (128 + SIGSYS).",
+        "cost": 15
+      },
+      {
+        "text": "`localhostProfile` is relative to /var/lib/kubelet/seccomp: `profiles/no-chmod.json`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /var/lib/kubelet/seccomp/profiles/no-chmod.json\n{\n  \"defaultAction\": \"SCMP_ACT_ALLOW\",\n  \"architectures\": [\"SCMP_ARCH_X86_64\", \"SCMP_ARCH_X86\", \"SCMP_ARCH_X32\"],\n  \"syscalls\": [\n    {\n      \"names\": [\"chmod\", \"fchmod\", \"fchmodat\", \"fchmodat2\"],\n      \"action\": \"SCMP_ACT_ERRNO\"\n    },\n    {\n      \"names\": [\"unshare\", \"setns\"],\n      \"action\": \"SCMP_ACT_KILL_PROCESS\"\n    }\n  ]\n}\nEOF",
+      "sed -i 's/^    command: \\[\"sleep\", \"3600\"\\]$/    command: [\"sleep\", \"3600\"]\\n    securityContext:\\n      seccompProfile:\\n        type: Localhost\\n        localhostProfile: profiles\\/no-chmod.json/' /root/uploader.yaml",
+      "kubectl apply -f /root/uploader.yaml",
+      "kubectl exec -n media uploader -- touch /tmp/upload",
+      "kubectl exec -n media uploader -- chmod 755 /tmp/upload",
+      "kubectl exec -n media uploader -- unshare -r whoami"
+    ],
+    "explanation": "A seccomp profile maps syscalls to actions. `SCMP_ACT_ERRNO` makes the call fail (EPERM, \"Operation not permitted\") so the program can handle it. `SCMP_ACT_KILL_PROCESS` terminates the process with SIGSYS, which kubectl reports as exit code 159 (128 + 31). `SCMP_ACT_LOG` allows but logs, which helps when building a profile.\n\nThe lesson of this lab is that **commands are not syscalls**. GNU `chmod` calls `fchmodat`, not `chmod`. Newer kernels add `fchmodat2`, and programs may use `fchmod` on an open descriptor. A profile that blocks only the syscall named like the command protects nothing. When writing deny-lists, cover every variant, or better, write an allow-list (`defaultAction: SCMP_ACT_ERRNO`) generated from what the application really uses (for example with the Security Profiles Operator's recording mode or `strace -f`).\n\nRemember that an allow-list must include `execve` and the syscalls the runtime needs to start the process, otherwise the container fails at start-up.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/seccomp/",
+      "https://man7.org/linux/man-pages/man2/seccomp.2.html"
+    ]
+  },
+  {
+    "id": "lab-069",
+    "number": 69,
+    "title": "Make RuntimeDefault the Node Default",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "seccomp",
+      "kubelet",
+      "defaults"
+    ],
+    "summary": "Enable the kubelet's seccompDefault so pods without a profile are filtered too, and roll existing workloads.",
+    "scenario": "Dozens of teams deploy to this node and few of them set a seccomp profile. Make the container runtime's default seccomp profile the default for every pod on the node.\n\n1. Configure the kubelet so that containers without an explicit seccomp profile run with `RuntimeDefault`.\n2. Restart the kubelet.\n3. Existing containers keep the settings they started with: restart Deployment `legacy` in namespace `apps` so its pod picks up the new default.\n4. `unshare -r whoami` inside the `legacy` container must then fail.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: legacy\n  namespace: apps\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: legacy\n  template:\n    metadata:\n      labels:\n        app: legacy\n    spec:\n      containers:\n      - name: legacy\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The running kubelet has seccompDefault enabled",
+        "checks": [
+          {
+            "type": "kubeletLoaded",
+            "query": "seccompDefault",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/var/lib/kubelet/config.yaml",
+            "query": "seccompDefault",
+            "equals": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Deployment legacy was restarted and is ready",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "legacy",
+            "query": "spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt']",
+            "namespace": "apps",
+            "exists": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "legacy",
+            "query": "status.readyReplicas",
+            "namespace": "apps",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The legacy container is filtered",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n apps deploy/legacy -- unshare -r whoami",
+            "contains": "Operation not permitted"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "The option lives in the KubeletConfiguration file, `/var/lib/kubelet/config.yaml`.",
+        "cost": 10
+      },
+      {
+        "text": "Add `seccompDefault: true` at the top level, then `systemctl restart kubelet`.",
+        "cost": 10
+      },
+      {
+        "text": "Seccomp is applied when a container is created. `kubectl rollout restart deployment legacy -n apps` recreates the pod.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl exec -n apps deploy/legacy -- unshare -r whoami",
+      "echo 'seccompDefault: true' >> /var/lib/kubelet/config.yaml",
+      "systemctl restart kubelet",
+      "systemctl is-active kubelet",
+      "kubectl exec -n apps deploy/legacy -- unshare -r whoami",
+      "kubectl rollout restart deployment legacy -n apps",
+      "kubectl exec -n apps deploy/legacy -- unshare -r whoami"
+    ],
+    "explanation": "`seccompDefault: true` in the KubeletConfiguration (GA since v1.27) makes the kubelet use `RuntimeDefault` for every container whose pod and container leave `seccompProfile` unset. Workloads that explicitly ask for `Unconfined` are still allowed to, so pair it with Pod Security `restricted`, or an admission policy, to forbid that.\n\nIt is a per-node setting, applied when containers are **created**. Containers already running when you restart the kubelet keep running unconfined until they are recreated, which is why you restart the workload afterwards. On a real cluster, roll it out node by node and watch for applications that need a syscall the default profile blocks.\n\nThe kubelet reads its config file only at start-up. A typo in `config.yaml` stops the kubelet, so check `systemctl status kubelet` (or `journalctl -u kubelet`) right after the restart.",
+    "references": [
+      "https://kubernetes.io/docs/tutorials/security/seccomp/#enable-the-use-of-runtimedefault-as-the-default-seccomp-profile-for-all-workloads",
+      "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
+    ]
+  },
+  {
+    "id": "lab-070",
+    "number": 70,
+    "title": "Harden Kernel Parameters Persistently",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "sysctl",
+      "kernel",
+      "persistence"
+    ],
+    "summary": "Set hardening sysctls now and at every boot, and find the file that would undo them.",
+    "scenario": "A CIS scan of node `controlplane` flagged several kernel parameters. Apply these values **immediately and persistently** in a new file `/etc/sysctl.d/90-cks-hardening.conf`:\n\n| Parameter | Value |\n|---|---|\n| kernel.kptr_restrict | 2 |\n| kernel.dmesg_restrict | 1 |\n| net.ipv4.conf.all.accept_redirects | 0 |\n| net.ipv4.conf.default.accept_redirects | 0 |\n| net.ipv4.conf.all.send_redirects | 0 |\n| net.ipv4.conf.all.log_martians | 1 |\n\nThe values must still hold after a reboot. Kubernetes networking needs IP forwarding, so `net.ipv4.ip_forward` must stay `1`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/sysctl.d/99-legacy-router.conf",
+          "content": "# Router tuning from when this machine was a VPN gateway.\nnet.ipv4.conf.all.accept_redirects = 1\nnet.ipv4.conf.default.accept_redirects = 1\nnet.ipv4.conf.all.send_redirects = 1\nkernel.dmesg_restrict = 0\nnet.ipv4.ip_forward = 1\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The hardening file exists",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/sysctl.d/90-cks-hardening.conf"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/sysctl.d/90-cks-hardening.conf",
+            "pattern": "^\\s*kernel[.]kptr_restrict\\s*=\\s*2\\s*$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/sysctl.d/90-cks-hardening.conf",
+            "pattern": "^\\s*kernel[.]dmesg_restrict\\s*=\\s*1\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The running kernel uses the new values",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n kernel.kptr_restrict",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n kernel.dmesg_restrict",
+            "matches": "^1\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.conf.all.accept_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.conf.default.accept_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.conf.all.send_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.conf.all.log_martians",
+            "matches": "^1\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The values survive a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n kernel.kptr_restrict",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n kernel.dmesg_restrict",
+            "matches": "^1\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.conf.all.accept_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.conf.default.accept_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.conf.all.send_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.conf.all.log_martians",
+            "matches": "^1\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "IP forwarding stays enabled",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.ip_forward",
+            "matches": "^1\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.ip_forward",
+            "matches": "^1\\s*$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`sysctl -w key=value` changes the running kernel only. Files in /etc/sysctl.d are applied at boot.",
+        "cost": 5
+      },
+      {
+        "text": "`sysctl --system` applies every file in the same order as boot and prints each file it reads.",
+        "cost": 10
+      },
+      {
+        "text": "Files are applied in lexical order and the last value wins. Look for a file sorting after `90-cks-hardening.conf`.",
+        "cost": 15
+      },
+      {
+        "text": "Remove the conflicting lines from `99-legacy-router.conf`, but keep `net.ipv4.ip_forward = 1` somewhere (k8s.conf already sets it).",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /etc/sysctl.d/90-cks-hardening.conf\nkernel.kptr_restrict = 2\nkernel.dmesg_restrict = 1\nnet.ipv4.conf.all.accept_redirects = 0\nnet.ipv4.conf.default.accept_redirects = 0\nnet.ipv4.conf.all.send_redirects = 0\nnet.ipv4.conf.all.log_martians = 1\nEOF",
+      "sysctl --system",
+      "sysctl kernel.dmesg_restrict net.ipv4.conf.all.accept_redirects",
+      "grep -r accept_redirects /etc/sysctl.d/ /etc/sysctl.conf",
+      "sed -i '/redirects/d; /dmesg_restrict/d' /etc/sysctl.d/99-legacy-router.conf",
+      "sysctl --system",
+      "sysctl net.ipv4.ip_forward kernel.kptr_restrict kernel.dmesg_restrict"
+    ],
+    "explanation": "`sysctl -w` changes the running kernel and is lost at reboot. Persistent settings go into `/etc/sysctl.d/*.conf` (or `/etc/sysctl.conf`), which systemd-sysctl applies at boot. `sysctl --system` applies the same files on demand.\n\nOrder matters. Files from `/etc/sysctl.d`, `/run/sysctl.d` and `/usr/lib/sysctl.d` are merged and applied in **lexical order of their file names**, and `/etc/sysctl.conf` last. When two files set the same key, the later one wins. That is why a `99-` file from years ago silently reverted the hardening on every boot, and `sysctl --system`, which prints each file as it applies it, is the quickest way to spot it.\n\nWhat the values do: `kptr_restrict=2` hides kernel addresses even from root, which makes kernel exploits harder. `dmesg_restrict=1` limits the kernel log to privileged users. Refusing ICMP redirects stops attackers from rewriting routes. Not sending them is correct for anything that is not a router, and `log_martians` logs impossible source addresses. `ip_forward` is the exception CIS benchmarks make for Kubernetes nodes: pod networking routes packets, so it must stay on.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/",
+      "https://man7.org/linux/man-pages/man5/sysctl.d.5.html"
+    ]
+  },
+  {
+    "id": "lab-071",
+    "number": 71,
+    "title": "Allow a Single Unsafe Sysctl",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "sysctl",
+      "kubelet",
+      "pods"
+    ],
+    "summary": "A pod needs a namespaced but unsafe sysctl. Allow exactly that one on the kubelet and nothing more.",
+    "scenario": "Pod `queue` in namespace `messaging` needs a larger listen backlog (`net.core.somaxconn=8192`) and was rejected with `SysctlForbidden`. Its manifest is `/root/queue.yaml`.\n\n1. Allow the kubelet to accept **only** `net.core.somaxconn` as an unsafe sysctl. Do not allow whole groups such as `net.*` or `net.core.*`.\n2. Restart the kubelet and make sure it is healthy.\n3. Recreate the pod so it starts with the sysctl applied.\n4. A pod asking for any other unsafe sysctl must still be rejected.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: messaging\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: queue\n  namespace: messaging\nspec:\n  securityContext:\n    sysctls:\n    - name: net.core.somaxconn\n      value: \"8192\"\n  containers:\n  - name: queue\n    image: redis:7.4\n"
+      ],
+      "files": [
+        {
+          "path": "/root/queue.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: queue\n  namespace: messaging\nspec:\n  securityContext:\n    sysctls:\n    - name: net.core.somaxconn\n      value: \"8192\"\n  containers:\n  - name: queue\n    image: redis:7.4\n"
+        },
+        {
+          "path": "/root/probe.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: probe\n  namespace: messaging\nspec:\n  securityContext:\n    sysctls:\n    - name: net.core.rmem_max\n      value: \"4194304\"\n  containers:\n  - name: probe\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The running kubelet allows exactly net.core.somaxconn",
+        "checks": [
+          {
+            "type": "kubeletLoaded",
+            "query": "allowedUnsafeSysctls",
+            "equals": [
+              "net.core.somaxconn"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod queue runs with the sysctl applied",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "queue",
+            "query": "status.phase",
+            "namespace": "messaging",
+            "equals": "Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n messaging queue -- sysctl -n net.core.somaxconn",
+            "matches": "^8192\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other unsafe sysctls are still rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -f /root/probe.yaml >/dev/null; kubectl get pod probe -n messaging",
+            "contains": "SysctlForbidden"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod queue -n messaging` and `kubectl get pod queue -n messaging -o jsonpath='{.status.reason}'` explain the rejection.",
+        "cost": 5
+      },
+      {
+        "text": "The kubelet setting is `allowedUnsafeSysctls`, a list in `/var/lib/kubelet/config.yaml`.",
+        "cost": 10
+      },
+      {
+        "text": "A rejected pod stays Failed forever. Delete and recreate it after restarting the kubelet: `kubectl replace --force -f /root/queue.yaml`.",
+        "cost": 15
+      }
+    ],
+    "solution": [
+      "kubectl get pod queue -n messaging",
+      "kubectl describe pod queue -n messaging | tail -2",
+      "printf 'allowedUnsafeSysctls:\\n- net.core.somaxconn\\n' >> /var/lib/kubelet/config.yaml",
+      "systemctl restart kubelet",
+      "systemctl is-active kubelet",
+      "kubectl replace --force -f /root/queue.yaml",
+      "kubectl exec -n messaging queue -- sysctl net.core.somaxconn"
+    ],
+    "explanation": "Pods may set kernel parameters through `spec.securityContext.sysctls`, but only **namespaced** sysctls (those isolated per network, IPC or UTS namespace) can be set per pod. Kubernetes splits them into **safe** sysctls, allowed everywhere because they cannot affect other pods (for example `net.ipv4.ip_local_port_range`, `net.ipv4.tcp_syncookies`, `net.ipv4.ping_group_range`, `net.ipv4.ip_unprivileged_port_start`), and **unsafe** ones, which the kubelet rejects unless `allowedUnsafeSysctls` lists them. `net.core.somaxconn` is namespaced but unsafe.\n\nThe kubelet enforces this at admission time on the node: the pod object is accepted by the API server, then the kubelet marks it `Failed` with reason `SysctlForbidden` and never retries. After changing the kubelet configuration you must recreate the pod.\n\nKeep the allow-list narrow. Patterns like `net.core.*` are accepted but allow far more than needed. Node-wide sysctls such as `kernel.*` or `vm.*` can never be set from a pod; tune those on the host instead. In a cluster with several node types, combine the kubelet setting with taints or node affinity so the workload lands only on nodes that allow it.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/",
+      "https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/"
+    ]
+  },
+  {
+    "id": "lab-072",
+    "number": 72,
+    "title": "Shut Down Unneeded Network Services",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "host-hardening",
+      "systemd",
+      "footprint",
+      "persistence"
+    ],
+    "summary": "Stop, disable and mask services that have no place on a Kubernetes node, including their socket units.",
+    "scenario": "`ss -tlnp` on `controlplane` shows network services left over from the base image: the RPC portmapper, a print server and mDNS. None of them is needed on a Kubernetes node.\n\n1. Stop and permanently disable `rpcbind`, `cups` and `avahi-daemon` so they cannot be started again, not even by socket activation.\n2. Ports 111, 631 and 5353 must be closed now **and after a reboot**.\n3. Do not touch `ssh`, `kubelet` or `containerd`.\n\nDo not remove the packages in this task.",
+    "setup": {
+      "packages": {
+        "rpcbind": "1.2.6-2build1",
+        "cups": "2.4.1op1-1ubuntu4.10",
+        "avahi-daemon": "0.8-5ubuntu5.2"
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The services are stopped and masked",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled rpcbind",
+            "contains": "masked"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled cups",
+            "contains": "masked"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled avahi-daemon",
+            "contains": "masked"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active rpcbind",
+            "matches": "^inactive"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active cups",
+            "matches": "^inactive"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active avahi-daemon",
+            "matches": "^inactive"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Their socket units cannot reopen the ports",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active rpcbind.socket",
+            "matches": "^inactive"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active cups.socket",
+            "matches": "^inactive"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active avahi-daemon.socket",
+            "matches": "^inactive"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled rpcbind.socket",
+            "matches": "disabled|masked"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled cups.socket",
+            "matches": "disabled|masked"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled avahi-daemon.socket",
+            "matches": "disabled|masked"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The ports are closed now and after a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":111 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":631 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":5353 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; ss -tlnp",
+            "notContains": ":111 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; ss -tlnp",
+            "notContains": ":631 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; ss -tlnp",
+            "notContains": ":5353 "
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Node services still run after a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; systemctl is-active ssh kubelet containerd",
+            "equals": "active\nactive\nactive\n"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`ss -tlnp` names the process behind each port. `systemctl list-units --type=socket` shows socket units.",
+        "cost": 5
+      },
+      {
+        "text": "`systemctl stop` warns when a socket unit can still start the service again. Those sockets are what reopen the port.",
+        "cost": 15
+      },
+      {
+        "text": "`systemctl disable --now` stops and disables in one go, and `systemctl mask` links the unit to /dev/null so nothing can start it. Do both for the `.service` and the `.socket`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "ss -tlnp",
+      "systemctl list-units --type=socket",
+      "systemctl disable --now rpcbind.socket rpcbind cups.socket cups avahi-daemon.socket avahi-daemon",
+      "systemctl mask rpcbind.socket rpcbind cups.socket cups avahi-daemon.socket avahi-daemon",
+      "ss -tlnp"
+    ],
+    "explanation": "Every listening service is attack surface, and CIS benchmarks list rpcbind, CUPS and Avahi among the services to remove or disable on servers.\n\n`systemctl stop` only affects the running process. `disable` removes the boot-time symlinks, and `mask` links the unit to `/dev/null` so that neither an administrator, a dependency, nor a package script can start it. **Socket activation** is the trap: units like `rpcbind.socket` make systemd itself listen on the port and start the service on the first connection. Stopping `rpcbind.service` while `rpcbind.socket` is active leaves port 111 open (owned by `systemd`, pid 1), and the next client starts the daemon again. Always handle the `.socket` together with the `.service`.\n\nVerify the result the way an auditor would: `ss -tlnp` now and after a reboot, and `systemctl is-enabled` for each unit. Removing the package (next lab) is even better when nothing depends on it.",
+    "references": [
+      "https://www.freedesktop.org/software/systemd/man/latest/systemctl.html",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/"
+    ]
+  },
+  {
+    "id": "lab-073",
+    "number": 73,
+    "title": "Purge Insecure Packages",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "host-hardening",
+      "apt",
+      "footprint"
+    ],
+    "summary": "Reduce the node's footprint by purging cleartext and reconnaissance tools together with their configuration.",
+    "scenario": "The node image ships packages that have no business on a Kubernetes control plane: a telnet server, an FTP server and the `nmap` scanner.\n\n1. Remove the packages `telnetd`, `vsftpd` and `nmap` **including their configuration files**.\n2. Ports 21 and 23 must be closed afterwards.\n3. `openssh-server` must stay installed and running.",
+    "setup": {
+      "packages": {
+        "telnetd": "0.17+2.2-2ubuntu1",
+        "vsftpd": "3.0.5-0ubuntu1.1",
+        "nmap": "7.91+dfsg1+really7.80+dfsg1-2ubuntu0.1"
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The packages are gone without leftovers",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l",
+            "notContains": " telnetd "
+          },
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l",
+            "notContains": " vsftpd "
+          },
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l",
+            "notContains": " nmap "
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/vsftpd.conf",
+            "negate": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/inetd.conf",
+            "negate": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/usr/bin/nmap",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "FTP and telnet ports are closed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":21 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":23 "
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "SSH is untouched",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "dpkg -l openssh-server",
+            "matches": "^ii\\s+openssh-server"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active ssh",
+            "matches": "^active"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`dpkg -l | grep -E 'telnet|ftp|nmap'` lists what is installed. `ss -tlnp` shows which service owns ports 21 and 23.",
+        "cost": 5
+      },
+      {
+        "text": "`apt-get remove` keeps configuration files (dpkg shows the package as `rc`). `apt-get purge` deletes them too.",
+        "cost": 10
+      },
+      {
+        "text": "Already removed a package? `apt-get purge <pkg>` still cleans up the leftover configuration.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "dpkg -l | grep -E 'telnet|ftp|nmap'",
+      "ss -tlnp",
+      "apt-get purge -y telnetd vsftpd nmap",
+      "dpkg -l | grep -E 'telnet|ftp|nmap'",
+      "ss -tlnp"
+    ],
+    "explanation": "Minimising the host footprint is a CKS domain of its own. Every installed package is code that can contain vulnerabilities, and some packages are dangerous in themselves: telnet and FTP send credentials in clear text, and a scanner like nmap is a gift to an attacker who lands on the node.\n\n`apt-get remove` deletes the program but leaves its configuration files, so `dpkg -l` still lists the package with state `rc` (removed, config files remain). `apt-get purge` (or `remove --purge`) also deletes the configuration, which matters when that configuration contains credentials or would re-enable a service if the package came back. Removing a package that owns a service also stops the service and closes its port.\n\nBefore purging, check reverse dependencies with `apt-cache rdepends --installed <pkg>` so you do not take essential packages with it, and keep anything Kubernetes needs (`kubelet`, `containerd`, `openssh-server` for administration).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/security-checklist/",
+      "https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html"
+    ]
+  },
+  {
+    "id": "lab-074",
+    "number": 74,
+    "title": "Remove Unexpected setuid and setgid Bits",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "host-hardening",
+      "file-permissions",
+      "privilege-escalation"
+    ],
+    "summary": "Hunt down binaries that grant root through setuid or setgid bits and strip them, keeping the ones the system needs.",
+    "scenario": "An attacker who got a shell as an unprivileged user left ways back to root: extra setuid/setgid bits on common binaries and a backdoor binary.\n\nThe list of setuid/setgid binaries that belong to the system is in `/root/suid-allowlist.txt`.\n\n1. Find every file with the setuid or setgid bit.\n2. For files not on the allow-list that are part of the OS, remove the special bits and leave them at mode `755`.\n3. Delete the backdoor binary in `/usr/local/bin` (it belongs to no package).\n4. Do not change the binaries on the allow-list.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/suid-allowlist.txt",
+          "content": "/usr/bin/passwd\n/usr/bin/sudo\n/usr/bin/su\n/usr/bin/mount\n/usr/bin/umount\n/usr/bin/chsh\n/usr/bin/chfn\n/usr/bin/gpasswd\n/usr/bin/newgrp\n/usr/bin/fusermount3\n/usr/lib/openssh/ssh-keysign\n/usr/lib/dbus-1.0/dbus-daemon-launch-helper\n/usr/bin/chage\n/usr/bin/expiry\n/usr/bin/crontab\n/usr/bin/ssh-agent\n"
+        },
+        {
+          "path": "/usr/local/bin/sysupdate",
+          "content": "ELF\u0002\u0001\u0001 sysupdate (reverse shell) build:3f9a1c\n",
+          "mode": "4755"
+        }
+      ],
+      "chmod": [
+        {
+          "path": "/usr/bin/find",
+          "mode": "4755"
+        },
+        {
+          "path": "/usr/bin/vim.basic",
+          "mode": "4755"
+        },
+        {
+          "path": "/usr/bin/python3.10",
+          "mode": "6755"
+        },
+        {
+          "path": "/usr/bin/tar",
+          "mode": "2755"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "No unexpected setuid/setgid bits remain",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "find / -perm /6000 -type f",
+            "notContains": "/usr/bin/find"
+          },
+          {
+            "type": "commandOutput",
+            "command": "find / -perm /6000 -type f",
+            "notContains": "/usr/bin/vim.basic"
+          },
+          {
+            "type": "commandOutput",
+            "command": "find / -perm /6000 -type f",
+            "notContains": "/usr/bin/python3.10"
+          },
+          {
+            "type": "commandOutput",
+            "command": "find / -perm /6000 -type f",
+            "notContains": "/usr/bin/tar"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/find",
+            "mode": "755"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/vim.basic",
+            "mode": "755"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/python3.10",
+            "mode": "755"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/tar",
+            "mode": "755"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The backdoor is deleted",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/usr/local/bin/sysupdate",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The system's own setuid binaries are untouched",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/passwd",
+            "mode": "4755"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/sudo",
+            "mode": "4755"
+          },
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/crontab",
+            "mode": "2755"
+          },
+          {
+            "type": "commandOutput",
+            "command": "find / -perm -4000 -type f",
+            "contains": "/usr/lib/openssh/ssh-keysign"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`find / -perm -4000 -type f` lists setuid files, `-perm -2000` setgid ones, and `-perm /6000` either.",
+        "cost": 5
+      },
+      {
+        "text": "Compare with the allow-list: `find / -perm /6000 -type f | sort | comm -23 - <(sort /root/suid-allowlist.txt)` or simply grep each result.",
+        "cost": 10
+      },
+      {
+        "text": "`chmod u-s,g-s <file>` or `chmod 755 <file>` clears the bits. `dpkg -S <file>` tells you whether a package owns a file.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "find / -perm /6000 -type f",
+      "find / -perm /6000 -type f | grep -vxFf /root/suid-allowlist.txt",
+      "dpkg -S /usr/local/bin/sysupdate",
+      "rm -f /usr/local/bin/sysupdate",
+      "chmod 755 /usr/bin/find /usr/bin/vim.basic /usr/bin/python3.10 /usr/bin/tar",
+      "find / -perm /6000 -type f | grep -vxFf /root/suid-allowlist.txt",
+      "ls -l /usr/bin/passwd /usr/bin/find"
+    ],
+    "explanation": "A setuid binary runs with the privileges of its owner, so a setuid-root copy of `find`, `vim`, `python` or `tar` is an instant root shell (`find . -exec /bin/sh -p \\;`, `python3 -c 'import os; os.setuid(0); os.system(\"sh\")'`). Sites like GTFOBins catalogue hundreds of such binaries. Setgid works the same way for the group.\n\n`find / -perm -4000` matches files with **at least** the setuid bit, `-perm -2000` setgid, and `-perm /6000` either of them. Compare the result with a known-good list: the distribution's own setuid programs (`passwd`, `sudo`, `su`, `mount`...) are expected and must keep their bits, or users can no longer change passwords or use sudo. In `ls -l` a setuid bit shows as `s` in the owner execute position (`-rwsr-xr-x`), setgid as `s` in the group position.\n\nFiles that no package owns (`dpkg -S` finds nothing) in places like `/usr/local/bin` or `/tmp` deserve particular suspicion. On a real incident you would also preserve them for forensics before deleting them, and mount `/tmp` and other writable filesystems with `nosuid`.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/security-checklist/",
+      "https://gtfobins.github.io/"
+    ]
+  },
+  {
+    "id": "lab-075",
+    "number": 75,
+    "title": "Block Uncommon Kernel Modules",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "kernel-modules",
+      "host-hardening",
+      "persistence"
+    ],
+    "summary": "Unload rarely used network protocol modules and stop them from ever loading again.",
+    "scenario": "Vulnerabilities in rarely used protocol modules (DCCP, SCTP, RDS, TIPC) have repeatedly given local users root. None of them is needed on this node, yet `dccp` and `sctp` are loaded right now.\n\n1. Unload `dccp` and `sctp`.\n2. Make sure `dccp`, `sctp`, `rds` and `tipc` can never be loaded again, not even with an explicit `modprobe`. Put the configuration in `/etc/modprobe.d/cks-blacklist.conf`.\n3. They must stay unloaded after a reboot.",
+    "setup": {
+      "modules": [
+        "dccp",
+        "sctp"
+      ],
+      "files": [
+        {
+          "path": "/etc/modules-load.d/telephony.conf",
+          "content": "# SIP trunk test from 2024\nsctp\ndccp\n"
+        },
+        {
+          "path": "/etc/modprobe.d/disable-dccp",
+          "content": "install dccp /bin/false\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "dccp and sctp are unloaded",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "lsmod",
+            "notContains": "dccp"
+          },
+          {
+            "type": "commandOutput",
+            "command": "lsmod",
+            "notContains": "sctp"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "All four modules are blocked from loading",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/modprobe.d/cks-blacklist.conf"
+          },
+          {
+            "type": "commandOutput",
+            "command": "modprobe -n -v dccp",
+            "matches": "install (/usr)?/bin/(false|true)"
+          },
+          {
+            "type": "commandOutput",
+            "command": "modprobe -n -v sctp",
+            "matches": "install (/usr)?/bin/(false|true)"
+          },
+          {
+            "type": "commandOutput",
+            "command": "modprobe -n -v rds",
+            "matches": "install (/usr)?/bin/(false|true)"
+          },
+          {
+            "type": "commandOutput",
+            "command": "modprobe -n -v tipc",
+            "matches": "install (/usr)?/bin/(false|true)"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "An explicit modprobe fails",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "modprobe sctp 2>/dev/null; lsmod",
+            "notContains": "sctp"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "They stay unloaded after a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; lsmod",
+            "notContains": "dccp"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; lsmod",
+            "notContains": "sctp"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`lsmod` lists loaded modules. `modprobe -r` (or `rmmod`) unloads one that nothing uses.",
+        "cost": 5
+      },
+      {
+        "text": "`blacklist X` only stops automatic loading by alias. `install X /bin/false` makes every modprobe of X run /bin/false instead.",
+        "cost": 15
+      },
+      {
+        "text": "modprobe only reads files in /etc/modprobe.d that end in `.conf`. Check what `modprobe -n -v dccp` would do before trusting a file.",
+        "cost": 10
+      },
+      {
+        "text": "Look in /etc/modules-load.d for something that loads them at boot.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "lsmod | grep -E 'dccp|sctp'",
+      "ls /etc/modprobe.d /etc/modules-load.d",
+      "modprobe -n -v dccp",
+      "cat <<'EOF' > /etc/modprobe.d/cks-blacklist.conf\n# Uncommon network protocols: not needed on Kubernetes nodes (CIS 3.4).\ninstall dccp /bin/false\ninstall sctp /bin/false\ninstall rds /bin/false\ninstall tipc /bin/false\nblacklist dccp\nblacklist sctp\nblacklist rds\nblacklist tipc\nEOF",
+      "rm /etc/modprobe.d/disable-dccp",
+      "modprobe -r dccp sctp",
+      "rm /etc/modules-load.d/telephony.conf",
+      "modprobe -n -v sctp",
+      "modprobe sctp",
+      "lsmod | grep -E 'dccp|sctp'"
+    ],
+    "explanation": "The kernel loads modules on demand: a single `socket(AF_INET, SOCK_DCCP, ...)` call from an unprivileged process makes it load `dccp`, along with whatever bugs it contains. CIS benchmarks therefore disable DCCP, SCTP, RDS and TIPC, as well as unused filesystems like `cramfs`, `hfs` and `udf`.\n\n`blacklist <module>` in `/etc/modprobe.d/*.conf` only prevents loading through aliases (hardware detection, protocol auto-loading). An explicit `modprobe <module>` still works. `install <module> /bin/false` replaces the load with a command that fails, so every load through modprobe is refused; CIS checks it with `modprobe -n -v <module>`, which must print `install /bin/false` (or `/bin/true`). `insmod` with a path bypasses modprobe entirely, but it needs root.\n\nTwo traps: modprobe ignores files in `/etc/modprobe.d` that do not end in `.conf`, so the old `disable-dccp` file never did anything, and `/etc/modules-load.d/*.conf` lists modules to load at every boot. Unloading with `modprobe -r` only fixes the running kernel; the configuration is what survives the reboot.",
+    "references": [
+      "https://man7.org/linux/man-pages/man5/modprobe.d.5.html",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/"
+    ]
+  },
+  {
+    "id": "lab-076",
+    "number": 76,
+    "title": "Clean Up Local User Accounts",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "host-hardening",
+      "users",
+      "least-privilege"
+    ],
+    "summary": "Remove a stale account, disable a contractor's and take sudo away from a service account.",
+    "scenario": "An access review of node `controlplane` found these problems:\n\n- `jenkins` belongs to a CI server decommissioned last year. Delete the account and its home directory.\n- `contractor` finished their engagement, but the account must be kept for audit. Lock its password, set its shell to `/usr/sbin/nologin` and expire the account.\n- `deploy` is a service account that was added to the `sudo` group \"temporarily\". Remove it from `sudo` without touching its other group memberships.\n\n`candidate` must keep its sudo access.",
+    "setup": {
+      "files": [
+        {
+          "path": "/home/jenkins/.bash_history",
+          "content": "ls\nsudo -i\n",
+          "owner": "jenkins:jenkins",
+          "mode": "600"
+        },
+        {
+          "path": "/home/contractor/.bash_history",
+          "content": "ls\nsudo -i\n",
+          "owner": "contractor:contractor",
+          "mode": "600"
+        },
+        {
+          "path": "/home/deploy/.bash_history",
+          "content": "ls\nsudo -i\n",
+          "owner": "deploy:deploy",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/passwd",
+          "content": "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nsync:x:4:65534:sync:/bin:/bin/sync\nman:x:6:12:man:/var/cache/man:/usr/sbin/nologin\nlp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin\nmail:x:8:8:mail:/var/mail:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nbackup:x:34:34:backup:/var/backups:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\nsystemd-network:x:101:102:systemd Network Management,,,:/run/systemd:/usr/sbin/nologin\nsystemd-resolve:x:102:103:systemd Resolver,,,:/run/systemd:/usr/sbin/nologin\nmessagebus:x:103:104::/nonexistent:/usr/sbin/nologin\nsystemd-timesync:x:104:105:systemd Time Synchronization,,,:/run/systemd:/usr/sbin/nologin\nsyslog:x:105:111::/home/syslog:/usr/sbin/nologin\nsshd:x:106:65534::/run/sshd:/usr/sbin/nologin\ntcpdump:x:107:113::/nonexistent:/usr/sbin/nologin\netcd:x:998:998:etcd user:/var/lib/etcd:/usr/sbin/nologin\ncandidate:x:1000:1000::/home/candidate:/bin/bash\njenkins:x:1001:1001::/home/jenkins:/bin/bash\ncontractor:x:1002:1002::/home/contractor:/bin/bash\ndeploy:x:1003:1003::/home/deploy:/bin/bash\n"
+        },
+        {
+          "path": "/etc/shadow",
+          "content": "root:*:19737:0:99999:7:::\ndaemon:*:19737:0:99999:7:::\nbin:*:19737:0:99999:7:::\nsys:*:19737:0:99999:7:::\nsync:*:19737:0:99999:7:::\nman:*:19737:0:99999:7:::\nlp:*:19737:0:99999:7:::\nmail:*:19737:0:99999:7:::\nwww-data:*:19737:0:99999:7:::\nbackup:*:19737:0:99999:7:::\nnobody:*:19737:0:99999:7:::\n_apt:*:19737:0:99999:7:::\nsystemd-network:*:19737:0:99999:7:::\nsystemd-resolve:*:19737:0:99999:7:::\nmessagebus:*:19737:0:99999:7:::\nsystemd-timesync:*:19737:0:99999:7:::\nsyslog:*:19737:0:99999:7:::\nsshd:*:19737:0:99999:7:::\ntcpdump:*:19737:0:99999:7:::\netcd:*:19737:0:99999:7:::\ncandidate:$y$j9T$Fq0a9cQ2mZ1vX8bN3kL7e.$3XlqUZsd0vY8n4TQ9bM1hGJkPj7cR2xWvA5yE6oN0iB:19737:0:99999:7:::\njenkins:$y$j9T$a1001$hashedpassword1001:19500:0:99999:7:::\ncontractor:$y$j9T$a1002$hashedpassword1002:19500:0:99999:7:::\ndeploy:$y$j9T$a1003$hashedpassword1003:19500:0:99999:7:::\n",
+          "mode": "640",
+          "owner": "root:shadow"
+        },
+        {
+          "path": "/etc/group",
+          "content": "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:syslog\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\nman:x:12:\nsudo:x:27:candidate,deploy,contractor\nwww-data:x:33:\nbackup:x:34:\nshadow:x:42:\nusers:x:100:\nsystemd-network:x:102:\nsystemd-resolve:x:103:\nmessagebus:x:104:\nsystemd-timesync:x:105:\nsyslog:x:111:\ntcpdump:x:113:\netcd:x:998:\ncandidate:x:1000:\nnogroup:x:65534:\njenkins:x:1001:\ncontractor:x:1002:\ndeploy:x:1003:\ndocker:x:999:deploy\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "jenkins is gone with its home directory",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "getent passwd jenkins",
+            "equals": ""
+          },
+          {
+            "type": "fileExists",
+            "path": "/home/jenkins",
+            "negate": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "getent group jenkins",
+            "equals": ""
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "contractor is locked, expired and has no login shell",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "passwd -S contractor",
+            "matches": "^contractor L "
+          },
+          {
+            "type": "commandOutput",
+            "command": "getent passwd contractor",
+            "contains": ":/usr/sbin/nologin"
+          },
+          {
+            "type": "commandOutput",
+            "command": "chage -l contractor",
+            "matches": "Account expires\\s+:\\s+(?!never)\\S"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "deploy lost sudo but nothing else",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "id deploy",
+            "notContains": "(sudo)"
+          },
+          {
+            "type": "commandOutput",
+            "command": "id deploy",
+            "contains": "(docker)"
+          },
+          {
+            "type": "commandOutput",
+            "command": "id deploy",
+            "contains": "uid=1003(deploy)"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "candidate keeps sudo",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "id candidate",
+            "contains": "27(sudo)"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`getent group sudo` lists who can use sudo. `lastlog` and `/home` hint at stale accounts.",
+        "cost": 5
+      },
+      {
+        "text": "`userdel -r jenkins` deletes the user, its home and its mail spool.",
+        "cost": 5
+      },
+      {
+        "text": "`usermod -L -s /usr/sbin/nologin -e 1 contractor` locks the password, removes the shell and expires the account (day 1 is in 1970).",
+        "cost": 15
+      },
+      {
+        "text": "`gpasswd -d deploy sudo` removes one membership. Careful with `usermod -G`: without `-a` it replaces all supplementary groups.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "getent group sudo",
+      "userdel -r jenkins",
+      "usermod -L -s /usr/sbin/nologin -e 1 contractor",
+      "gpasswd -d contractor sudo",
+      "gpasswd -d deploy sudo",
+      "id deploy",
+      "passwd -S contractor",
+      "chage -l contractor"
+    ],
+    "explanation": "Accounts that nobody owns are prime targets: their passwords are never rotated and nobody notices when they log in. Delete accounts that are no longer needed (`userdel -r` also removes the home directory and mail spool). When an account must stay for audit or file ownership, disable it in depth:\n\n- `usermod -L` (or `passwd -l`) prefixes the password hash with `!` so password logins fail. SSH keys still work, so it is not enough on its own.\n- A shell of `/usr/sbin/nologin` refuses interactive logins.\n- `usermod -e 1` (or `chage -E 0`) expires the account, which blocks every authentication path through PAM, keys included.\n\nMembership in `sudo` (Debian/Ubuntu) or `wheel` (RHEL) grants root through the default sudoers file. `gpasswd -d user group` removes exactly one membership. `usermod -G group1,group2` **replaces** the list, a classic way to strip a user of groups by accident; `usermod -aG` appends. Verify with `id <user>` and `getent group sudo`.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/security-checklist/",
+      "https://manpages.ubuntu.com/manpages/jammy/man8/usermod.8.html"
+    ]
+  },
+  {
+    "id": "lab-077",
+    "number": 77,
+    "title": "Restrict sudo to What Each Team Needs",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "sudo",
+      "least-privilege",
+      "host-hardening"
+    ],
+    "summary": "Replace a blanket NOPASSWD rule with specific commands and fix a sudoers file that sudo silently ignores.",
+    "scenario": "sudo on this node is configured through files in `/etc/sudoers.d/`:\n\n- `ops` gives the `ops` group passwordless root for everything.\n- `backup.conf` was supposed to let `svc-backup` run `/usr/local/bin/etcd-backup` without a password, but the backup job keeps failing.\n\nFix it:\n\n1. Members of `ops` may only run `/usr/bin/systemctl restart kubelet` and `/usr/bin/journalctl`, both as root and **with** their password.\n2. `svc-backup` may run `/usr/local/bin/etcd-backup` as root without a password, and nothing else.\n3. Every sudoers file must have the permissions sudo expects, and `visudo -c` must report no problems.",
+    "setup": {
+      "files": [
+        {
+          "path": "/home/alice/.bash_history",
+          "content": "ls\nsudo -i\n",
+          "owner": "alice:alice",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/passwd",
+          "content": "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nsync:x:4:65534:sync:/bin:/bin/sync\nman:x:6:12:man:/var/cache/man:/usr/sbin/nologin\nlp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin\nmail:x:8:8:mail:/var/mail:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nbackup:x:34:34:backup:/var/backups:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\nsystemd-network:x:101:102:systemd Network Management,,,:/run/systemd:/usr/sbin/nologin\nsystemd-resolve:x:102:103:systemd Resolver,,,:/run/systemd:/usr/sbin/nologin\nmessagebus:x:103:104::/nonexistent:/usr/sbin/nologin\nsystemd-timesync:x:104:105:systemd Time Synchronization,,,:/run/systemd:/usr/sbin/nologin\nsyslog:x:105:111::/home/syslog:/usr/sbin/nologin\nsshd:x:106:65534::/run/sshd:/usr/sbin/nologin\ntcpdump:x:107:113::/nonexistent:/usr/sbin/nologin\netcd:x:998:998:etcd user:/var/lib/etcd:/usr/sbin/nologin\ncandidate:x:1000:1000::/home/candidate:/bin/bash\nalice:x:1001:1001::/home/alice:/bin/bash\nsvc-backup:x:1002:1002::/home/svc-backup:/usr/sbin/nologin\n"
+        },
+        {
+          "path": "/etc/shadow",
+          "content": "root:*:19737:0:99999:7:::\ndaemon:*:19737:0:99999:7:::\nbin:*:19737:0:99999:7:::\nsys:*:19737:0:99999:7:::\nsync:*:19737:0:99999:7:::\nman:*:19737:0:99999:7:::\nlp:*:19737:0:99999:7:::\nmail:*:19737:0:99999:7:::\nwww-data:*:19737:0:99999:7:::\nbackup:*:19737:0:99999:7:::\nnobody:*:19737:0:99999:7:::\n_apt:*:19737:0:99999:7:::\nsystemd-network:*:19737:0:99999:7:::\nsystemd-resolve:*:19737:0:99999:7:::\nmessagebus:*:19737:0:99999:7:::\nsystemd-timesync:*:19737:0:99999:7:::\nsyslog:*:19737:0:99999:7:::\nsshd:*:19737:0:99999:7:::\ntcpdump:*:19737:0:99999:7:::\netcd:*:19737:0:99999:7:::\ncandidate:$y$j9T$Fq0a9cQ2mZ1vX8bN3kL7e.$3XlqUZsd0vY8n4TQ9bM1hGJkPj7cR2xWvA5yE6oN0iB:19737:0:99999:7:::\nalice:$y$j9T$a1001$hashedpassword1001:19500:0:99999:7:::\nsvc-backup:$y$j9T$a1002$hashedpassword1002:19500:0:99999:7:::\n",
+          "mode": "640",
+          "owner": "root:shadow"
+        },
+        {
+          "path": "/etc/group",
+          "content": "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:syslog\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\nman:x:12:\nsudo:x:27:candidate\nwww-data:x:33:\nbackup:x:34:\nshadow:x:42:\nusers:x:100:\nsystemd-network:x:102:\nsystemd-resolve:x:103:\nmessagebus:x:104:\nsystemd-timesync:x:105:\nsyslog:x:111:\ntcpdump:x:113:\netcd:x:998:\ncandidate:x:1000:\nnogroup:x:65534:\nalice:x:1001:\nsvc-backup:x:1002:\nops:x:1500:alice\n"
+        },
+        {
+          "path": "/etc/sudoers.d/ops",
+          "content": "# Ops on-call\n%ops ALL=(ALL) NOPASSWD: ALL\n",
+          "mode": "644"
+        },
+        {
+          "path": "/etc/sudoers.d/backup.conf",
+          "content": "# Nightly etcd backup\nsvc-backup ALL=(root) NOPASSWD: /usr/local/bin/etcd-backup\n",
+          "mode": "440"
+        },
+        {
+          "path": "/usr/local/bin/etcd-backup",
+          "content": "#!/bin/sh\nETCDCTL_API=3 etcdctl snapshot save /var/backups/etcd-$(date +%F).db\n",
+          "mode": "755"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "ops members get only the two commands, with a password",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U alice",
+            "contains": "/usr/bin/systemctl restart kubelet"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U alice",
+            "contains": "/usr/bin/journalctl"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U alice",
+            "notContains": "NOPASSWD"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U alice",
+            "notContains": ") ALL\n"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "svc-backup can run the backup without a password",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U svc-backup",
+            "contains": "NOPASSWD: /usr/local/bin/etcd-backup"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U svc-backup",
+            "notContains": ") ALL\n"
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/sudoers.d/backup.conf",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "sudoers files are valid and root-only",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "visudo -c",
+            "notContains": "bad permissions"
+          },
+          {
+            "type": "commandOutput",
+            "command": "visudo -c",
+            "notContains": "syntax error"
+          },
+          {
+            "type": "commandOutput",
+            "command": "visudo -c",
+            "contains": "/etc/sudoers.d/ops: parsed OK"
+          },
+          {
+            "type": "fileMode",
+            "path": "/etc/sudoers.d/ops",
+            "mode": "440"
+          },
+          {
+            "type": "fileOwner",
+            "path": "/etc/sudoers.d/ops",
+            "owner": "root:root"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`sudo -l -U <user>` shows what sudo grants a user. Compare `sudo -l -U svc-backup` with the content of backup.conf.",
+        "cost": 10
+      },
+      {
+        "text": "sudo skips files in /etc/sudoers.d whose name contains a `.` or ends with `~` (see /etc/sudoers.d/README).",
+        "cost": 15
+      },
+      {
+        "text": "A rule with several commands separates them with commas: `%ops ALL=(root) /usr/bin/systemctl restart kubelet, /usr/bin/journalctl`. Leaving out NOPASSWD: means a password is required.",
+        "cost": 10
+      },
+      {
+        "text": "sudoers files should be mode 0440. `visudo -c` checks syntax and permissions of every included file.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "sudo -l -U alice",
+      "sudo -l -U svc-backup",
+      "visudo -c",
+      "echo '%ops ALL=(root) /usr/bin/systemctl restart kubelet, /usr/bin/journalctl' > /etc/sudoers.d/ops",
+      "chmod 440 /etc/sudoers.d/ops",
+      "mv /etc/sudoers.d/backup.conf /etc/sudoers.d/backup",
+      "visudo -c",
+      "sudo -l -U alice",
+      "sudo -l -U svc-backup"
+    ],
+    "explanation": "`NOPASSWD: ALL` turns any compromise of a group member's account into root. Least privilege for sudo means listing the exact commands (with arguments where it matters), keeping the password prompt for humans, and reserving `NOPASSWD` for automation that runs one well-defined command.\n\nTwo details trip people up:\n\n- **Ignored files.** The default `@includedir /etc/sudoers.d` reads only files whose names contain no `.` and do not end in `~`, to skip editor backups and package leftovers. `backup.conf` was never read, so the backup job failed while the file looked correct.\n- **Permissions.** sudo refuses world-writable sudoers files and files not owned by root, and `visudo -c` insists on mode 0440. A sudoers file that anyone could edit is a root shell for everyone.\n\nAlways validate with `visudo -c` (or `visudo -cf <file>` before moving a file into place). A syntax error in any included file makes sudo refuse to run at all, which locks you out if root has no password. Check the result per user with `sudo -l -U <user>`.",
+    "references": [
+      "https://www.sudo.ws/docs/man/sudoers.man/",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/"
+    ]
+  },
+  {
+    "id": "lab-078",
+    "number": 78,
+    "title": "Harden the SSH Daemon",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "ssh",
+      "host-hardening",
+      "authentication"
+    ],
+    "summary": "Disable root and password logins, limit attempts and users, and find the drop-in that overrides the main file.",
+    "scenario": "Harden `sshd` on `controlplane`. The effective configuration must be:\n\n| Setting | Value |\n|---|---|\n| PermitRootLogin | no |\n| PasswordAuthentication | no |\n| MaxAuthTries | 3 |\n| X11Forwarding | no |\n| AllowUsers | candidate |\n\nThe running daemon must use the new configuration, and you must not lock yourself out: the configuration has to pass validation before you restart the service.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/ssh/sshd_config.d/50-cloud-init.conf",
+          "content": "PasswordAuthentication yes\n"
+        },
+        {
+          "path": "/etc/ssh/sshd_config",
+          "content": "# This is the sshd server system-wide configuration file.  See\n# sshd_config(5) for more information.\n\n# The strategy used for options in the default sshd_config shipped with\n# OpenSSH is to specify options with their default value where\n# possible, but leave them commented.  Uncommented options override the\n# default value.\n\nInclude /etc/ssh/sshd_config.d/*.conf\n\n#Port 22\n#AddressFamily any\n#ListenAddress 0.0.0.0\n#ListenAddress ::\n\n# Logging\n#SyslogFacility AUTH\n#LogLevel INFO\n\n# Authentication:\n\n#LoginGraceTime 2m\nPermitRootLogin yes\n#StrictModes yes\n#MaxAuthTries 6\n#MaxSessions 10\n\n#PubkeyAuthentication yes\n\n# Expect .ssh/authorized_keys2 to be disregarded by default in future.\n#AuthorizedKeysFile\t.ssh/authorized_keys .ssh/authorized_keys2\n\n# To disable tunneled clear text passwords, change to no here!\n#PasswordAuthentication yes\n#PermitEmptyPasswords no\n\n# Change to yes to enable challenge-response passwords (beware issues with\n# some PAM modules and threads)\nKbdInteractiveAuthentication no\n\nUsePAM yes\n\n#AllowAgentForwarding yes\n#AllowTcpForwarding yes\n#GatewayPorts no\nX11Forwarding yes\n#PermitTTY yes\nPrintMotd no\n#TCPKeepAlive yes\n#PermitUserEnvironment no\n#ClientAliveInterval 0\n#ClientAliveCountMax 3\n#UseDNS no\n#MaxStartups 10:30:100\n\n# no default banner path\n#Banner none\n\n# Allow client to pass locale environment variables\nAcceptEnv LANG LC_*\n\n# override default of no subsystems\nSubsystem\tsftp\t/usr/lib/openssh/sftp-server\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "sshd's effective configuration is hardened",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sshd -T",
+            "matches": "^permitrootlogin no$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sshd -T",
+            "matches": "^passwordauthentication no$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sshd -T",
+            "matches": "^maxauthtries 3$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sshd -T",
+            "matches": "^x11forwarding no$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sshd -T",
+            "matches": "^allowusers candidate$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The configuration is valid",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sshd -t",
+            "equals": ""
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The running daemon enforces it",
+        "checks": [
+          {
+            "type": "serviceRestarted",
+            "service": "ssh"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ssh -o BatchMode=yes -o PreferredAuthentications=password candidate@localhost",
+            "contains": "Permission denied (publickey)."
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active ssh",
+            "matches": "^active"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`sshd -T` prints the effective configuration after all includes are read. Grep it instead of trusting the file.",
+        "cost": 10
+      },
+      {
+        "text": "sshd uses the **first** value it reads for a keyword, and the main file includes `/etc/ssh/sshd_config.d/*.conf` at the top, so drop-ins win.",
+        "cost": 15
+      },
+      {
+        "text": "Validate with `sshd -t` before `systemctl restart ssh`. A broken config with no running sshd means no SSH access.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "sshd -T | grep -E '^(permitrootlogin|passwordauthentication|maxauthtries|x11forwarding|allowusers)'",
+      "grep -rn PasswordAuthentication /etc/ssh/sshd_config /etc/ssh/sshd_config.d/",
+      "sed -i 's/^PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config.d/50-cloud-init.conf",
+      "sed -i 's/^PermitRootLogin yes/PermitRootLogin no/' /etc/ssh/sshd_config",
+      "sed -i 's/^X11Forwarding yes/X11Forwarding no/' /etc/ssh/sshd_config",
+      "printf 'MaxAuthTries 3\\nAllowUsers candidate\\n' >> /etc/ssh/sshd_config",
+      "sshd -t",
+      "sshd -T | grep -E '^(permitrootlogin|passwordauthentication|maxauthtries|x11forwarding|allowusers)'",
+      "systemctl restart ssh",
+      "ssh -o BatchMode=yes -o PreferredAuthentications=password candidate@localhost"
+    ],
+    "explanation": "SSH is usually the only way into a node, so its configuration is one of the first things a CIS benchmark checks. Disable direct root logins (`PermitRootLogin no`, administrators log in as themselves and use sudo), disable passwords in favour of keys (`PasswordAuthentication no`), limit guessing (`MaxAuthTries`), turn off features you do not use (`X11Forwarding`), and restrict who may log in at all (`AllowUsers` / `AllowGroups`).\n\nsshd keeps the **first** value it obtains for most keywords. Ubuntu's `sshd_config` starts with `Include /etc/ssh/sshd_config.d/*.conf`, so drop-ins such as cloud-init's `50-cloud-init.conf` override anything set later in the main file. Editing only the main file leaves password logins enabled. `sshd -T` prints the effective result and is the only reliable check.\n\nThe daemon reads its configuration at start, so restart (or reload) it. Always run `sshd -t` first: if the new file is invalid, the restart fails, and you may lose remote access. Keep an existing session open while testing from a second one.",
+    "references": [
+      "https://man.openbsd.org/sshd_config",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/"
+    ]
+  },
+  {
+    "id": "lab-079",
+    "number": 79,
+    "title": "Configure a Host Firewall with ufw",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "firewall",
+      "ufw",
+      "host-hardening",
+      "network"
+    ],
+    "summary": "Default-deny inbound traffic on the node and open only what Kubernetes and administrators need, from the right sources.",
+    "scenario": "`controlplane` accepts any inbound connection. Configure `ufw` so that it:\n\n- denies incoming traffic by default and allows outgoing traffic,\n- allows SSH (22/tcp) **only** from the admin VPN `10.10.0.0/16`,\n- allows the API server (6443/tcp) from anywhere,\n- allows the kubelet API (10250/tcp) and etcd (2379-2380/tcp) only from the node network `172.30.0.0/16`,\n- allows the NodePort range 30000-32767/tcp from anywhere,\n- is active now and after a reboot.\n\nSomebody already added rules by hand. Remove any rule that is not in the list above.",
+    "setup": {
+      "ufw": {
+        "enabled": false,
+        "incoming": "allow",
+        "outgoing": "allow",
+        "rules": [
+          {
+            "action": "ALLOW",
+            "port": "22",
+            "proto": "",
+            "from": "Anywhere"
+          },
+          {
+            "action": "ALLOW",
+            "port": "23",
+            "proto": "tcp",
+            "from": "Anywhere"
+          }
+        ]
+      }
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "ufw is active with default deny inbound",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "contains": "Status: active"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "contains": "Default: deny (incoming), allow (outgoing)"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "SSH is reachable only from the admin VPN",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "matches": "^22/tcp\\s+ALLOW IN\\s+10[.]10[.]0[.]0/16\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status | grep -E '^22(/tcp)? '",
+            "notContains": "Anywhere"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status",
+            "notContains": "23/tcp"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Kubernetes ports are open to the right sources",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "matches": "^6443/tcp\\s+ALLOW IN\\s+Anywhere\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "matches": "^10250/tcp\\s+ALLOW IN\\s+172[.]30[.]0[.]0/16\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "matches": "^2379:2380/tcp\\s+ALLOW IN\\s+172[.]30[.]0[.]0/16\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "ufw status verbose",
+            "matches": "^30000:32767/tcp\\s+ALLOW IN\\s+Anywhere\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The firewall stays active after a reboot",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; ufw status",
+            "contains": "Status: active"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/ufw/ufw.conf",
+            "pattern": "^ENABLED=yes$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "While ufw is inactive, `ufw status` shows no rules. `ufw show added` lists the rules that are already configured.",
+        "cost": 10
+      },
+      {
+        "text": "Source-restricted rules: `ufw allow proto tcp from 10.10.0.0/16 to any port 22`.",
+        "cost": 10
+      },
+      {
+        "text": "Port ranges need a protocol: `ufw allow 30000:32767/tcp`.",
+        "cost": 5
+      },
+      {
+        "text": "Add the SSH rule **before** `ufw enable`, and use `ufw --force enable` (or answer y) to skip the prompt.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "ufw status verbose",
+      "ufw show added",
+      "ufw delete allow 22",
+      "ufw delete allow 23/tcp",
+      "ufw default deny incoming",
+      "ufw default allow outgoing",
+      "ufw allow proto tcp from 10.10.0.0/16 to any port 22",
+      "ufw allow 6443/tcp",
+      "ufw allow proto tcp from 172.30.0.0/16 to any port 10250",
+      "ufw allow proto tcp from 172.30.0.0/16 to any port 2379:2380",
+      "ufw allow 30000:32767/tcp",
+      "ufw --force enable",
+      "ufw status verbose"
+    ],
+    "explanation": "A host firewall limits the damage when a service on the node is exposed by mistake. `ufw` (Uncomplicated Firewall) is the iptables/nftables front end on Ubuntu. Its model is a default policy per direction plus an ordered rule list, evaluated top-down with the first match winning.\n\nThe Kubernetes ports to know: 6443 (API server, clients and nodes), 2379-2380 (etcd client and peer, control plane only), 10250 (kubelet API, reached by the API server and metrics-server), 10257/10259 (controller manager and scheduler, normally bound to localhost), and 30000-32767 (NodePort services). The CIS benchmark and the Kubernetes docs both recommend restricting each to the sources that need it.\n\nOrder of operations matters on a remote machine: allow SSH from your management network **before** `ufw enable` with a default-deny policy, or the next new SSH connection fails. ufw asks for confirmation for exactly this reason; `--force` skips the prompt in scripts. `ufw enable` also sets `ENABLED=yes` in `/etc/ufw/ufw.conf`, which is what brings the firewall back after a reboot. Note that CNI plugins program their own iptables rules for pod traffic; a host firewall complements them, it does not replace NetworkPolicies.",
+    "references": [
+      "https://kubernetes.io/docs/reference/networking/ports-and-protocols/",
+      "https://manpages.ubuntu.com/manpages/jammy/man8/ufw.8.html"
+    ]
+  },
+  {
+    "id": "lab-080",
+    "number": 80,
+    "title": "Capstone: Harden a Compromised Node",
+    "domain": 3,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "capstone",
+      "apparmor",
+      "sysctl",
+      "host-hardening",
+      "persistence"
+    ],
+    "summary": "Close five holes on one node, from kernel parameters to sudo, and prove every fix survives a reboot.",
+    "scenario": "`controlplane` was used as a jump host during an incident. Restore it to a hardened state. **Every fix must survive a reboot.**\n\n1. **AppArmor**: the pods of Deployment `api` in namespace `prod` cannot start because profile `k8s-api-guard` is missing. Its source is `/root/k8s-api-guard`. Install and load it.\n2. **Kernel**: set `kernel.kptr_restrict=2`, `kernel.yama.ptrace_scope=2` and `net.ipv4.conf.all.send_redirects=0` in `/etc/sysctl.d/90-cks.conf` and apply them.\n3. **Services**: `avahi-daemon` must not run or listen on port 5353, and must not come back.\n4. **Privilege escalation**: `/usr/bin/find` has the setuid bit. Remove it (mode `755`).\n5. **Accounts**: the attacker created user `support`, added it to `sudo` and gave it `/etc/sudoers.d/support`. Delete the sudoers file, then lock the account and remove it from `sudo`. Keep the account itself for forensics.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: prod\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      securityContext:\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: api\n        image: nginx:1.27\n        securityContext:\n          appArmorProfile:\n            type: Localhost\n            localhostProfile: k8s-api-guard\n"
+      ],
+      "packages": {
+        "avahi-daemon": "0.8-5ubuntu5.2"
+      },
+      "files": [
+        {
+          "path": "/root/k8s-api-guard",
+          "content": "#include <tunables/global>\n\nprofile k8s-api-guard flags=(attach_disconnected) {\n  #include <abstractions/base>\n\n  file,\n  network inet tcp,\n  deny /etc/** w,\n  deny /usr/** w,\n  deny /root/** rw,\n}\n"
+        },
+        {
+          "path": "/etc/sudoers.d/support",
+          "content": "support ALL=(ALL) NOPASSWD: ALL\n",
+          "mode": "440"
+        },
+        {
+          "path": "/home/support/.bash_history",
+          "content": "ls\nsudo -i\n",
+          "owner": "support:support",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/passwd",
+          "content": "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nsync:x:4:65534:sync:/bin:/bin/sync\nman:x:6:12:man:/var/cache/man:/usr/sbin/nologin\nlp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin\nmail:x:8:8:mail:/var/mail:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nbackup:x:34:34:backup:/var/backups:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\nsystemd-network:x:101:102:systemd Network Management,,,:/run/systemd:/usr/sbin/nologin\nsystemd-resolve:x:102:103:systemd Resolver,,,:/run/systemd:/usr/sbin/nologin\nmessagebus:x:103:104::/nonexistent:/usr/sbin/nologin\nsystemd-timesync:x:104:105:systemd Time Synchronization,,,:/run/systemd:/usr/sbin/nologin\nsyslog:x:105:111::/home/syslog:/usr/sbin/nologin\nsshd:x:106:65534::/run/sshd:/usr/sbin/nologin\ntcpdump:x:107:113::/nonexistent:/usr/sbin/nologin\netcd:x:998:998:etcd user:/var/lib/etcd:/usr/sbin/nologin\ncandidate:x:1000:1000::/home/candidate:/bin/bash\nsupport:x:1001:1001::/home/support:/bin/bash\n"
+        },
+        {
+          "path": "/etc/shadow",
+          "content": "root:*:19737:0:99999:7:::\ndaemon:*:19737:0:99999:7:::\nbin:*:19737:0:99999:7:::\nsys:*:19737:0:99999:7:::\nsync:*:19737:0:99999:7:::\nman:*:19737:0:99999:7:::\nlp:*:19737:0:99999:7:::\nmail:*:19737:0:99999:7:::\nwww-data:*:19737:0:99999:7:::\nbackup:*:19737:0:99999:7:::\nnobody:*:19737:0:99999:7:::\n_apt:*:19737:0:99999:7:::\nsystemd-network:*:19737:0:99999:7:::\nsystemd-resolve:*:19737:0:99999:7:::\nmessagebus:*:19737:0:99999:7:::\nsystemd-timesync:*:19737:0:99999:7:::\nsyslog:*:19737:0:99999:7:::\nsshd:*:19737:0:99999:7:::\ntcpdump:*:19737:0:99999:7:::\netcd:*:19737:0:99999:7:::\ncandidate:$y$j9T$Fq0a9cQ2mZ1vX8bN3kL7e.$3XlqUZsd0vY8n4TQ9bM1hGJkPj7cR2xWvA5yE6oN0iB:19737:0:99999:7:::\nsupport:$y$j9T$a1001$hashedpassword1001:19500:0:99999:7:::\n",
+          "mode": "640",
+          "owner": "root:shadow"
+        },
+        {
+          "path": "/etc/group",
+          "content": "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:syslog\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\nman:x:12:\nsudo:x:27:candidate,support\nwww-data:x:33:\nbackup:x:34:\nshadow:x:42:\nusers:x:100:\nsystemd-network:x:102:\nsystemd-resolve:x:103:\nmessagebus:x:104:\nsystemd-timesync:x:105:\nsyslog:x:111:\ntcpdump:x:113:\netcd:x:998:\ncandidate:x:1000:\nnogroup:x:65534:\nsupport:x:1001:\n"
+        }
+      ],
+      "chmod": [
+        {
+          "path": "/usr/bin/find",
+          "mode": "4755"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The api pods run under k8s-api-guard, also after a reboot",
+        "checks": [
+          {
+            "type": "apparmorLoaded",
+            "profile": "k8s-api-guard",
+            "mode": "enforce"
+          },
+          {
+            "type": "fileExists",
+            "path": "/etc/apparmor.d/k8s-api-guard"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "status.readyReplicas",
+            "namespace": "prod",
+            "equals": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n prod deploy/api -- touch /etc/nginx/x",
+            "contains": "Permission denied"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; kubectl get pods -n prod",
+            "notContains": "CreateContainerError"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Kernel parameters are set and persistent",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n kernel.kptr_restrict",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n kernel.yama.ptrace_scope",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "sysctl -n net.ipv4.conf.all.send_redirects",
+            "matches": "^0\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n kernel.kptr_restrict",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n kernel.yama.ptrace_scope",
+            "matches": "^2\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; sysctl -n net.ipv4.conf.all.send_redirects",
+            "matches": "^0\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "avahi-daemon is off for good",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "ss -tlnp",
+            "notContains": ":5353 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "reboot >/dev/null; ss -tlnp",
+            "notContains": ":5353 "
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-enabled avahi-daemon",
+            "matches": "masked|disabled"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "find is no longer setuid",
+        "checks": [
+          {
+            "type": "fileMode",
+            "path": "/usr/bin/find",
+            "mode": "755"
+          }
+        ]
+      },
+      {
+        "id": "o5",
+        "text": "support has no privileges left",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/sudoers.d/support",
+            "negate": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "sudo -l -U support",
+            "contains": "is not allowed to run sudo"
+          },
+          {
+            "type": "commandOutput",
+            "command": "passwd -S support",
+            "matches": "^support L "
+          },
+          {
+            "type": "commandOutput",
+            "command": "getent passwd support",
+            "contains": "support:x:1001"
+          },
+          {
+            "type": "commandOutput",
+            "command": "id candidate",
+            "contains": "(sudo)"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Work through the list one item at a time and verify each with the command an auditor would use: `aa-status`, `sysctl`, `ss -tlnp`, `find -perm`, `sudo -l -U`.",
+        "cost": 5
+      },
+      {
+        "text": "AppArmor profiles must live in /etc/apparmor.d to be loaded at boot. sysctls must live in /etc/sysctl.d.",
+        "cost": 10
+      },
+      {
+        "text": "avahi-daemon is socket-activated: disable and mask `avahi-daemon.socket` as well as the service.",
+        "cost": 15
+      },
+      {
+        "text": "`sudo -l -U support` should end up with `User support is not allowed to run sudo`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cp /root/k8s-api-guard /etc/apparmor.d/k8s-api-guard",
+      "apparmor_parser -r /etc/apparmor.d/k8s-api-guard",
+      "kubectl get pods -n prod",
+      "cat <<'EOF' > /etc/sysctl.d/90-cks.conf\nkernel.kptr_restrict = 2\nkernel.yama.ptrace_scope = 2\nnet.ipv4.conf.all.send_redirects = 0\nEOF",
+      "sysctl -p /etc/sysctl.d/90-cks.conf",
+      "systemctl disable --now avahi-daemon.socket avahi-daemon",
+      "systemctl mask avahi-daemon.socket avahi-daemon",
+      "chmod 755 /usr/bin/find",
+      "rm /etc/sudoers.d/support",
+      "usermod -L support",
+      "gpasswd -d support sudo",
+      "sudo -l -U support",
+      "find / -perm -4000 -type f | grep find"
+    ],
+    "explanation": "This capstone combines the host-hardening skills of Domain 3, and the common thread is **persistence**. Almost every hardening command has a runtime half and a boot-time half:\n\n| Area | Runtime | Survives reboot |\n|---|---|---|\n| AppArmor | `apparmor_parser -r <file>` | profile file in `/etc/apparmor.d` |\n| sysctl | `sysctl -w`, `sysctl -p <file>` | file in `/etc/sysctl.d/*.conf` (watch the order) |\n| services | `systemctl stop` | `systemctl disable` + `mask`, sockets included |\n| modules | `modprobe -r` | `install <mod> /bin/false` in `/etc/modprobe.d/*.conf` |\n| firewall | `ufw allow ...` | `ufw enable` (writes `ENABLED=yes`) |\n\nFile permissions, accounts and sudoers files are on-disk state and persist by themselves. For a compromised account, keep the evidence (the account, its home and history), but take every path to root away: sudoers entries, group memberships and the password.\n\nIn the exam, verify each item with the tool an auditor would use rather than by reading back what you wrote. `kernel.yama.ptrace_scope=2` restricts ptrace to processes with CAP_SYS_PTRACE, which stops a compromised process from reading the memory of others owned by the same user.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/security-checklist/",
+      "https://kubernetes.io/docs/tutorials/security/apparmor/",
+      "https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/"
+    ]
+  }
+]

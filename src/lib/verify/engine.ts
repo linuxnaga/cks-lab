@@ -66,9 +66,9 @@ function comparatorOf(check: Check): Comparator {
 }
 
 function modeWithin(actual: string, max: string): boolean {
-  const a = actual.padStart(3, "0").slice(-3);
-  const m = max.padStart(3, "0").slice(-3);
-  return [0, 1, 2].every((i) => (Number(a[i]) & ~Number(m[i])) === 0);
+  const a = actual.padStart(4, "0").slice(-4);
+  const m = max.padStart(4, "0").slice(-4);
+  return [0, 1, 2, 3].every((i) => (Number(a[i]) & ~Number(m[i])) === 0);
 }
 
 export function runCheck(rt: MockRuntime, check: Check): CheckResult {
@@ -89,7 +89,7 @@ export function runCheck(rt: MockRuntime, check: Check): CheckResult {
     case "fileMode": {
       const n = vfs.stat(check.path);
       if (!n) return r(false, `${check.path} not found`);
-      const ok = check.atMost ? modeWithin(n.mode, check.mode) : n.mode.slice(-3) === check.mode.slice(-3);
+      const ok = check.atMost ? modeWithin(n.mode, check.mode) : n.mode.padStart(4, "0").slice(-4) === check.mode.padStart(4, "0").slice(-4);
       return r(ok, `${check.path} has mode ${n.mode} (expected ${check.atMost ? "at most " : ""}${check.mode})`);
     }
     case "fileOwner": {
@@ -208,6 +208,7 @@ export function runCheck(rt: MockRuntime, check: Check): CheckResult {
 }
 
 export function verifyLab(rt: MockRuntime, lab: Lab): VerifyReport {
+  rt.cluster.reconcile();
   const objectives = lab.objectives.map((o) => {
     const results = o.checks.map((c) => runCheck(rt, c));
     return { id: o.id, text: o.text, passed: results.every((x) => x.passed), results };

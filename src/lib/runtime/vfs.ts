@@ -95,7 +95,7 @@ export class Vfs {
     this.state[p] = {
       type: "file",
       content: opts.append && existing ? existing.content + content : content,
-      mode: opts.mode ?? existing?.mode ?? "644",
+      mode: normalizeMode(opts.mode ?? existing?.mode ?? "644"),
       owner: opts.owner ?? existing?.owner ?? "root:root",
       mtime: this.clock(),
     };
@@ -143,7 +143,7 @@ export class Vfs {
   chmod(path: string, mode: string): void {
     const node = this.stat(path);
     if (!node) throw new VfsError(`cannot access '${path}': No such file or directory`);
-    node.mode = mode;
+    node.mode = normalizeMode(mode);
     node.mtime = this.clock();
   }
 
@@ -201,7 +201,23 @@ function relativize(abs: string, cwd: string, original: string): string {
 }
 
 export function modeToString(type: FileNode["type"], mode: string): string {
-  const bits = mode.padStart(3, "0").slice(-3);
+  const full = mode.padStart(4, "0").slice(-4);
+  const special = Number(full[0]);
   const map = ["---", "--x", "-w-", "-wx", "r--", "r-x", "rw-", "rwx"];
-  return (type === "dir" ? "d" : "-") + bits.split("").map((d) => map[Number(d)] ?? "---").join("");
+  const parts = full.slice(1).split("").map((d) => map[Number(d)] ?? "---");
+  const mark = (i: number, bit: number, ch: string) => {
+    if (!(special & bit)) return;
+    const p = parts[i];
+    parts[i] = p.slice(0, 2) + (p[2] === "x" ? ch : ch.toUpperCase());
+  };
+  mark(0, 4, "s");
+  mark(1, 2, "s");
+  mark(2, 1, "t");
+  return (type === "dir" ? "d" : "-") + parts.join("");
+}
+
+/** Normalises an octal mode: special bits are kept only when set ("4755"), otherwise three digits ("755"). */
+export function normalizeMode(mode: string): string {
+  const full = mode.padStart(4, "0").slice(-4);
+  return full[0] === "0" ? full.slice(1) : full;
 }

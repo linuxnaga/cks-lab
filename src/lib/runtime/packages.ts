@@ -15,6 +15,11 @@ export interface CatalogEntry {
   binaries?: Record<string, (version: string) => string>;
   /** systemd unit owned by the package (stopped and removed with it). */
   service?: string;
+  /** How the service runs once installed. */
+  unit?: { port?: number; description: string; command: string; socket?: boolean };
+  /** Configuration files kept by `apt remove` and deleted by `apt purge`. */
+  configFiles?: Record<string, string>;
+  configDirs?: string[];
 }
 
 const K8S_REPO = "https://pkgs.k8s.io/core:/stable:/v1.31/deb  Packages";
@@ -40,6 +45,74 @@ export const CATALOG: Record<string, CatalogEntry> = {
   vim: { versions: ["2:8.2.3995-1ubuntu2.19"], description: "Vi IMproved - enhanced vi editor", repo: UBUNTU },
   openssl: { versions: ["3.0.2-0ubuntu1.18"], description: "Secure Sockets Layer toolkit - cryptographic utility", repo: UBUNTU },
   jq: { versions: ["1.6-2.1ubuntu3"], description: "lightweight and flexible command-line JSON processor", repo: UNIVERSE },
+  ufw: { versions: ["0.36.1-4ubuntu0.1"], description: "program for managing a Netfilter firewall", repo: UBUNTU, binaries: { "/usr/sbin/ufw": () => "ufw 0.36.1" } },
+  telnetd: {
+    versions: ["0.17+2.2-2ubuntu1"],
+    description: "basic telnet server (transitional package)",
+    repo: UNIVERSE,
+    binaries: { "/usr/sbin/in.telnetd": () => "in.telnetd 2.2" },
+    service: "inetutils-inetd",
+    unit: { port: 23, description: "Internet superserver", command: "/usr/sbin/inetutils-inetd" },
+    configFiles: { "/etc/inetd.conf": "telnet\tstream\ttcp\tnowait\ttelnetd\t/usr/sbin/tcpd\t/usr/sbin/in.telnetd\n" },
+  },
+  vsftpd: {
+    versions: ["3.0.5-0ubuntu1.1"],
+    description: "lightweight, efficient FTP server written for security",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/vsftpd": () => "vsftpd 3.0.5" },
+    service: "vsftpd",
+    unit: { port: 21, description: "vsftpd FTP server", command: "/usr/sbin/vsftpd /etc/vsftpd.conf" },
+    configFiles: { "/etc/vsftpd.conf": "listen=NO\nlisten_ipv6=YES\nanonymous_enable=YES\nlocal_enable=YES\nwrite_enable=YES\n" },
+  },
+  nmap: { versions: ["7.91+dfsg1+really7.80+dfsg1-2ubuntu0.1"], description: "The Network Mapper", repo: UNIVERSE, binaries: { "/usr/bin/nmap": () => "nmap 7.80" } },
+  netcat: { versions: ["1.218-4ubuntu1"], description: "TCP/IP swiss army knife -- transitional package", repo: UBUNTU, binaries: { "/usr/bin/nc.traditional": () => "nc.traditional 1.10" } },
+  rpcbind: {
+    versions: ["1.2.6-2build1"],
+    description: "converts RPC program numbers into universal addresses",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/rpcbind": () => "rpcbind 1.2.6" },
+    service: "rpcbind",
+    unit: { port: 111, description: "RPC bind portmap service", command: "/sbin/rpcbind -f -w", socket: true },
+  },
+  cups: {
+    versions: ["2.4.1op1-1ubuntu4.10"],
+    description: "Common UNIX Printing System(tm) - PPD/driver support, web interface",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/cupsd": () => "cupsd 2.4.1" },
+    service: "cups",
+    unit: { port: 631, description: "CUPS Scheduler", command: "/usr/sbin/cupsd -l", socket: true },
+    configDirs: ["/etc/cups"],
+    configFiles: { "/etc/cups/cupsd.conf": "Listen 0.0.0.0:631\nBrowsing On\n" },
+  },
+  "avahi-daemon": {
+    versions: ["0.8-5ubuntu5.2"],
+    description: "Avahi mDNS/DNS-SD daemon",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/avahi-daemon": () => "avahi-daemon 0.8" },
+    service: "avahi-daemon",
+    unit: { port: 5353, description: "Avahi mDNS/DNS-SD Stack", command: "avahi-daemon: running [controlplane.local]", socket: true },
+    configDirs: ["/etc/avahi"],
+    configFiles: { "/etc/avahi/avahi-daemon.conf": "[server]\nuse-ipv4=yes\nuse-ipv6=yes\n" },
+  },
+  apache2: {
+    versions: ["2.4.52-1ubuntu4.12"],
+    description: "Apache HTTP Server",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/apache2": () => "apache2 2.4.52" },
+    service: "apache2",
+    unit: { port: 8080, description: "The Apache HTTP Server", command: "/usr/sbin/apache2 -k start" },
+    configDirs: ["/etc/apache2"],
+    configFiles: { "/etc/apache2/ports.conf": "Listen 8080\n" },
+  },
+  snmpd: {
+    versions: ["5.9.1+dfsg-1ubuntu2.6"],
+    description: "SNMP (Simple Network Management Protocol) agents",
+    repo: UBUNTU,
+    binaries: { "/usr/sbin/snmpd": () => "snmpd 5.9.1" },
+    service: "snmpd",
+    unit: { port: 161, description: "Simple Network Management Protocol (SNMP) Daemon.", command: "/usr/sbin/snmpd -LOw -u Debian-snmp -g Debian-snmp -I -smux,mteTrigger,mteTriggerConf -f -p /run/snmpd.pid" },
+    configFiles: { "/etc/snmp/snmpd.conf": "agentaddress udp:161\nrocommunity public default\n" },
+  },
   "etcd-client": { versions: ["3.3.25+dfsg-7ubuntu0.22.04.1"], description: "highly-available key value store -- client", repo: UNIVERSE },
 };
 
@@ -63,6 +136,7 @@ export function defaultPackages(): Record<string, InstalledPackage> {
     curl: { version: "7.81.0-1ubuntu1.18" },
     vim: { version: "2:8.2.3995-1ubuntu2.19" },
     openssl: { version: "3.0.2-0ubuntu1.18" },
+    ufw: { version: "0.36.1-4ubuntu0.1" },
   };
 }
 

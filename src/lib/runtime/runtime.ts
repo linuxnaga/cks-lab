@@ -10,7 +10,10 @@ import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs, type VfsState, normalizePath } from "./vfs";
 import { Cluster, type ClusterState } from "./cluster";
-import { binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
+import { BASE_APPARMOR_PROFILES, binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
+import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, normalizeSysctlValue, type UfwState } from "./host";
+import { effectiveSshd, readSshdConfig } from "./sshd";
+import { parseApparmorProfile } from "./apparmor";
 import { CATALOG, defaultPackages, upstream, type InstalledPackage } from "./packages";
 import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, K8S_VERSION, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
 import { clone, type K8sObject } from "./k8s";
@@ -28,6 +31,8 @@ export interface ServiceState {
   port?: number;
   description?: string;
   command?: string;
+  /** Configuration the running daemon loaded at its last (re)start (sshd). */
+  loaded?: Record<string, string>;
 }
 
 export interface RuntimeState {
@@ -46,6 +51,13 @@ export interface RuntimeState {
   startedAt: number;
   /** Installed Debian packages (absent in snapshots taken before packages existed). */
   packages?: Record<string, InstalledPackage>;
+  /** Running kernel parameters. */
+  sysctls?: Record<string, string>;
+  /** Loaded kernel modules. */
+  modules?: string[];
+  ufw?: UfwState;
+  /** Rules of each loaded AppArmor profile, as the kernel enforces them. */
+  apparmorRules?: Record<string, string[]>;
 }
 
 export interface ComponentHealth {
@@ -73,6 +85,10 @@ export class MockRuntime {
   private constructor(state: RuntimeState, clock: () => number) {
     this.state = state;
     state.packages ??= defaultPackages();
+    state.sysctls ??= { ...DEFAULT_SYSCTLS };
+    state.modules ??= [...DEFAULT_MODULES];
+    state.ufw ??= defaultUfw();
+    state.apparmorRules ??= {};
     this.clock = clock;
     this.vfs = new Vfs(state.vfs, clock);
     this.cluster = new Cluster(
@@ -82,6 +98,7 @@ export class MockRuntime {
         fileExists: (p) => this.vfs.isFile(p),
         readFile: (p) => (this.vfs.isFile(p) ? this.vfs.read(p) : undefined),
         encryptionProvider: () => this.encryptionProvider(),
+        kubeletConfig: () => this.state.kubeletLoaded,
       },
       state.cluster,
     );
@@ -101,7 +118,6 @@ export class MockRuntime {
         falco: { active: true, restarts: 0 },
         apparmor: { active: true, restarts: 0 },
         ssh: { active: true, restarts: 0, port: 22 },
-        ...Object.fromEntries(Object.entries(setup.services ?? {}).map(([k, v]) => [k, { restarts: 0, enabled: true, ...v }])),
       },
       history: [],
       cwd: setup.cwd ?? "/root",
@@ -118,8 +134,16 @@ export class MockRuntime {
         rt.removePackage(name);
         continue;
       }
-      rt.state.packages![name] = { ...(rt.state.packages![name] ?? {}), version };
-      for (const [path, label] of Object.entries(CATALOG[name]?.binaries ?? {})) rt.vfs.write(path, binaryContent(label(version)), { mode: "755" });
+      rt.installPackageFiles(name, version);
+    }
+    for (const [k, v] of Object.entries(setup.services ?? {})) rt.state.services[k] = { enabled: true, ...(rt.state.services[k] ?? { restarts: 0 }), ...v };
+    rt.state.sysctls = { ...bootSysctls(rt.vfs), ...Object.fromEntries(Object.entries(setup.sysctls ?? {}).map(([k, v]) => [k, normalizeSysctlValue(v)])) };
+    rt.state.modules = bootModules(rt.vfs);
+    for (const m of setup.modules ?? []) if (!rt.state.modules.includes(m)) rt.state.modules.push(m);
+    rt.loadSshd(rt.state.services.ssh);
+    if (setup.ufw) {
+      rt.state.ufw = { ...defaultUfw(), ...setup.ufw, rules: [...(setup.ufw.rules ?? [])] };
+      if (rt.state.ufw.enabled && rt.vfs.isFile("/etc/ufw/ufw.conf")) rt.vfs.write("/etc/ufw/ufw.conf", rt.vfs.read("/etc/ufw/ufw.conf").replace(/^ENABLED=no$/m, "ENABLED=yes"));
     }
     for (const doc of base.resources) rt.cluster.seed(doc);
     rt.syncKubeletVersion();
@@ -141,6 +165,8 @@ export class MockRuntime {
       this.state.history.push(trimmed);
       if (this.state.history.length > 1000) this.state.history.shift();
     }
+    // Controllers and the kubelet keep reconciling between commands (e.g. a container retried after its profile is loaded).
+    if (trimmed) this.cluster.reconcile();
     return this.shell.run(input);
   }
 
@@ -362,8 +388,21 @@ export class MockRuntime {
     return p ? `v${upstream(p.version)}` : undefined;
   }
 
-  /** Removes a package with its binaries and systemd unit. */
-  removePackage(name: string): boolean {
+  /** Records a package as installed: writes its binaries and config files and registers its service. */
+  installPackageFiles(name: string, version: string): void {
+    const pkgs = (this.state.packages ??= defaultPackages());
+    pkgs[name] = { ...(pkgs[name] ?? {}), version };
+    const entry = CATALOG[name];
+    for (const [path, label] of Object.entries(entry?.binaries ?? {})) this.vfs.put(path, binaryContent(label(version)), "755");
+    for (const [path, content] of Object.entries(entry?.configFiles ?? {})) if (!this.vfs.exists(path)) this.vfs.put(path, content);
+    if (entry?.service && entry.unit && !this.state.services[entry.service]) {
+      this.state.services[entry.service] = { active: true, enabled: true, restarts: 0, port: entry.unit.port, description: entry.unit.description, command: entry.unit.command };
+      if (entry.unit.socket) this.state.services[`${entry.service}.socket`] = { active: true, enabled: true, restarts: 0, description: `${entry.unit.description} (socket)` };
+    }
+  }
+
+  /** Removes a package with its binaries and systemd unit; `purge` also deletes its configuration files. */
+  removePackage(name: string, purge = true): boolean {
     const pkgs = (this.state.packages ??= defaultPackages());
     if (!pkgs[name]) return false;
     delete pkgs[name];
@@ -371,6 +410,9 @@ export class MockRuntime {
     for (const path of Object.keys(entry?.binaries ?? {})) if (this.vfs.exists(path)) this.vfs.remove(path);
     const svc = entry?.service ?? (this.state.services[name] ? name : undefined);
     if (svc && this.state.services[svc]) delete this.state.services[svc];
+    if (svc && this.state.services[`${svc}.socket`]) delete this.state.services[`${svc}.socket`];
+    if (purge) for (const path of Object.keys(entry?.configFiles ?? {})) if (this.vfs.exists(path)) this.vfs.remove(path, true);
+    if (purge) for (const dir of entry?.configDirs ?? []) if (this.vfs.exists(dir)) this.vfs.remove(dir, true);
     return true;
   }
 
@@ -427,6 +469,72 @@ export class MockRuntime {
     }
   }
 
+  /** sshd validates its configuration on start and keeps what it loaded until the next restart. */
+  loadSshd(svc: ServiceState | undefined): void {
+    if (!svc) return;
+    const cfg = readSshdConfig(this.vfs);
+    if (cfg.errors.length) {
+      svc.active = false;
+      svc.error = cfg.errors.join("\n");
+      return;
+    }
+    svc.active = true;
+    svc.error = undefined;
+    svc.loaded = effectiveSshd(cfg);
+    svc.port = Number(svc.loaded.port);
+  }
+
+  /** Loads every profile in /etc/apparmor.d (what apparmor.service does at boot or on reload). */
+  loadApparmorDir(): string[] {
+    const errors: string[] = [];
+    for (const f of this.vfs.list("/etc/apparmor.d")) {
+      const path = `/etc/apparmor.d/${f}`;
+      if (!this.vfs.isFile(path) || f.startsWith(".") || f.endsWith("~") || /\.(dpkg-[a-z]+|rpmnew|rpmsave)$/.test(f)) continue;
+      if (this.vfs.exists(`/etc/apparmor.d/disable/${f}`)) continue;
+      const res = parseApparmorProfile(this.vfs.read(path), path);
+      if (res.error) {
+        errors.push(res.error);
+        continue;
+      }
+      const forceComplain = this.vfs.exists(`/etc/apparmor.d/force-complain/${f}`);
+      for (const p of res.profiles) {
+        this.state.apparmor[p.name] = p.complain || forceComplain ? "complain" : "enforce";
+        this.state.apparmorRules![p.name] = p.rules;
+      }
+    }
+    return errors;
+  }
+
+  /**
+   * Simulated reboot: runtime-only changes are lost and everything is reloaded from disk:
+   * kernel parameters, modules, AppArmor profiles, enabled services and container processes.
+   */
+  reboot(): void {
+    this.state.sysctls = bootSysctls(this.vfs);
+    this.state.modules = bootModules(this.vfs);
+    this.state.apparmor = { ...BASE_APPARMOR_PROFILES };
+    this.state.apparmorRules = {};
+    const names = Object.keys(this.state.services).sort((a, b) => Number(b.endsWith(".socket")) - Number(a.endsWith(".socket")));
+    for (const name of names) {
+      const svc = this.state.services[name];
+      const socket = this.state.services[`${name}.socket`];
+      const wanted = !svc.masked && (svc.enabled !== false || (!!socket && socket.active && !socket.masked));
+      if (name === "apparmor" && wanted) {
+        this.loadApparmorDir();
+        svc.active = true;
+        continue;
+      }
+      if (wanted) this.restartService(name);
+      else {
+        svc.active = false;
+        svc.error = undefined;
+      }
+    }
+    if (this.state.ufw && this.vfs.isFile("/etc/ufw/ufw.conf")) this.state.ufw.enabled = /^ENABLED=yes\s*$/m.test(this.vfs.read("/etc/ufw/ufw.conf"));
+    this.state.startedAt = this.clock();
+    this.cluster.restartContainers();
+  }
+
   restartService(name: string): { ok: boolean; message?: string } {
     const svc = (this.state.services[name] ??= { active: false, restarts: 0 });
     svc.restarts++;
@@ -457,7 +565,12 @@ export class MockRuntime {
       return { ok: true };
     }
     if (name === "apparmor") {
+      this.loadApparmorDir();
       svc.active = true;
+      return { ok: true };
+    }
+    if (name === "ssh") {
+      this.loadSshd(svc);
       return { ok: true };
     }
     svc.active = true;

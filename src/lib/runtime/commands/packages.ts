@@ -1,6 +1,5 @@
 /** Host package management: apt, apt-get, apt-cache, apt-mark and dpkg. */
 import type { Command, CmdCtx, CmdResult } from "../shell";
-import { binaryContent } from "../base-image";
 import { CATALOG, compareDebVersions, defaultPackages, type InstalledPackage } from "../packages";
 import { fail, ok, parseArgs } from "./util";
 
@@ -53,8 +52,7 @@ function install(ctx: CmdCtx, specs: string[], flags: Record<string, string | bo
   if (downgraded.length && !flags["allow-downgrades"]) return { stdout: out, stderr: "E: Packages were downgraded and -y was used without --allow-downgrades.\n", code: 100 };
   if (!flags.y && !flags.yes && !flags["assume-yes"]) return { stdout: out + "Do you want to continue? [Y/n] Abort.\n", code: 1 };
   for (const p of plan) {
-    pkgs[p.name] = { ...(pkgs[p.name] ?? {}), version: p.to };
-    for (const [path, label] of Object.entries(CATALOG[p.name].binaries ?? {})) ctx.rt.vfs.write(path, binaryContent(label(p.to)), { mode: "755" });
+    ctx.rt.installPackageFiles(p.name, p.to);
     out += `Get:${plan.indexOf(p) + 1} ${CATALOG[p.name].repo.split("  ")[0]} ${p.name} ${p.to} [10.2 MB]\n`;
   }
   for (const p of plan) out += `${p.from ? `Preparing to unpack .../${p.name}_${p.to}_amd64.deb ...\nUnpacking ${p.name} (${p.to}) over (${p.from}) ...` : `Selecting previously unselected package ${p.name}.\nUnpacking ${p.name} (${p.to}) ...`}\nSetting up ${p.name} (${p.to}) ...\n`;
@@ -66,7 +64,15 @@ function remove(ctx: CmdCtx, names: string[], flags: Record<string, string | boo
   const missing = names.filter((n) => !pkgs[n]);
   const present = names.filter((n) => pkgs[n]);
   let out = READING;
-  for (const n of missing) out += CATALOG[n] ? `Package '${n}' is not installed, so not removed\n` : "";
+  for (const n of missing) {
+    const entry = CATALOG[n];
+    if (!entry) continue;
+    const leftovers = [...Object.keys(entry.configFiles ?? {}), ...(entry.configDirs ?? [])].filter((f) => ctx.rt.vfs.exists(f));
+    if (purge && leftovers.length) {
+      for (const f of leftovers) if (ctx.rt.vfs.exists(f)) ctx.rt.vfs.remove(f, true);
+      out += `The following packages will be REMOVED:\n  ${n}*\nPurging configuration files for ${n} (${entry.versions[entry.versions.length - 1]}) ...\n`;
+    } else out += `Package '${n}' is not installed, so not removed\n`;
+  }
   const unknown = missing.find((n) => !CATALOG[n]);
   if (unknown) return { stdout: READING, stderr: `E: Unable to locate package ${unknown}\n`, code: 100 };
   if (!present.length) return ok(out + "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n");
@@ -76,7 +82,7 @@ function remove(ctx: CmdCtx, names: string[], flags: Record<string, string | boo
   if (!flags.y && !flags.yes && !flags["assume-yes"]) return { stdout: out + "Do you want to continue? [Y/n] Abort.\n", code: 1 };
   for (const n of present) {
     const v = pkgs[n].version;
-    ctx.rt.removePackage(n);
+    ctx.rt.removePackage(n, purge);
     out += `Removing ${n} (${v}) ...\n${purge ? `Purging configuration files for ${n} (${v}) ...\n` : ""}`;
   }
   return ok(out);
@@ -171,10 +177,11 @@ const dpkg: Command = (ctx) => {
   if (args[0] === "-l" || args[0] === "--list") {
     const pattern = args[1];
     const re = pattern ? new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$") : null;
-    const names = Object.keys(pkgs).filter((n) => !re || re.test(n)).sort();
+    const leftover = (n: string) => !pkgs[n] && [...Object.keys(CATALOG[n]?.configFiles ?? {}), ...(CATALOG[n]?.configDirs ?? [])].some((f) => ctx.rt.vfs.exists(f));
+    const names = [...Object.keys(pkgs), ...Object.keys(CATALOG).filter(leftover)].filter((n) => !re || re.test(n)).sort();
     if (pattern && !names.length) return fail(`dpkg-query: no packages found matching ${pattern}`);
     const head = "Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n||/ Name                 Version                      Architecture Description\n+++-====================-============================-============-================================\n";
-    return ok(head + names.map((n) => `${pkgs[n].held ? "hi" : "ii"}  ${n.padEnd(20)} ${pkgs[n].version.padEnd(28)} amd64        ${CATALOG[n]?.description ?? ""}`).join("\n") + "\n");
+    return ok(head + names.map((n) => `${!pkgs[n] ? "rc" : pkgs[n].held ? "hi" : "ii"}  ${n.padEnd(20)} ${(pkgs[n]?.version ?? CATALOG[n].versions[CATALOG[n].versions.length - 1]).padEnd(28)} amd64        ${CATALOG[n]?.description ?? ""}`).join("\n") + "\n");
   }
   if (args[0] === "-s" || args[0] === "--status") {
     const n = args[1];

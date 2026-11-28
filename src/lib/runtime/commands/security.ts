@@ -6,6 +6,9 @@ import { lookupImage, normalizeImage, type Severity } from "../images";
 import { decodePem, encodePem, formatSubject, makeCert, makeKey, modulusFor, sha256, subjectCN, toBase64 } from "../crypto";
 import { shortHash } from "../k8s";
 import { evaluate, loadRuleset } from "../falco";
+import { parseApparmorProfile } from "../apparmor";
+
+export { parseApparmorProfile };
 
 // ---------------------------------------------------------------------------
 // trivy
@@ -187,40 +190,6 @@ export const falco: Command = (ctx) => {
 // AppArmor
 // ---------------------------------------------------------------------------
 
-export function parseApparmorProfile(content: string, path: string): { profiles: { name: string; complain: boolean }[]; error?: string } {
-  const lines = content.split("\n");
-  const profiles: { name: string; complain: boolean }[] = [];
-  let depth = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const l = raw.replace(/#(?!include).*$/, "").trim();
-    if (!l || l.startsWith("#include") || l.startsWith("include ")) continue;
-    const m = l.match(/^(?:profile\s+)?(\S+)(?:\s+(\/\S+))?(?:\s+flags=\(([^)]*)\))?\s*\{$/);
-    if (m && (depth === 0 || l.startsWith("profile"))) {
-      if (depth === 0) {
-        const name = l.startsWith("profile") ? m[1] : m[1];
-        if (!l.startsWith("profile") && !name.startsWith("/")) return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line ${i + 1}: syntax error, unexpected TOK_ID, expecting TOK_OPEN` };
-        profiles.push({ name, complain: /complain/.test(m[3] ?? "") });
-      }
-      depth++;
-      continue;
-    }
-    if (l === "}") {
-      depth--;
-      if (depth < 0) return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line ${i + 1}: syntax error, unexpected TOK_CLOSE` };
-      continue;
-    }
-    if (depth === 0) {
-      if (/^@\{[^}]+\}\s*\+?=/.test(l) || /^abi\s/.test(l)) continue;
-      return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line ${i + 1}: syntax error, unexpected TOK_ID, expecting $end` };
-    }
-    if (!l.endsWith(",") && !l.endsWith("{")) return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line ${i + 1}: syntax error, unexpected TOK_CLOSE, expecting TOK_END_OF_RULE` };
-  }
-  if (depth !== 0) return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line ${lines.length}: syntax error, unexpected $end, expecting TOK_CLOSE` };
-  if (!profiles.length) return { profiles, error: `AppArmor parser error for ${path} in profile ${path} at line 1: syntax error, unexpected $end` };
-  return { profiles };
-}
-
 export const apparmorParser: Command = (ctx) => {
   const a = parseArgs(ctx.argv.slice(1), { bool: ["q", "r", "a", "R", "C", "complain", "replace", "add", "remove", "v", "W", "K", "T", "N", "names"], string: [] });
   if (!a.positional.length) return fail("apparmor_parser: No profiles specified");
@@ -240,12 +209,14 @@ export const apparmorParser: Command = (ctx) => {
         if (a.flags.R || a.flags.remove) {
           if (!ctx.rt.state.apparmor[prof.name]) return fail(`apparmor_parser: Unable to remove "${prof.name}".  Profile doesn't exist`);
           delete ctx.rt.state.apparmor[prof.name];
+          delete ctx.rt.state.apparmorRules?.[prof.name];
           if (a.flags.v) out += `Removal succeeded for "${prof.name}".\n`;
           continue;
         }
         const existed = !!ctx.rt.state.apparmor[prof.name];
         if (existed && a.flags.a && !a.flags.r) return fail(`Profile already exists\napparmor_parser: Unable to add "${prof.name}".  Profile already exists`);
         ctx.rt.state.apparmor[prof.name] = a.flags.C || a.flags.complain || prof.complain ? "complain" : "enforce";
+        (ctx.rt.state.apparmorRules ??= {})[prof.name] = prof.rules;
         if (a.flags.v) out += `${existed ? "Replacement" : "Addition"} succeeded for "${prof.name}".\n`;
       }
     }
@@ -296,8 +267,16 @@ function setMode(mode: "enforce" | "complain"): Command {
       if (!ctx.rt.vfs.isFile(p)) return fail(`Profile for ${f} not found, skipping`);
       const res = parseApparmorProfile(ctx.rt.vfs.read(p), p);
       if (res.error) return fail(res.error);
+      // Like the real tools, rewrite the profile flags on disk so the mode survives a reload or reboot.
+      const text = ctx.rt.vfs.read(p).replace(/^(\s*(?:profile\s+)?\S+(?:\s+\/\S+)?)(?:\s+flags=\(([^)]*)\))?(\s*\{\s*)$/m, (_m, head: string, flags: string | undefined, tail: string) => {
+        const set = (flags ?? "").split(",").map((f) => f.trim()).filter((f) => f && f !== "complain" && f !== "enforce");
+        if (mode === "complain") set.push("complain");
+        return `${head}${set.length ? ` flags=(${set.join(",")})` : ""}${tail}`;
+      });
+      ctx.rt.vfs.write(p, text);
       for (const prof of res.profiles) {
         ctx.rt.state.apparmor[prof.name] = mode;
+        (ctx.rt.state.apparmorRules ??= {})[prof.name] = prof.rules;
         out += `Setting ${p} to ${mode} mode.\n`;
       }
     }

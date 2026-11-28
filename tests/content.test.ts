@@ -3,11 +3,12 @@ import { FLASHCARDS, LABS, QUESTIONS, getLab, labsByDomain, nextLab } from "@/li
 
 describe("content registry", () => {
   test("seed sizes", () => {
-    expect(LABS).toHaveLength(60);
+    expect(LABS).toHaveLength(80);
     expect(FLASHCARDS).toHaveLength(30);
     expect(QUESTIONS).toHaveLength(20);
     expect(labsByDomain(1)).toHaveLength(30);
     expect(labsByDomain(2)).toHaveLength(30);
+    expect(labsByDomain(3)).toHaveLength(20);
   });
 
   test("ids are unique", () => {
@@ -23,6 +24,12 @@ describe("content registry", () => {
 
   test("manifests use current API versions", () => {
     const json = JSON.stringify(LABS);
-    for (const legacy of ["extensions/v1beta1", "networking.k8s.io/v1beta1", "policy/v1beta1", "PodSecurityPolicy", "apparmor.security.beta"]) expect(json).not.toContain(legacy);
+    for (const legacy of ["extensions/v1beta1", "networking.k8s.io/v1beta1", "policy/v1beta1", "PodSecurityPolicy"]) expect(json).not.toContain(legacy);
+    // The deprecated AppArmor annotation only appears in migration labs, which require it to be removed.
+    for (const lab of LABS.filter((l) => JSON.stringify(l).includes("apparmor.security.beta"))) {
+      expect(lab.tags).toContain("migration");
+      expect(JSON.stringify(lab.objectives)).toContain('"absent":true');
+      expect(lab.solution.join("\n")).not.toContain("apparmor.security.beta");
+    }
   });
 });

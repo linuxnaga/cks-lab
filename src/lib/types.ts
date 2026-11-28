@@ -78,9 +78,15 @@ export interface LabSetup {
   /** Hostname shown in the prompt (default: controlplane). */
   hostname?: string;
   /** Extra systemd services present on the node (e.g. for footprint reduction labs). */
-  services?: Record<string, { active: boolean; enabled?: boolean; port?: number; description?: string; command?: string }>;
+  services?: Record<string, { active: boolean; enabled?: boolean; masked?: boolean; port?: number; description?: string; command?: string }>;
   /** Debian packages to install at a given version, or remove (null). */
   packages?: Record<string, string | null>;
+  /** Kernel parameters whose running value differs from what the files on disk would set at boot. */
+  sysctls?: Record<string, string>;
+  /** Initial ufw firewall state. */
+  ufw?: { enabled?: boolean; incoming?: "allow" | "deny" | "reject"; outgoing?: "allow" | "deny" | "reject"; rules?: { action: "ALLOW" | "DENY" | "REJECT" | "LIMIT"; port: string; proto: "" | "tcp" | "udp"; from: string }[] };
+  /** Extra kernel modules loaded when the lab starts. */
+  modules?: string[];
   /** Simulated syscall events that the Falco engine evaluates rules against. */
   falcoEvents?: Record<string, string | number | boolean>[];
 }

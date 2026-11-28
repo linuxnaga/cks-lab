@@ -11,6 +11,7 @@ import { K8S_VERSION, NODE_IP } from "../control-plane";
 import { decodePem, fromBase64, makeCert, toBase64 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { canResolveDns, EXTERNAL_HOSTS } from "../network";
+import { confinementOf } from "../confinement";
 
 type Spec = Record<string, unknown>;
 
@@ -82,6 +83,7 @@ function podReady(p: K8sObject): string {
 function podStatus(p: K8sObject): string {
   const st = (p as Spec).status as Spec | undefined;
   const cs = (st?.containerStatuses as Spec[]) ?? [];
+  if (st?.phase === "Failed" && st.reason) return String(st.reason);
   const waiting = cs.map((c) => ((c.state as Spec | undefined)?.waiting as Spec | undefined)?.reason).find(Boolean);
   return String(waiting ?? st?.phase ?? "Pending");
 }
@@ -561,8 +563,9 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
   lines.push("Events:");
   if (!events.length) lines.push("  <none>");
   else {
-    lines.push("  Type     Reason     Age   From               Message", "  ----     ------     ----  ----               -------");
-    for (const e of events) lines.push(`  ${e.type.padEnd(9)}${e.reason.padEnd(11)}${age(new Date(e.at).toISOString(), ctx.rt.clock()).padEnd(6)}${(o.kind === "Pod" ? "kubelet" : "controller").padEnd(19)}${e.message}`);
+    const w = Math.max(11, ...events.map((e) => e.reason.length + 2));
+    lines.push(`  Type     ${"Reason".padEnd(w)}Age   From               Message`, `  ----     ${"------".padEnd(w)}----  ----               -------`);
+    for (const e of events) lines.push(`  ${e.type.padEnd(9)}${e.reason.padEnd(w)}${age(new Date(e.at).toISOString(), ctx.rt.clock()).padEnd(6)}${(o.kind === "Pod" ? "kubelet" : "controller").padEnd(19)}${e.message}`);
   }
   return lines.join("\n") + "\n";
 }
@@ -1214,6 +1217,27 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     }
   }
   const src = { pod };
+  const conf = confinementOf(ctx.rt, pod, container);
+  const store = ctx.rt.cluster.containerRuntime(pod).files;
+  Object.assign(files, store);
+  const sys = conf.syscall(bin.split("/").pop()!);
+  if (sys === "kill") return { stderr: "command terminated with exit code 159\n", code: 159 };
+  const target = args.filter((x) => !x.startsWith("-"))[0] ?? "";
+  const eperm = (msg: string) => fail(`${msg}: Operation not permitted`);
+  const writable = ((spec.volumes as Spec[]) ?? []).filter((v) => v.emptyDir).map((v) => ((container.volumeMounts as Spec[]) ?? []).find((m) => m.name === v.name)?.mountPath).filter(Boolean) as string[];
+  const readOnly = (path: string) => podReadOnly(pod, container) && !writable.some((w) => path === w || path.startsWith(w.replace(/\/$/, "") + "/"));
+  const procSys = (path: string) => (path.startsWith("/proc/sys/") ? path.slice(10).replace(/\//g, ".") : undefined);
+  /** Shared checks for a write to `path`; returns the error to print, if any. */
+  const writeError = (path: string, denied: (reason: string) => string): string | undefined => {
+    if (sys === "errno") return denied("Operation not permitted");
+    if (readOnly(path) || (procSys(path) && !conf.privileged)) return denied("Read-only file system");
+    if (!conf.file(path, "w")) return denied("Permission denied");
+    if (uid !== 0 && !path.startsWith("/tmp/") && !writable.some((w) => path.startsWith(w.replace(/\/$/, "") + "/"))) return denied("Permission denied");
+    return undefined;
+  };
+  if ((bin === "curl" || bin === "wget" || bin === "nc") && (!conf.network() || sys === "errno")) {
+    return bin === "curl" ? fail("curl: (7) Couldn't connect to server", 7) : bin === "wget" ? fail("wget: can't connect to remote host: Permission denied") : fail("nc: socket: Permission denied");
+  }
   switch (bin) {
     case "sh":
     case "bash":
@@ -1246,6 +1270,13 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     case "cat": {
       let out = "";
       for (const f of args) {
+        const key = procSys(f);
+        if (key && conf.sysctl(key) !== undefined) {
+          out += conf.sysctl(key) + "\n";
+          continue;
+        }
+        if (sys === "errno") return eperm(`cat: ${f}`);
+        if (!conf.file(f, "r")) return fail(`cat: ${f}: Permission denied`);
         if (files[f] === undefined) return fail(`cat: can't open '${f}': No such file or directory`);
         out += files[f];
       }
@@ -1267,15 +1298,72 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       return uid === 0 ? ok("root\n") : fail(`whoami: unknown uid ${uid}`);
     case "hostname":
       return ok(`${pod.metadata.name}\n`);
-    case "echo":
-      return ok(args.join(" ") + "\n");
+    case "echo": {
+      const r = args.findIndex((x) => x === ">" || x === ">>" || /^>>?\S/.test(x));
+      if (r < 0) return ok(args.join(" ") + "\n");
+      const op = args[r];
+      const append = op.startsWith(">>");
+      const path = op.replace(/^>>?/, "") || args[r + 1] || "";
+      const text = args.slice(0, r).join(" ") + "\n";
+      const err = writeError(path, (why) => `sh: 1: cannot create ${path}: ${why}`);
+      if (err) return fail(err, 2);
+      const key = procSys(path);
+      if (key) return ok();
+      store[path] = append ? (store[path] ?? files[path] ?? "") + text : text;
+      return ok();
+    }
     case "touch":
     case "mkdir":
     case "tee": {
-      const target = args.filter((x) => !x.startsWith("-"))[0] ?? "";
-      const writable = (((spec.volumes as Spec[]) ?? []).filter((v) => v.emptyDir).map((v) => ((container.volumeMounts as Spec[]) ?? []).find((m) => m.name === v.name)?.mountPath).filter(Boolean) as string[]);
-      if (podReadOnly(pod, container) && !writable.some((w) => target.startsWith(w))) return fail(`${bin}: ${target}: Read-only file system`);
+      const err = writeError(target, (why) => (bin === "touch" ? `touch: cannot touch '${target}': ${why}` : bin === "mkdir" ? `mkdir: cannot create directory '${target}': ${why}` : `tee: ${target}: ${why}`));
+      if (err) return fail(err);
+      if (bin === "touch" || bin === "tee") store[target] = store[target] ?? files[target] ?? "";
+      if (bin === "tee") store[target] = ctx.stdin;
+      return ok(bin === "tee" ? ctx.stdin : "");
+    }
+    case "rm": {
+      if (sys === "errno") return eperm(`rm: cannot remove '${target}'`);
+      if (readOnly(target)) return fail(`rm: cannot remove '${target}': Read-only file system`);
+      if (!conf.file(target, "w")) return fail(`rm: cannot remove '${target}': Permission denied`);
+      if (files[target] === undefined) return fail(`rm: cannot remove '${target}': No such file or directory`);
+      delete store[target];
       return ok();
+    }
+    case "chmod": {
+      const path = args.filter((x) => !x.startsWith("-"))[1] ?? "";
+      if (!path) return fail("chmod: missing operand");
+      if (sys === "errno") return eperm(`chmod: changing permissions of '${path}'`);
+      if (readOnly(path)) return fail(`chmod: changing permissions of '${path}': Read-only file system`);
+      if (!conf.file(path, "w")) return fail(`chmod: changing permissions of '${path}': Permission denied`);
+      if (files[path] === undefined && !["/tmp", "/etc", "/usr", "/bin"].includes(path)) return fail(`chmod: cannot access '${path}': No such file or directory`);
+      return ok();
+    }
+    case "unshare": {
+      if (sys === "errno") return fail("unshare: unshare failed: Operation not permitted");
+      const userNs = args.some((x) => x === "-r" || x === "-U" || x === "--user" || x === "--map-root-user");
+      if (!userNs && !conf.privileged) return fail("unshare: unshare failed: Operation not permitted");
+      const inner = args.filter((x) => !x.startsWith("-"));
+      if (!inner.length) return ok();
+      if (inner[0] === "whoami") return ok("root\n");
+      if (inner[0] === "id") return ok("uid=0(root) gid=0(root) groups=0(root),65534(nogroup)\n");
+      return execInPod(ctx, pod, containerName, inner, false);
+    }
+    case "mount":
+      if (sys === "errno" || !conf.privileged) return fail(`mount: ${target || "/mnt"}: permission denied.`, 32);
+      return ok();
+    case "sysctl": {
+      const names = args.filter((x) => !x.startsWith("-"));
+      if (args.includes("-w") || names.some((n) => n.includes("="))) {
+        const n = names[0]?.split("=")[0] ?? "";
+        return fail(`sysctl: setting key "${n}": Read-only file system`);
+      }
+      let out = "";
+      for (const n of names) {
+        const v = conf.sysctl(n);
+        if (v === undefined) return { stdout: out, stderr: `sysctl: cannot stat /proc/sys/${n.replace(/\./g, "/")}: No such file or directory\n`, code: 255 };
+        out += args.includes("-n") ? `${v}\n` : `${n} = ${v}\n`;
+      }
+      return ok(out);
     }
     case "ps":
       return ok(`PID   USER     TIME  COMMAND\n    1 ${uid === 0 ? "root    " : String(uid).padEnd(8)}  0:00 ${String(container.image).includes("nginx") ? "nginx: master process nginx -g daemon off;" : (container.command as string[] | undefined)?.join(" ") ?? "sleep 3600"}\n`);
@@ -1375,8 +1463,9 @@ function kSetServiceAccount(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 }
 
 function kRollout(ctx: CmdCtx, a: ParsedArgs): CmdResult {
-  const [sub, target] = a.positional;
-  const [t, n] = (target ?? "").split("/");
+  const [sub, target, second] = a.positional;
+  const [t, n] = (target ?? "").includes("/") ? (target ?? "").split("/") : [target ?? "", second];
+  if (!n) return fail(`error: you must provide a resource and a name, e.g. kubectl rollout ${sub ?? "restart"} deployment/<name>`);
   const info = resolveKind(t);
   if (!info) return fail(`error: the server doesn't have a resource type "${t}"`);
   const o = ctx.rt.cluster.get(info.kind, n, nsOf(a));
