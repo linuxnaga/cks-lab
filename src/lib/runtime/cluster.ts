@@ -927,6 +927,7 @@ export class Cluster {
       for (const pod of this.list("Pod", null)) this.reconcilePod(pod);
       if (!changed) break;
     }
+    for (const pod of this.list("Pod", null)) ((((pod as Spec).status ??= {}) as Spec).qosClass = qosClass((pod.spec ?? {}) as Spec));
     if (this.controllersUp) {
       for (const hpa of this.list("HorizontalPodAutoscaler", null)) reconcileHpa(this, hpa, (t, r) => workloadUtilization(this, t, r));
       reconcileEndpoints(this);
@@ -1443,4 +1444,19 @@ function unknownOfficialTag(image: string): string | undefined {
   if (TYPO_REPOS.has(repo)) return ref;
   const re = OFFICIAL_TAGS[repo];
   return re && !re.test(tag) ? ref : undefined;
+}
+
+/** Guaranteed when every container sets equal CPU and memory requests and limits; BestEffort when none sets any. */
+export function qosClass(spec: Spec): "Guaranteed" | "Burstable" | "BestEffort" {
+  const cs = [...(((spec.initContainers as Spec[] | undefined) ?? [])), ...(((spec.containers as Spec[] | undefined) ?? []))];
+  const res = cs.map((c) => (c.resources ?? {}) as { requests?: Record<string, string>; limits?: Record<string, string> });
+  if (res.every((r) => !Object.keys(r.requests ?? {}).length && !Object.keys(r.limits ?? {}).length)) return "BestEffort";
+  const guaranteed = res.every((r) =>
+    ["cpu", "memory"].every((k) => {
+      const lim = r.limits?.[k];
+      const req = r.requests?.[k] ?? lim;
+      return lim !== undefined && parseQuantity(lim) === parseQuantity(req!);
+    }),
+  );
+  return guaranteed ? "Guaranteed" : "Burstable";
 }

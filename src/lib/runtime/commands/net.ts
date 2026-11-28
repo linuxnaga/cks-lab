@@ -94,7 +94,7 @@ function ingressProbe(rt: MockRuntime, url: ParsedUrl): Probe | null {
         }
       }
     }
-    const svc = (match?.backend as Spec | undefined)?.service as Spec | undefined;
+    const svc = ((match?.backend as Spec | undefined)?.service ?? (!match ? (spec.defaultBackend as Spec | undefined)?.service : undefined)) as Spec | undefined;
     if (!svc) return { ok: true, status: 404, body: "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body></html>\n", ip: NODE_IP, tlsSubject: subject, tlsIssuer: issuer, selfSigned: subject === issuer };
     const port = Number((svc.port as Spec | undefined)?.number ?? 80);
     const target = resolveTarget(rt.cluster, String(svc.name), port, ns);

@@ -21,6 +21,7 @@ import { nodeAllocatable, nodeRequested, parseTaintArg, podRequests } from "../s
 import { KustomizeError, kustomizeBuild, kustomizeYaml, strategicMerge } from "../kustomize";
 import { containerScript, isSidecar, podScriptFiles, scriptFollows, scriptOutput } from "../lifecycle";
 import { parseQuantity } from "../admission";
+import { downwardFiles, podFieldValue, resourceFieldValue } from "../downward";
 
 /** The OCI runtime handler a pod runs with (runc unless its RuntimeClass names another). */
 function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
@@ -1785,6 +1786,30 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     const vol = ((spec.volumes as Spec[]) ?? []).find((v) => v.name === vm.name);
     const sec = vol?.secret as Spec | undefined;
     const cmv = vol?.configMap as Spec | undefined;
+    const dw = [vol?.downwardAPI as Spec | undefined, ...((((vol?.projected as Spec | undefined)?.sources as Spec[] | undefined) ?? []).map((x) => x.downwardAPI as Spec | undefined))].filter(Boolean) as Spec[];
+    for (const d of dw) for (const [p, v] of Object.entries(downwardFiles(pod, d.items as Spec[] | undefined, container))) files[`${vm.mountPath}/${p}`] = v;
+    for (const src of (((vol?.projected as Spec | undefined)?.sources as Spec[] | undefined) ?? [])) {
+      const ref = (src.configMap ?? src.secret) as Spec | undefined;
+      if (ref) {
+        const kind = src.configMap ? "ConfigMap" : "Secret";
+        const o = ctx.rt.cluster.get(kind, String(ref.name), pod.metadata.namespace) as Spec | undefined;
+        const items = ref.items as { key: string; path: string }[] | undefined;
+        for (const [k, v] of Object.entries((o?.data as Record<string, string>) ?? {})) {
+          const item = items?.find((i) => i.key === k);
+          if (items && !item) continue;
+          files[`${vm.mountPath}/${item?.path ?? k}`] = kind === "Secret" ? fromBase64(v) : v;
+        }
+      }
+      const sat = src.serviceAccountToken as Spec | undefined;
+      if (sat) {
+        const aud = String(sat.audience ?? "https://kubernetes.default.svc.cluster.local");
+        const exp = Number(sat.expirationSeconds ?? 3607);
+        const iat = Math.floor(ctx.rt.clock() / 1000);
+        const claims = { aud: [aud], exp: iat + exp, iat, iss: "https://kubernetes.default.svc.cluster.local", "kubernetes.io": { namespace: pod.metadata.namespace, pod: { name: pod.metadata.name }, serviceaccount: { name: sa } }, sub: `system:serviceaccount:${pod.metadata.namespace}:${sa}` };
+        const b64 = (x: string) => toBase64(x).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+        files[`${vm.mountPath}/${String(sat.path ?? "token")}`] = `${b64('{"alg":"RS256","kid":"lab"}')}.${b64(JSON.stringify(claims))}.${shortHash(pod.metadata.name + aud, 43)}`;
+      }
+    }
     if (sec) {
       const s = ctx.rt.cluster.get("Secret", String(sec.secretName), pod.metadata.namespace) as Spec | undefined;
       const items = sec.items as { key: string; path: string }[] | undefined;
@@ -1805,6 +1830,7 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     }
   }
   const env: Record<string, string> = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOSTNAME: pod.metadata.name, KUBERNETES_SERVICE_HOST: "10.96.0.1", KUBERNETES_SERVICE_PORT: "443" };
+  if (pod.metadata.labels?.["batch.kubernetes.io/job-completion-index"] !== undefined) env.JOB_COMPLETION_INDEX = pod.metadata.labels["batch.kubernetes.io/job-completion-index"];
   const started = ctx.rt.cluster.containerRuntime(pod).envSources;
   const dataOf = (kind: "Secret" | "ConfigMap", name: unknown): Record<string, string> => {
     const o = ctx.rt.cluster.get(kind, String(name), pod.metadata.namespace) as Spec | undefined;
@@ -1825,6 +1851,10 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       const v = dataOf(vf?.secretKeyRef ? "Secret" : "ConfigMap", ref.name)[String(ref.key)];
       if (v !== undefined) env[String(e.name)] = v;
     }
+    const fv = vf?.fieldRef ? podFieldValue(pod, String((vf.fieldRef as Spec).fieldPath)) : vf?.resourceFieldRef ? resourceFieldValue(pod, vf.resourceFieldRef as Spec, container) : undefined;
+    if (fv !== undefined) env[String(e.name)] = fv;
+    // $(VAR) references to earlier variables are expanded, as the kubelet does.
+    if (e.value !== undefined) env[String(e.name)] = String(e.value).replace(/\$\(([A-Za-z_][A-Za-z0-9_]*)\)/g, (m, n: string) => env[n] ?? m);
   }
   const src = { pod };
   ctx.rt.recordFalcoEvents(execEvents(ctx, pod, container, cmd, interactive, uid));
@@ -1912,6 +1942,9 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     case "id": {
       const name = (n: number) => (n === 0 ? "0(root)" : n === 101 && String(container.image).includes("nginx") ? "101(nginx)" : String(n));
       const groups = extraGroups.length ? [...new Set(extraGroups)] : [gid];
+      if (args.includes("-u")) return ok(`${uid}\n`);
+      if (args.includes("-g")) return ok(`${gid}\n`);
+      if (args.includes("-G")) return ok(`${groups.join(" ")}\n`);
       return ok(`uid=${name(uid)} gid=${name(gid)} groups=${groups.map(name).join(",")}\n`);
     }
     case "ping": {
@@ -2078,8 +2111,15 @@ function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const cs = statuses.find((x) => x.name === container.name) ?? {};
   const state = (cs.state ?? {}) as Spec;
   const last = (cs.lastState ?? {}) as Spec;
-  const env: Record<string, string> = {};
-  for (const e of (container.env as Spec[]) ?? []) if (e.value !== undefined) env[String(e.name)] = String(e.value);
+  const env: Record<string, string> = { HOSTNAME: pod.metadata.name };
+  const idx = pod.metadata.labels?.["batch.kubernetes.io/job-completion-index"];
+  if (idx !== undefined) env.JOB_COMPLETION_INDEX = idx;
+  for (const e of (container.env as Spec[]) ?? []) {
+    const vf = e.valueFrom as Spec | undefined;
+    const fv = vf?.fieldRef ? podFieldValue(pod, String((vf.fieldRef as Spec).fieldPath)) : vf?.resourceFieldRef ? resourceFieldValue(pod, vf.resourceFieldRef as Spec, container) : undefined;
+    if (fv !== undefined) env[String(e.name)] = fv;
+    if (e.value !== undefined) env[String(e.name)] = String(e.value).replace(/\$\(([A-Za-z_][A-Za-z0-9_]*)\)/g, (m, n: string) => env[n] ?? m);
+  }
   const image = String(container.image ?? "");
   const scripted = containerScript(container);
   const followed = scripted ? scriptFollows(container) : undefined;
