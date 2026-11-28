@@ -116,7 +116,7 @@ export const CKA_DOMAINS: Domain[] = [
     slug: "cluster-architecture",
     name: "Cluster Architecture, Installation & Configuration",
     weight: 25,
-    plannedLabs: 25,
+    plannedLabs: 50,
     color: "#38bdf8",
     skills: [
       { id: "rbac", name: "RBAC", description: "Roles, bindings and ServiceAccounts for people and workloads.", tags: ["rbac", "serviceaccount"] },
@@ -133,7 +133,7 @@ export const CKA_DOMAINS: Domain[] = [
     slug: "workloads-scheduling",
     name: "Workloads & Scheduling",
     weight: 15,
-    plannedLabs: 15,
+    plannedLabs: 30,
     color: "#a78bfa",
     skills: [
       { id: "deployments", name: "Deployments & Rollouts", description: "Rolling updates, rollbacks and update strategies.", tags: ["deployment", "rollout"] },
@@ -149,7 +149,7 @@ export const CKA_DOMAINS: Domain[] = [
     slug: "services-networking",
     name: "Services & Networking",
     weight: 20,
-    plannedLabs: 20,
+    plannedLabs: 40,
     color: "#34d399",
     skills: [
       { id: "services", name: "Services", description: "ClusterIP, NodePort and endpoints.", tags: ["service"] },
@@ -164,7 +164,7 @@ export const CKA_DOMAINS: Domain[] = [
     slug: "storage",
     name: "Storage",
     weight: 10,
-    plannedLabs: 10,
+    plannedLabs: 20,
     color: "#fbbf24",
     skills: [
       { id: "pv", name: "Volumes & Claims", description: "PersistentVolumes, claims, access modes and reclaim policies.", tags: ["pv", "pvc"] },
@@ -177,7 +177,7 @@ export const CKA_DOMAINS: Domain[] = [
     slug: "troubleshooting",
     name: "Troubleshooting",
     weight: 30,
-    plannedLabs: 30,
+    plannedLabs: 60,
     color: "#f87171",
     skills: [
       { id: "control-plane", name: "Control Plane", description: "Repair broken control plane components.", tags: ["control-plane"] },
@@ -197,7 +197,7 @@ export const CKAD_DOMAINS: Domain[] = [
     slug: "application-design-build",
     name: "Application Design and Build",
     weight: 20,
-    plannedLabs: 20,
+    plannedLabs: 40,
     color: "#38bdf8",
     skills: [
       { id: "jobs", name: "Jobs & CronJobs", description: "Run-to-completion and scheduled workloads.", tags: ["job", "cronjob"] },
@@ -212,7 +212,7 @@ export const CKAD_DOMAINS: Domain[] = [
     slug: "application-deployment",
     name: "Application Deployment",
     weight: 20,
-    plannedLabs: 20,
+    plannedLabs: 40,
     color: "#a78bfa",
     skills: [
       { id: "rollouts", name: "Rolling Updates", description: "Update, pause and roll back Deployments.", tags: ["rollout"] },
@@ -226,7 +226,7 @@ export const CKAD_DOMAINS: Domain[] = [
     slug: "observability-maintenance",
     name: "Application Observability and Maintenance",
     weight: 15,
-    plannedLabs: 15,
+    plannedLabs: 30,
     color: "#34d399",
     skills: [
       { id: "probes", name: "Probes & Health Checks", description: "Liveness, readiness and startup probes.", tags: ["probes"] },
@@ -241,7 +241,7 @@ export const CKAD_DOMAINS: Domain[] = [
     slug: "environment-configuration-security",
     name: "Application Environment, Configuration and Security",
     weight: 25,
-    plannedLabs: 25,
+    plannedLabs: 50,
     color: "#fbbf24",
     skills: [
       { id: "configmaps", name: "ConfigMaps", description: "Inject configuration as env vars and files.", tags: ["configmap"] },
@@ -257,7 +257,7 @@ export const CKAD_DOMAINS: Domain[] = [
     slug: "services-networking",
     name: "Services and Networking",
     weight: 20,
-    plannedLabs: 20,
+    plannedLabs: 40,
     color: "#f472b6",
     skills: [
       { id: "services", name: "Services", description: "Expose applications inside and outside the cluster.", tags: ["service"] },

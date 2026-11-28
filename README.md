@@ -41,8 +41,8 @@ src/
   data/
     labs/labs-001-020.json  CKS lab batches (20 labs per file: labs-001-020, labs-021-040, ...)
     flashcards/flashcards.json, questions/questions.json   CKS cards and questions
-    cka/labs/labs-001-020.json, cka/flashcards.json, cka/questions.json
-    ckad/labs/labs-001-020.json, ckad/flashcards.json, ckad/questions.json
+    cka/labs/labs-001-020.json ... labs-181-200.json, cka/flashcards.json, cka/questions.json
+    ckad/labs/labs-001-020.json ... labs-181-200.json, ckad/flashcards.json, ckad/questions.json
   lib/
     types.ts                Lab, Check, Flashcard, Question, UserProgress, ...
     certs.ts                The three tracks (name, exam length, pass mark, colours, id prefixes)
@@ -112,27 +112,31 @@ Levels follow `50 · L · (L − 1)` XP. Ranks unlock at 0, 2,000, 7,500, 20,000
 
 ## Content roadmap
 
-Each track plans 100–200 labs split by the curriculum weights; CKA and CKAD batches of 20 follow the weights exactly (a test enforces it).
+Each track has 200 labs split by the curriculum weights; every CKA and CKAD batch of 20 follows the weights exactly (a test enforces it), so each domain gets the same share across all ten batches.
 
-### CKA (2025 curriculum)
+### CKA (2025 curriculum): 200 labs available
 
-| Domain | Weight | Labs per batch of 20 | Available |
+| Domain | Weight | Labs per batch of 20 | Labs in total |
 | --- | --- | --- | --- |
-| 1 Cluster Architecture, Installation & Configuration | 25% | 5 | cka-001–005 |
-| 2 Workloads & Scheduling | 15% | 3 | cka-006–008 |
-| 3 Services & Networking | 20% | 4 | cka-009–012 |
-| 4 Storage | 10% | 2 | cka-013–014 |
-| 5 Troubleshooting | 30% | 6 | cka-015–020 |
+| 1 Cluster Architecture, Installation & Configuration | 25% | 5 | 50 |
+| 2 Workloads & Scheduling | 15% | 3 | 30 |
+| 3 Services & Networking | 20% | 4 | 40 |
+| 4 Storage | 10% | 2 | 20 |
+| 5 Troubleshooting | 30% | 6 | 60 |
 
-### CKAD
+Within each batch `cka-NN1`–`NN5` are domain 1, then 3 labs of domain 2, 4 of domain 3, 2 of domain 4 and 6 of domain 5 (for example cka-181–185, 186–188, 189–192, 193–194, 195–200).
 
-| Domain | Weight | Labs per batch of 20 | Available |
+### CKAD: 200 labs available
+
+| Domain | Weight | Labs per batch of 20 | Labs in total |
 | --- | --- | --- | --- |
-| 1 Application Design and Build | 20% | 4 | ckad-001–004 |
-| 2 Application Deployment | 20% | 4 | ckad-005–008 |
-| 3 Application Observability and Maintenance | 15% | 3 | ckad-009–011 |
-| 4 Application Environment, Configuration and Security | 25% | 5 | ckad-012–016 |
-| 5 Services and Networking | 20% | 4 | ckad-017–020 |
+| 1 Application Design and Build | 20% | 4 | 40 |
+| 2 Application Deployment | 20% | 4 | 40 |
+| 3 Application Observability and Maintenance | 15% | 3 | 30 |
+| 4 Application Environment, Configuration and Security | 25% | 5 | 50 |
+| 5 Services and Networking | 20% | 4 | 40 |
+
+Within each batch the order is 4, 4, 3, 5 and 4 labs per domain (for example ckad-181–184, 185–188, 189–191, 192–196, 197–200).
 
 ### CKS
 

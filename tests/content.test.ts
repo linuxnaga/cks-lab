@@ -48,6 +48,7 @@ describe("content registry", () => {
       for (const d of domains) {
         expect(flashcardsFor(c.id).some((f) => f.domain === d.id), `${c.id} D${d.id} flashcards`).toBe(true);
         expect(questionsFor(c.id).some((q) => q.domain === d.id), `${c.id} D${d.id} questions`).toBe(true);
+        expect(labsFor(c.id).filter((l) => l.domain === d.id).length, `${c.id} D${d.id} labs vs planned`).toBe(d.plannedLabs);
       }
     }
   });
