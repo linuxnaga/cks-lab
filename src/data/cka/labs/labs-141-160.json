@@ -1,0 +1,1729 @@
+[
+  {
+    "id": "cka-141",
+    "number": 141,
+    "title": "Build a Self-Contained kubeconfig for a Remote Machine",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "kubeconfig",
+      "certificates",
+      "embed-certs"
+    ],
+    "summary": "Write a kubeconfig that embeds its CA and client certificate, so it works without the files it was built from.",
+    "scenario": "The CI server needs a kubeconfig for user `ci-runner`, whose certificate and key are in `/root/ci/` (`ci-runner.crt`, `ci-runner.key`). The CI server won't have those files or the cluster CA.\n\nCreate `/root/ci/ci.kubeconfig` with:\n\n- a cluster `prod` at `https://172.30.1.2:6443` using CA `/etc/kubernetes/pki/ca.crt`,\n- a user `ci-runner` with that certificate and key,\n- a context `ci` that uses both and is the current context,\n\nwith **all certificates and the key embedded** in the file.",
+    "setup": {
+      "commands": [
+        "mkdir -p /root/ci",
+        "openssl genrsa -out /root/ci/ci-runner.key 2048",
+        "openssl req -new -key /root/ci/ci-runner.key -subj '/CN=ci-runner/O=ci' -out /root/ci/ci-runner.csr",
+        "openssl x509 -req -in /root/ci/ci-runner.csr -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial -out /root/ci/ci-runner.crt -days 365",
+        "rm -f /root/ci/ci-runner.csr"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The CA and credentials are embedded",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/ci.kubeconfig",
+            "query": "clusters[0].cluster['certificate-authority-data']",
+            "exists": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/ci.kubeconfig",
+            "query": "users[0].user['client-certificate-data']",
+            "exists": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/ci.kubeconfig",
+            "query": "users[0].user['client-key-data']",
+            "exists": true
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/ci/ci.kubeconfig",
+            "pattern": "certificate-authority: |client-certificate: |client-key: ",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The context is set up",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/ci.kubeconfig",
+            "query": "current-context",
+            "equals": "ci"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/ci.kubeconfig",
+            "query": "clusters[0].cluster.server",
+            "equals": "https://172.30.1.2:6443"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "It authenticates as ci-runner",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl --kubeconfig /root/ci/ci.kubeconfig auth whoami",
+            "matches": "Username\\s+ci-runner"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Every `kubectl config set-cluster`/`set-credentials` call takes `--kubeconfig /root/ci/ci.kubeconfig` and `--embed-certs=true`.",
+        "cost": 5
+      },
+      {
+        "text": "`set-cluster prod --server=... --certificate-authority=/etc/kubernetes/pki/ca.crt --embed-certs`, `set-credentials ci-runner --client-certificate=... --client-key=... --embed-certs`, `set-context ci --cluster=prod --user=ci-runner`, `use-context ci`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl config set-cluster prod --kubeconfig /root/ci/ci.kubeconfig --server=https://172.30.1.2:6443 --certificate-authority=/etc/kubernetes/pki/ca.crt --embed-certs=true",
+      "kubectl config set-credentials ci-runner --kubeconfig /root/ci/ci.kubeconfig --client-certificate=/root/ci/ci-runner.crt --client-key=/root/ci/ci-runner.key --embed-certs=true",
+      "kubectl config set-context ci --kubeconfig /root/ci/ci.kubeconfig --cluster=prod --user=ci-runner",
+      "kubectl config use-context ci --kubeconfig /root/ci/ci.kubeconfig",
+      "kubectl --kubeconfig /root/ci/ci.kubeconfig auth whoami"
+    ],
+    "explanation": "Without `--embed-certs`, a kubeconfig stores *paths* (`certificate-authority`, `client-certificate`, `client-key`), which break as soon as the file is copied elsewhere. Embedding stores the base64 contents in the `*-data` fields instead.\n\nAn embedded key is a credential: treat the file like a password.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-142",
+    "number": 142,
+    "title": "A RoleBinding that Can't Grant Access to Nodes",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "rbac",
+      "cluster-scoped",
+      "troubleshooting"
+    ],
+    "summary": "See why cluster-scoped resources need a ClusterRoleBinding, and fix a binding that grants nothing.",
+    "scenario": "User `capacity-bot` should read Nodes. A ClusterRole `node-reader` and a RoleBinding `node-reader` in `default` exist, but `kubectl get nodes --as capacity-bot` is forbidden.\n\nFix the access so `capacity-bot` can get, list and watch Nodes. Replace the useless RoleBinding with a binding named `node-reader` of the right kind, and don't change the ClusterRole.",
+    "setup": {
+      "resources": [
+        "\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: node-reader\nrules:\n- apiGroups: [\"\"]\n  resources: [\"nodes\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: node-reader\n  namespace: default\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: node-reader\nsubjects:\n- apiGroup: rbac.authorization.k8s.io\n  kind: User\n  name: capacity-bot\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "capacity-bot can read Nodes",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "capacity-bot",
+            "verb": "list",
+            "resource": "nodes",
+            "expect": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "capacity-bot",
+            "verb": "get",
+            "resource": "nodes",
+            "expect": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The binding is cluster-wide and the old one is gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "node-reader"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "RoleBinding",
+            "name": "node-reader",
+            "namespace": "default",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Nothing more was granted",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "capacity-bot",
+            "verb": "delete",
+            "resource": "nodes",
+            "expect": false
+          },
+          {
+            "type": "rbacCan",
+            "as": "capacity-bot",
+            "verb": "list",
+            "resource": "pods",
+            "expect": false,
+            "namespace": "default"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Nodes have no namespace. A RoleBinding only grants permissions inside its namespace, so it can never cover a cluster-scoped resource.",
+        "cost": 5
+      },
+      {
+        "text": "Delete the RoleBinding and `kubectl create clusterrolebinding node-reader --clusterrole=node-reader --user=capacity-bot`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl auth can-i list nodes --as capacity-bot",
+      "kubectl delete rolebinding node-reader -n default",
+      "kubectl create clusterrolebinding node-reader --clusterrole=node-reader --user=capacity-bot",
+      "kubectl auth can-i list nodes --as capacity-bot"
+    ],
+    "explanation": "Cluster-scoped resources (Nodes, PersistentVolumes, Namespaces, StorageClasses, CRDs, ClusterRoles...) can only be granted through a **ClusterRoleBinding**. `kubectl api-resources --namespaced=false` lists them.\n\nA RoleBinding to a ClusterRole is still useful, but only for the namespaced resources in that role.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#clusterrolebinding-example"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-143",
+    "number": 143,
+    "title": "Issue a Short-Lived, Labelled Bootstrap Token",
+    "domain": 1,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "kubeadm",
+      "bootstrap-token",
+      "nodes"
+    ],
+    "summary": "Create a bootstrap token with a description and a short lifetime for a planned node join.",
+    "scenario": "A new worker will join tomorrow morning. Security policy says join tokens must expire within **2 hours** and say what they are for.\n\n1. Create a kubeadm bootstrap token valid for **2h** with the description `worker-03 join`.\n2. Save the full `kubeadm join` command for it to `/root/join-worker-03.sh`.",
+    "setup": {},
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The token is labelled and short-lived",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubeadm token list",
+            "matches": "\\s(1h59m|2h|1h5\\d m)?.*worker-03 join"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubeadm token list",
+            "contains": "worker-03 join"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "kubeadm token create.*--ttl[ =](2h|120m|7200s)"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The join command was saved",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/join-worker-03.sh",
+            "pattern": "kubeadm join 172\\.30\\.1\\.2:6443 --token [a-z0-9]{6}\\.[a-z0-9]{16} --discovery-token-ca-cert-hash sha256:[0-9a-f]{64}"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubeadm token create` takes `--ttl` and `--description`.",
+        "cost": 5
+      },
+      {
+        "text": "Add `--print-join-command` to print the complete join command for that token: `kubeadm token create --ttl 2h --description 'worker-03 join' --print-join-command > /root/join-worker-03.sh`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubeadm token create --ttl 2h --description 'worker-03 join' --print-join-command > /root/join-worker-03.sh",
+      "kubeadm token list",
+      "cat /root/join-worker-03.sh"
+    ],
+    "explanation": "Bootstrap tokens are Secrets of type `bootstrap.kubernetes.io/token` in `kube-system`. They authenticate the new kubelet just long enough to request its own client certificate. The default TTL is 24h; shorter is better, and `kubeadm token delete <id>` revokes one early.\n\nThe `--discovery-token-ca-cert-hash` pins the cluster CA, so the new node can't be tricked into joining an impostor.",
+    "references": [
+      "https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-token/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-144",
+    "number": 144,
+    "title": "Mint a Short-Lived Token for One Audience",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "serviceaccount",
+      "tokens",
+      "audience"
+    ],
+    "summary": "Request a bound ServiceAccount token with a lifetime and an audience instead of using a long-lived Secret.",
+    "scenario": "An external backup service authenticates to Vault with a Kubernetes token. It needs a token for ServiceAccount `backup` in namespace `ops`:\n\n- valid for **1 hour**,\n- with audience **`vault`**,\n\nWrite the token to `/root/backup.token`. Don't create a token Secret.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ops\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: backup\n  namespace: ops\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A token was issued with the audience and lifetime",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/backup.token",
+            "pattern": "^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\s*$"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "kubectl create token backup.*(--audience[ =]vault)"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "kubectl create token backup.*--duration[ =](1h|60m|3600s)"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No Secret was created for it",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secrets -n ops",
+            "notContains": "service-account-token"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create token <sa>` requests a token through the TokenRequest API; nothing is stored.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create token backup -n ops --duration=1h --audience=vault > /root/backup.token`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl create token backup -n ops --duration=1h --audience=vault > /root/backup.token",
+      "cat /root/backup.token"
+    ],
+    "explanation": "Bound tokens carry an expiry (`exp`) and an audience (`aud`). Vault, configured with `audience=vault`, rejects tokens meant for the API server, and a leaked token stops working within the hour. Legacy token Secrets never expire and work against any audience, which is why they are no longer created automatically.",
+    "references": [
+      "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_token/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-145",
+    "number": 145,
+    "title": "Turn On an Extra Admission Plugin",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "apiserver",
+      "admission",
+      "static-pod"
+    ],
+    "summary": "Add an admission plugin to the API server's list without dropping the ones already enabled.",
+    "scenario": "Policy now requires every pod to pull its images fresh, so cached private images can't be used by pods without credentials.\n\nEnable the **`AlwaysPullImages`** admission plugin on the API server, keeping every plugin that is already enabled. The API server must come back healthy.",
+    "setup": {},
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "AlwaysPullImages is enabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "AlwaysPullImages"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Existing plugins stay enabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "NodeRestriction"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The API server is healthy",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`grep admission /etc/kubernetes/manifests/kube-apiserver.yaml` shows the current list: `--enable-admission-plugins=NodeRestriction`.",
+        "cost": 5
+      },
+      {
+        "text": "Append to the comma-separated list: `--enable-admission-plugins=NodeRestriction,AlwaysPullImages`. Replacing it would turn NodeRestriction off.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "grep enable-admission-plugins /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i 's/--enable-admission-plugins=NodeRestriction$/--enable-admission-plugins=NodeRestriction,AlwaysPullImages/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get pods -n kube-system"
+    ],
+    "explanation": "`AlwaysPullImages` rewrites every pod's `imagePullPolicy` to `Always`, so the kubelet checks registry credentials on each start instead of reusing an image another tenant already pulled to the node.\n\n`--enable-admission-plugins` adds to the default set; `NodeRestriction` (which limits what kubelets can modify) must stay in it.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#alwayspullimages"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-146",
+    "number": 146,
+    "title": "Place a Pod without the Scheduler",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "scheduling",
+      "nodename",
+      "static-assignment"
+    ],
+    "summary": "Assign a pod to a node directly with nodeName while the scheduler is unavailable.",
+    "scenario": "The scheduler is down for planned maintenance (don't fix it). A hotfix must run **now**.\n\nCreate pod `hotfix` in namespace `urgent` with image `nginx:1.27` so it runs on **node01** without going through the scheduler.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: urgent\n"
+      ],
+      "commands": [
+        "mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml.maintenance"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pod is bound to node01 directly",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "hotfix",
+            "query": "spec.nodeName",
+            "namespace": "urgent",
+            "equals": "node01"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "hotfix",
+            "query": "status.phase",
+            "namespace": "urgent",
+            "equals": "Running"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The scheduler is still down",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n kube-system",
+            "notContains": "kube-scheduler"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A pod created with `spec.nodeName` already set is never seen by the scheduler; the kubelet on that node starts it.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl run hotfix -n urgent --image=nginx:1.27 --overrides='{\"spec\":{\"nodeName\":\"node01\"}}'`, or write the manifest.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: Pod\nmetadata:\n  name: hotfix\n  namespace: urgent\nspec:\n  nodeName: node01\n  containers:\n  - name: hotfix\n    image: nginx:1.27\nEOF",
+      "kubectl get pod hotfix -n urgent -o wide"
+    ],
+    "explanation": "Scheduling is just setting `spec.nodeName`. Setting it yourself skips every scheduler check: resource fit, taints, affinity. The kubelet still rejects the pod if it can't run it (for example `OutOfcpu`), but taints with `NoSchedule` are not enforced.\n\nThat's how static pods and DaemonSets historically worked, and why `nodeName` is a last resort rather than a placement tool.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-147",
+    "number": 147,
+    "title": "Run a Maintenance Job on the Control Plane Node",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "jobs",
+      "tolerations",
+      "nodeselector"
+    ],
+    "summary": "Combine a node selector and a toleration so a Job runs on the tainted control plane node and nowhere else.",
+    "scenario": "Create a Job `etcd-defrag` in namespace `kube-maint` that runs `registry.k8s.io/etcd:3.5.15-0` with `sh -c \"echo defragmenting member\"`, once (no retries beyond 1, no in-place restarts).\n\nIts pod must run **on the control plane node only**.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: kube-maint\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Job targets the control plane",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "etcd-defrag",
+            "query": "spec.template.spec.nodeSelector['node-role.kubernetes.io/control-plane']",
+            "namespace": "kube-maint",
+            "equals": ""
+          },
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "etcd-defrag",
+            "query": "spec.template.spec.tolerations[?(@.key=='node-role.kubernetes.io/control-plane')].effect",
+            "namespace": "kube-maint",
+            "equals": "NoSchedule"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It completed there",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "etcd-defrag",
+            "query": "status.succeeded",
+            "namespace": "kube-maint",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n kube-maint -l job-name=etcd-defrag -o jsonpath='{.items[0].spec.nodeName}'",
+            "equals": "controlplane"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A toleration only *allows* the tainted node; a `nodeSelector` on `node-role.kubernetes.io/control-plane: \"\"` *requires* it.",
+        "cost": 10
+      },
+      {
+        "text": "Set `backoffLimit: 1` and `restartPolicy: Never`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: etcd-defrag\n  namespace: kube-maint\nspec:\n  backoffLimit: 1\n  template:\n    spec:\n      restartPolicy: Never\n      nodeSelector:\n        node-role.kubernetes.io/control-plane: \"\"\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: defrag\n        image: registry.k8s.io/etcd:3.5.15-0\n        command: [\"sh\", \"-c\", \"echo defragmenting member\"]\nEOF",
+      "kubectl get pods -n kube-maint -o wide"
+    ],
+    "explanation": "Taints and tolerations keep pods away from nodes; selectors and affinity attract pods to nodes. Dedicating a workload to a node usually needs both: the toleration to be allowed there and the selector to go nowhere else.\n\nThe control plane label has an empty value, so the selector must match `\"\"` exactly.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-148",
+    "number": 148,
+    "title": "Require SSDs, Prefer One Zone",
+    "domain": 2,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "scheduling",
+      "node-affinity",
+      "preferred"
+    ],
+    "summary": "Mix a hard node affinity rule with a weighted soft preference.",
+    "scenario": "Both nodes have SSDs (`disk=ssd`); `node01` is in `zone-a`, `controlplane` in `zone-b`.\n\nChange Deployment `render` in namespace `media` so its pods:\n\n- **must** run on nodes with `disk=ssd`,\n- **prefer** nodes in `topology.kubernetes.io/zone=zone-a` (weight 100), but may run elsewhere if needed.",
+    "setup": {
+      "commands": [
+        "kubectl label node node01 disk=ssd topology.kubernetes.io/zone=zone-a --overwrite",
+        "kubectl label node controlplane disk=ssd topology.kubernetes.io/zone=zone-b --overwrite"
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: media\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: render\n  namespace: media\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: render\n  template:\n    metadata:\n      labels:\n        app: render\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: render\n        image: ghcr.io/acme/render:2.2\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "SSD is required",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "render",
+            "query": "spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key",
+            "namespace": "media",
+            "equals": "disk"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "zone-a is preferred",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "render",
+            "query": "spec.template.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight",
+            "namespace": "media",
+            "equals": 100
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "render",
+            "query": "spec.template.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values[0]",
+            "namespace": "media",
+            "equals": "zone-a"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The pods follow the preference",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "media",
+            "selector": "app=render",
+            "min": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n media -l app=render -o jsonpath='{.items[*].spec.nodeName}'",
+            "equals": "node01 node01"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Required rules go in `requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms`; preferences in `preferredDuringSchedulingIgnoredDuringExecution` as `{weight, preference}` entries.",
+        "cost": 10
+      },
+      {
+        "text": "Weights (1-100) are added to the node's score; the highest-scoring feasible node wins.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: render\n  namespace: media\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: render\n  template:\n    metadata:\n      labels:\n        app: render\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      affinity:\n        nodeAffinity:\n          requiredDuringSchedulingIgnoredDuringExecution:\n            nodeSelectorTerms:\n            - matchExpressions:\n              - key: disk\n                operator: In\n                values: [\"ssd\"]\n          preferredDuringSchedulingIgnoredDuringExecution:\n          - weight: 100\n            preference:\n              matchExpressions:\n              - key: topology.kubernetes.io/zone\n                operator: In\n                values: [\"zone-a\"]\n      containers:\n      - name: render\n        image: ghcr.io/acme/render:2.2\nEOF",
+      "kubectl rollout status deploy render -n media",
+      "kubectl get pods -n media -o wide"
+    ],
+    "explanation": "Required rules filter nodes; preferred rules only score them. If `node01` were full, the pods would still schedule on `controlplane`, whereas a required zone rule would leave them `Pending`.\n\nSeveral preferences add up, so weights express their relative importance.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity-weight"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-149",
+    "number": 149,
+    "title": "One Gateway Listener per Hostname",
+    "domain": 3,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "gateway-api",
+      "listeners",
+      "httproute"
+    ],
+    "summary": "Create a Gateway with a listener per hostname and attach each HTTPRoute to its own listener.",
+    "scenario": "In namespace `edge`, publish two sites through one Gateway `public` (class `nginx`):\n\n- a listener `docs` (HTTP, port 80) for hostname `docs.example.com`,\n- a listener `status` (HTTP, port 80) for hostname `status.example.com`.\n\nThen create HTTPRoutes `docs` and `status` that attach to **their own listener** by name and send traffic to the Services of the same name (port 80).",
+    "setup": {
+      "resources": [
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n  name: nginx\nspec:\n  controllerName: gateway.nginx.org/nginx-gateway-controller\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: edge\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: docs\n  namespace: edge\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: docs\n  template:\n    metadata:\n      labels:\n        app: docs\n      annotations:\n        cks.lab/http-response: \"docs site\"\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: docs\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: docs\n  namespace: edge\nspec:\n  selector:\n    app: docs\n  ports:\n  - port: 80\n    targetPort: 80\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: status\n  namespace: edge\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: status\n  template:\n    metadata:\n      labels:\n        app: status\n      annotations:\n        cks.lab/http-response: \"all systems operational\"\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: status\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: status\n  namespace: edge\nspec:\n  selector:\n    app: status\n  ports:\n  - port: 80\n    targetPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Gateway has one listener per host",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Gateway",
+            "name": "public",
+            "query": "spec.listeners[?(@.name=='docs')].hostname",
+            "namespace": "edge",
+            "equals": "docs.example.com"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Gateway",
+            "name": "public",
+            "query": "spec.listeners[?(@.name=='status')].hostname",
+            "namespace": "edge",
+            "equals": "status.example.com"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Each route attaches to its listener",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "HTTPRoute",
+            "name": "docs",
+            "query": "spec.parentRefs[0].sectionName",
+            "namespace": "edge",
+            "equals": "docs"
+          },
+          {
+            "type": "resourceField",
+            "kind": "HTTPRoute",
+            "name": "status",
+            "query": "spec.parentRefs[0].sectionName",
+            "namespace": "edge",
+            "equals": "status"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Both sites are served",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://docs.example.com/",
+            "contains": "docs site"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://status.example.com/",
+            "contains": "all systems operational"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Listeners on the same port are told apart by `hostname`; each needs a unique `name`.",
+        "cost": 5
+      },
+      {
+        "text": "`parentRefs: [{name: public, sectionName: docs}]` attaches a route to one listener only, and the route inherits its hostname.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata:\n  name: public\n  namespace: edge\nspec:\n  gatewayClassName: nginx\n  listeners:\n  - name: docs\n    protocol: HTTP\n    port: 80\n    hostname: docs.example.com\n  - name: status\n    protocol: HTTP\n    port: 80\n    hostname: status.example.com\n---\napiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: docs\n  namespace: edge\nspec:\n  parentRefs:\n  - name: public\n    sectionName: docs\n  rules:\n  - backendRefs:\n    - name: docs\n      port: 80\n---\napiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: status\n  namespace: edge\nspec:\n  parentRefs:\n  - name: public\n    sectionName: status\n  rules:\n  - backendRefs:\n    - name: status\n      port: 80\nEOF",
+      "kubectl get gateway,httproute -n edge",
+      "curl -s http://docs.example.com/",
+      "curl -s http://status.example.com/"
+    ],
+    "explanation": "`sectionName` targets a single listener, so per-host settings such as TLS certificates or `allowedRoutes` can differ between sites on the same Gateway. A route without `sectionName` attaches to every listener that accepts it.\n\nThe route needs no `hostnames` of its own here: it matches the listener's hostname.",
+    "references": [
+      "https://gateway-api.sigs.k8s.io/api-types/gateway/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-150",
+    "number": 150,
+    "title": "List the Pod IPs behind a Service",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "service",
+      "endpoints",
+      "jsonpath"
+    ],
+    "summary": "Read a Service's Endpoints to see exactly which pod IPs and ports receive its traffic.",
+    "scenario": "Write the IP addresses of the **ready** pods behind Service `api` in namespace `core`, one per line and sorted, to `/root/api-endpoints.txt`. Then write the target port the Service forwards to (number only) to `/root/api-port.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: core\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: core\nspec:\n  replicas: 3\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: api\n        image: ghcr.io/acme/api:7.0\n        ports:\n        - containerPort: 9000\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: core\nspec:\n  selector:\n    app: api\n  ports:\n  - port: 80\n    targetPort: 9000\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pod IPs were recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/api-endpoints.txt",
+            "pattern": "^10\\.244\\.\\d+\\.\\d+\\n10\\.244\\.\\d+\\.\\d+\\n10\\.244\\.\\d+\\.\\d+\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The port was recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/api-port.txt",
+            "pattern": "^9000\\s*$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get endpoints api -n core -o yaml` lists `addresses` (ready) and `ports`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get endpoints api -n core -o jsonpath='{range .subsets[*].addresses[*]}{.ip}{\"\\n\"}{end}' | sort > /root/api-endpoints.txt`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get endpoints api -n core -o jsonpath='{range .subsets[*].addresses[*]}{.ip}{\"\\n\"}{end}' | sort > /root/api-endpoints.txt",
+      "kubectl get endpoints api -n core -o jsonpath='{.subsets[0].ports[0].port}' > /root/api-port.txt",
+      "cat /root/api-endpoints.txt /root/api-port.txt"
+    ],
+    "explanation": "Endpoints (and the EndpointSlices they're built from) are what kube-proxy actually programs: if an IP isn't there, it gets no traffic. The port there is the resolved `targetPort`, so named ports appear as numbers.\n\nComparing this list with `kubectl get pods -o wide` is the fastest way to confirm that a Service sees the pods you think it does.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/service/#endpoints"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-151",
+    "number": 151,
+    "title": "Open a Metrics Port with a Second Policy",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "additive",
+      "monitoring"
+    ],
+    "summary": "Add a separate NetworkPolicy to allow scraping, relying on policies being additive.",
+    "scenario": "Policy `web-from-frontend` in namespace `store` lets only the frontend reach the `web` pods on port 80. Prometheus in namespace `monitoring` now needs to scrape `web` on port **9113**.\n\nCreate a **new** NetworkPolicy `web-metrics-from-monitoring` that allows exactly that. Don't modify `web-from-frontend`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: store\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: store\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n    - containerPort: 9113\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: frontend\n  namespace: store\n  labels:\n    app: frontend\nspec:\n  containers:\n  - name: frontend\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: monitoring\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web-from-frontend\n  namespace: store\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - podSelector:\n        matchLabels:\n          app: frontend\n    ports:\n    - protocol: TCP\n      port: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Prometheus can scrape the metrics port",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "prometheus"
+            },
+            "to": "store/web",
+            "port": 9113,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Existing rules still hold",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "store",
+              "pod": "frontend"
+            },
+            "to": "store/web",
+            "port": 80,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "prometheus"
+            },
+            "to": "store/web",
+            "port": 80,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "store",
+              "pod": "frontend"
+            },
+            "to": "store/web",
+            "port": 9113,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The original policy is untouched",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "web-from-frontend",
+            "query": "spec.ingress[0].ports[0].port",
+            "namespace": "store",
+            "equals": 80
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get netpol web-from-frontend -n store -o jsonpath='{.spec.ingress[*].from[*].podSelector.matchLabels.app}'",
+            "equals": "frontend"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Policies that select the same pod are combined with OR: a connection is allowed if any of them allows it.",
+        "cost": 5
+      },
+      {
+        "text": "The new policy selects `app=web` and allows `from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]` on port 9113.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web-metrics-from-monitoring\n  namespace: store\nspec:\n  podSelector:\n    matchLabels:\n      app: web\n  policyTypes:\n  - Ingress\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: monitoring\n    ports:\n    - protocol: TCP\n      port: 9113\nEOF",
+      "kubectl get netpol -n store"
+    ],
+    "explanation": "Because policies only ever add allowances, separate policies per purpose (app traffic, monitoring, backups) are easier to review and to remove than one growing policy. No policy can *deny* what another allows; AdminNetworkPolicy, a newer cluster-scoped API, adds explicit deny rules for that.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-two-sorts-of-pod-isolation"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-152",
+    "number": 152,
+    "title": "Give a Standalone Pod a Stable DNS Name",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "dns",
+      "headless-service",
+      "hostname",
+      "subdomain"
+    ],
+    "summary": "Use a pod's hostname and subdomain with a headless Service to give it a predictable DNS record.",
+    "scenario": "A legacy app in namespace `legacy` expects its database at **`primary.db.legacy.svc.cluster.local`**. The database runs as a bare pod.\n\n1. Create a headless Service `db` (port 5432) selecting `app=db`.\n2. Create pod `db-primary` (image `postgres:16`, label `app=db`, container port 5432) so that it gets that DNS name.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: legacy\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: client\n  namespace: legacy\nspec:\n  containers:\n  - name: client\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The headless Service exists",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "db",
+            "query": "spec.clusterIP",
+            "namespace": "legacy",
+            "equals": "None"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pod has the right hostname and subdomain",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "db-primary",
+            "query": "spec.hostname",
+            "namespace": "legacy",
+            "equals": "primary"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "db-primary",
+            "query": "spec.subdomain",
+            "namespace": "legacy",
+            "equals": "db"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The name resolves to the pod",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n legacy client -- nslookup primary.db.legacy.svc.cluster.local",
+            "matches": "Address: 10\\.244\\."
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A pod's DNS name `<hostname>.<subdomain>.<ns>.svc.cluster.local` exists when a headless Service named like the subdomain selects it.",
+        "cost": 5
+      },
+      {
+        "text": "Set `spec.hostname: primary` and `spec.subdomain: db` on the pod.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: Service\nmetadata:\n  name: db\n  namespace: legacy\nspec:\n  clusterIP: None\n  selector:\n    app: db\n  ports:\n  - port: 5432\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: db-primary\n  namespace: legacy\n  labels:\n    app: db\nspec:\n  hostname: primary\n  subdomain: db\n  containers:\n  - name: postgres\n    image: postgres:16\n    ports:\n    - containerPort: 5432\nEOF",
+      "kubectl exec -n legacy client -- nslookup primary.db.legacy.svc.cluster.local"
+    ],
+    "explanation": "StatefulSets set `hostname` and `subdomain` on their pods automatically, which is where `web-0.web.ns.svc` names come from. Setting them by hand gives the same stable name to an individual pod. The record points at the pod IP, so it follows the pod when it's recreated.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pod-s-hostname-and-subdomain-fields"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-153",
+    "number": 153,
+    "title": "Reuse a Released Volume with a New Claim",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "pv",
+      "pvc",
+      "claimref",
+      "reclaim-policy"
+    ],
+    "summary": "Make a Released PersistentVolume available again and bind it to a new claim without losing its data.",
+    "scenario": "Claim `archive-old` in namespace `records` was deleted. Its volume `archive-pv` (reclaim policy `Retain`) is now `Released` and holds data that must be reused.\n\nBind `archive-pv` to a **new** claim `archive` in `records` (20Gi, `ReadWriteOnce`, StorageClass `archive`). Don't delete or recreate the PV.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: records\n",
+        "\napiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: archive-pv\nspec:\n  capacity:\n    storage: 20Gi\n  accessModes:\n  - ReadWriteOnce\n  persistentVolumeReclaimPolicy: Retain\n  storageClassName: archive\n  hostPath:\n    path: /srv/archive\n",
+        "\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: archive-old\n  namespace: records\nspec:\n  accessModes:\n  - ReadWriteOnce\n  storageClassName: archive\n  resources:\n    requests:\n      storage: 20Gi\n  volumeName: archive-pv\n"
+      ],
+      "commands": [
+        "kubectl delete pvc archive-old -n records"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The new claim is bound to the old volume",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "archive",
+            "query": "status.phase",
+            "namespace": "records",
+            "equals": "Bound"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "archive",
+            "query": "spec.volumeName",
+            "namespace": "records",
+            "equals": "archive-pv"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolume",
+            "name": "archive-pv",
+            "query": "spec.claimRef.name",
+            "equals": "archive"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The PV was kept",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolume",
+            "name": "archive-pv",
+            "query": "spec.persistentVolumeReclaimPolicy",
+            "equals": "Retain"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "^(?!.*delete pv).*"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pv archive-pv -o yaml`: a Released PV still has `spec.claimRef` pointing at the deleted claim, so nothing else can bind it.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch pv archive-pv --type json -p '[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]'` makes it Available; then create the claim with `volumeName: archive-pv`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get pv archive-pv",
+      "kubectl patch pv archive-pv --type json -p '[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]'",
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: archive\n  namespace: records\nspec:\n  accessModes:\n  - ReadWriteOnce\n  storageClassName: archive\n  resources:\n    requests:\n      storage: 20Gi\n  volumeName: archive-pv\nEOF",
+      "kubectl get pv,pvc -n records"
+    ],
+    "explanation": "`Retain` deliberately stops Kubernetes from reusing a volume automatically: the old claim's reference stays until an admin decides the data may be handed to someone else. Removing `claimRef` is that decision. Setting `volumeName` on the new claim (or pre-binding `claimRef` to it) makes sure no other pending claim grabs the volume first.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/storage/persistent-volumes/#retain"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-154",
+    "number": 154,
+    "title": "Guarantee a Single Writer with ReadWriteOncePod",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "pvc",
+      "access-modes",
+      "storage"
+    ],
+    "summary": "Use the ReadWriteOncePod access mode so only one pod in the whole cluster can mount a volume.",
+    "scenario": "The ledger database must never be opened by two pods at once, even two pods on the same node.\n\nCreate claim `ledger-db` in namespace `finance` (5Gi, StorageClass `local-path`) with the access mode that allows **exactly one pod**, then make Deployment `ledger` (1 replica) use it at `/var/lib/postgresql/data` through a volume named `data`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: finance\n",
+        "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: local-path\nprovisioner: rancher.io/local-path\nreclaimPolicy: Delete\nvolumeBindingMode: WaitForFirstConsumer\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: finance\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: ledger\n        image: postgres:16\n        ports:\n        - containerPort: 5432\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The claim allows a single pod",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "ledger-db",
+            "query": "spec.accessModes[0]",
+            "namespace": "finance",
+            "equals": "ReadWriteOncePod"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "ledger mounts it",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.volumes[?(@.name=='data')].persistentVolumeClaim.claimName",
+            "namespace": "finance",
+            "equals": "ledger-db"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].volumeMounts[?(@.name=='data')].mountPath",
+            "namespace": "finance",
+            "equals": "/var/lib/postgresql/data"
+          },
+          {
+            "type": "podCount",
+            "namespace": "finance",
+            "selector": "app=ledger",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`ReadWriteOnce` limits a volume to one **node**: several pods there could still share it. `ReadWriteOncePod` limits it to one pod.",
+        "cost": 5
+      },
+      {
+        "text": "Create the PVC, then add a `persistentVolumeClaim` volume and mount to the Deployment.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: ledger-db\n  namespace: finance\nspec:\n  accessModes:\n  - ReadWriteOncePod\n  storageClassName: local-path\n  resources:\n    requests:\n      storage: 5Gi\nEOF",
+      "kubectl patch deploy ledger -n finance --type json -p '[{\"op\":\"add\",\"path\":\"/spec/template/spec/volumes\",\"value\":[{\"name\":\"data\",\"persistentVolumeClaim\":{\"claimName\":\"ledger-db\"}}]},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/volumeMounts\",\"value\":[{\"name\":\"data\",\"mountPath\":\"/var/lib/postgresql/data\"}]}]'",
+      "kubectl rollout status deploy ledger -n finance"
+    ],
+    "explanation": "`ReadWriteOncePod` (stable since v1.29, CSI volumes only) is enforced by the scheduler: a second pod using the claim stays `Pending` instead of corrupting the data. With a Deployment that also means the default `RollingUpdate` strategy can't start the new pod before the old one stops; use `strategy: Recreate` for such workloads.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-155",
+    "number": 155,
+    "title": "The API Server Can't Find Its Serving Certificate",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "troubleshooting",
+      "apiserver",
+      "certificates",
+      "static-pod"
+    ],
+    "summary": "Trace an API server crash to a certificate path that doesn't exist and point it at the real file.",
+    "scenario": "After someone \"tidied up\" the PKI directory references, the API server no longer starts and `kubectl` can't connect.\n\nGet the API server running again with its **original** serving certificate and key. Don't generate new certificates.",
+    "setup": {
+      "commands": [
+        "sed -i 's#/etc/kubernetes/pki/apiserver\\.#/etc/kubernetes/pki/server/apiserver.#g' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The API server is healthy",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It uses the original certificate files",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "tls-cert-file",
+            "value": "/etc/kubernetes/pki/apiserver.crt"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "tls-private-key-file",
+            "value": "/etc/kubernetes/pki/apiserver.key"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "No certificate was regenerated",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -enddate",
+            "contains": "Jan 15 09:00:00 2027"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`crictl ps -a --name kube-apiserver` then `crictl logs <id>`: the error names the file it can't open.",
+        "cost": 5
+      },
+      {
+        "text": "`grep tls- /etc/kubernetes/manifests/kube-apiserver.yaml` shows `/etc/kubernetes/pki/server/apiserver.crt`; the files are directly in `/etc/kubernetes/pki/`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "crictl ps -a --name kube-apiserver",
+      "grep -- '--tls-' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "ls /etc/kubernetes/pki/apiserver.*",
+      "sed -i 's#/etc/kubernetes/pki/server/apiserver#/etc/kubernetes/pki/apiserver#g' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get pods -n kube-system"
+    ],
+    "explanation": "The API server reads its certificates once at start; a missing file is fatal (`open /etc/kubernetes/pki/server/apiserver.crt: no such file or directory`). Because the manifest also mounts `/etc/kubernetes/pki` as a hostPath, the path inside the container must be under that mount too.\n\nAlways compare a broken manifest with a backup or another control plane node before changing files on disk.",
+    "references": [
+      "https://kubernetes.io/docs/setup/best-practices/certificates/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-156",
+    "number": 156,
+    "title": "A Job that Never Starts a Pod",
+    "domain": 5,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "troubleshooting",
+      "jobs",
+      "suspend"
+    ],
+    "summary": "Find that a Job was created suspended and let it run to completion.",
+    "scenario": "Job `reindex` in namespace `search` was created an hour ago, but it has no pods and shows `0/1` completions. There are no error events.\n\nFind out why and make it run to completion. Don't recreate the Job.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: search\n",
+        "\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: reindex\n  namespace: search\nspec:\n  suspend: true\n  backoffLimit: 2\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: reindex\n        image: busybox:1.36\n        command: [\"sh\", \"-c\", \"echo reindexed 4210 documents\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Job is no longer suspended",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "reindex",
+            "query": "spec.suspend",
+            "namespace": "search",
+            "equals": false
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It completed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "reindex",
+            "query": "status.succeeded",
+            "namespace": "search",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl logs -n search job/reindex",
+            "contains": "reindexed 4210 documents"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get job reindex -n search -o yaml`: look at `spec.suspend` and the `Suspended` condition.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch job reindex -n search -p '{\"spec\":{\"suspend\":false}}'`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get job reindex -n search -o jsonpath='{.spec.suspend}'",
+      "kubectl patch job reindex -n search -p '{\"spec\":{\"suspend\":false}}'",
+      "kubectl get job reindex -n search"
+    ],
+    "explanation": "A suspended Job is a valid, idle object: no pods, no errors, and its `Suspended` condition explains why. Batch systems such as Kueue create Jobs suspended and unsuspend them when capacity is free; resuming one by hand bypasses that queue, so check who owns the Job first.\n\nSuspending a running Job deletes its active pods; resuming starts fresh ones.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/job/#suspending-a-job"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-157",
+    "number": 157,
+    "title": "An Init Container that Keeps Crashing",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "troubleshooting",
+      "init-containers",
+      "logs"
+    ],
+    "summary": "Read an init container's logs to find why a pod is stuck in Init:CrashLoopBackOff.",
+    "scenario": "The `api` pod in namespace `shop` shows `Init:CrashLoopBackOff`. The app container never starts.\n\nFind the cause in the init container's output and fix the Deployment so that the init container runs `sh -c \"echo 'migrate: applied 3 migrations'\"` and the pod starts.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      initContainers:\n      - name: migrate\n        image: busybox:1.36\n        command: [\"sh\", \"-c\", \"echo 'migrate: unknown flag --dry-rnu'; exit 2\"]\n      containers:\n      - name: api\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The init container succeeds",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.initContainers[0].command[2]",
+            "namespace": "shop",
+            "equals": "echo 'migrate: applied 3 migrations'"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The app runs",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "shop",
+            "selector": "app=api",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl logs -n shop <pod> -c migrate` shows the init container's output; add `--previous` if it has already restarted.",
+        "cost": 5
+      },
+      {
+        "text": "The message is `unknown flag --dry-rnu` and the exit code 2. Replace the command in `initContainers[0]`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n shop",
+      "kubectl logs -n shop -l app=api -c migrate",
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      initContainers:\n      - name: migrate\n        image: busybox:1.36\n        command: [\"sh\", \"-c\", \"echo 'migrate: applied 3 migrations'\"]\n      containers:\n      - name: api\n        image: nginx:1.27\nEOF",
+      "kubectl rollout status deploy api -n shop"
+    ],
+    "explanation": "Init containers must exit 0, in order, before the app containers start. A failing one restarts with back-off (`Init:CrashLoopBackOff`) under `restartPolicy: Always`, or fails the pod (`Init:Error`) under `Never`. `kubectl logs` shows the app container by default, so name the init container with `-c`.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-158",
+    "number": 158,
+    "title": "CoreDNS Runs but Nothing Resolves",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "troubleshooting",
+      "dns",
+      "coredns",
+      "service"
+    ],
+    "summary": "Find that the cluster DNS Service lost its endpoints because of a selector change, and restore it.",
+    "scenario": "Every pod suddenly fails DNS lookups with timeouts, yet the CoreDNS pods in `kube-system` are `Running` and healthy.\n\nFind the cause and restore cluster DNS. Don't restart or reconfigure CoreDNS.",
+    "setup": {
+      "resources": [
+        "\napiVersion: v1\nkind: Service\nmetadata:\n  name: kube-dns\n  namespace: kube-system\n  labels:\n    k8s-app: kube-dns\nspec:\n  clusterIP: 10.96.0.10\n  selector:\n    k8s-app: coredns\n  ports:\n  - name: dns\n    port: 53\n    protocol: UDP\n  - name: dns-tcp\n    port: 53\n    protocol: TCP\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: dns-check\n  namespace: default\nspec:\n  containers:\n  - name: dns-check\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "kube-dns selects the CoreDNS pods again",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "kube-dns",
+            "query": "spec.selector['k8s-app']",
+            "namespace": "kube-system",
+            "equals": "kube-dns"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get endpoints kube-dns -n kube-system -o jsonpath='{.subsets[0].addresses[*].ip}' | wc -w",
+            "equals": "2\n"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pods resolve names",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n default dns-check -- nslookup kubernetes.default.svc.cluster.local",
+            "contains": "Address: 10.96.0.1"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Pods send DNS to the `kube-dns` Service IP (10.96.0.10). `kubectl get endpoints kube-dns -n kube-system` is empty.",
+        "cost": 5
+      },
+      {
+        "text": "Compare the Service's selector with the CoreDNS pods' labels (`kubectl get pods -n kube-system --show-labels`): they're `k8s-app=kube-dns`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get endpoints kube-dns -n kube-system",
+      "kubectl get svc kube-dns -n kube-system -o jsonpath='{.spec.selector}'",
+      "kubectl patch svc kube-dns -n kube-system -p '{\"spec\":{\"selector\":{\"k8s-app\":\"kube-dns\"}}}'",
+      "kubectl exec -n default dns-check -- nslookup kubernetes.default.svc.cluster.local"
+    ],
+    "explanation": "The CoreDNS Deployment and the `kube-dns` Service are separate objects joined only by the label `k8s-app=kube-dns` (the name is historical). With the selector broken, the Service IP that every pod's `resolv.conf` points at has no endpoints, so queries time out while CoreDNS itself looks perfectly healthy.\n\nCheck DNS from the bottom up: pods, Service endpoints, then the Corefile.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-159",
+    "number": 159,
+    "title": "The Scheduler Won't Start after an Edit",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "troubleshooting",
+      "scheduler",
+      "static-pod",
+      "yaml"
+    ],
+    "summary": "Find a YAML syntax error in the scheduler's static pod manifest and repair it so pending pods get scheduled.",
+    "scenario": "New pods in namespace `queue` stay `Pending` with no events at all. Someone edited the scheduler's manifest this morning to raise its log level.\n\nRepair the scheduler so the pending pods are scheduled. Keep the new log level (`--v=4`).",
+    "setup": {
+      "commands": [
+        "sed -i 's/^    - --leader-elect=true$/    - --leader-elect=true\\n\\t- --v=4/' /etc/kubernetes/manifests/kube-scheduler.yaml"
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: queue\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: queue\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: worker\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The manifest parses and keeps the log level",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-scheduler",
+            "flag": "v",
+            "value": "4"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The scheduler runs",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n kube-system -l component=kube-scheduler --no-headers",
+            "contains": "Running"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Pending pods were scheduled",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "queue",
+            "selector": "app=worker",
+            "min": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Pending with *no* events means nothing is trying to schedule them. `crictl ps -a | grep scheduler` shows no scheduler container.",
+        "cost": 5
+      },
+      {
+        "text": "`journalctl -u kubelet | grep kube-scheduler` or a careful look at `/etc/kubernetes/manifests/kube-scheduler.yaml`: the new flag line is indented with a tab. YAML forbids tabs for indentation.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "grep -n 'v=4' /etc/kubernetes/manifests/kube-scheduler.yaml | cat -A",
+      "sed -i 's/^\\t- --v=4/    - --v=4/' /etc/kubernetes/manifests/kube-scheduler.yaml",
+      "kubectl get pods -n kube-system -l component=kube-scheduler",
+      "kubectl get pods -n queue"
+    ],
+    "explanation": "The kubelet silently skips a static pod manifest it can't parse; the error appears only in the kubelet's journal. Pods waiting for a scheduler get no `FailedScheduling` events, because those are written by the scheduler itself, so \"Pending without events\" points straight at it.\n\n`cat -A` shows tabs as `^I`, which makes this kind of error visible.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/"
+    ],
+    "cert": "cka"
+  },
+  {
+    "id": "cka-160",
+    "number": 160,
+    "title": "A Service on the Wrong Protocol",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "troubleshooting",
+      "service",
+      "protocols"
+    ],
+    "summary": "Spot a Service that exposes a TCP app over UDP and fix the port protocol.",
+    "scenario": "Apps in namespace `metrics` can't connect to the OpenTelemetry collector Service `telemetry` on port 4317, although its endpoints list the collector pods. The collector speaks gRPC over **TCP**.\n\nFix Service `telemetry` so TCP connections on port 4317 reach the collector.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: metrics\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: telemetry\n  namespace: metrics\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: telemetry\n  template:\n    metadata:\n      labels:\n        app: telemetry\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: telemetry\n        image: otel/opentelemetry-collector:0.110.0\n        ports:\n        - containerPort: 4317\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: telemetry\n  namespace: metrics\nspec:\n  selector:\n    app: telemetry\n  ports:\n  - port: 4317\n    targetPort: 4317\n    protocol: UDP\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: metrics\nspec:\n  containers:\n  - name: app\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Service port uses TCP",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "telemetry",
+            "query": "spec.ports[0].protocol",
+            "namespace": "metrics",
+            "equals": "TCP"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "telemetry",
+            "query": "spec.ports[0].port",
+            "namespace": "metrics",
+            "equals": 4317
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Clients connect",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n metrics app -- nc -zv -w 2 telemetry 4317",
+            "contains": "open"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get svc telemetry -n metrics` prints `4317/UDP`.",
+        "cost": 5
+      },
+      {
+        "text": "The protocol is part of the port definition. Patch `spec.ports[0].protocol` to `TCP`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get svc telemetry -n metrics",
+      "kubectl patch svc telemetry -n metrics --type json -p '[{\"op\":\"replace\",\"path\":\"/spec/ports/0/protocol\",\"value\":\"TCP\"}]'",
+      "kubectl exec -n metrics app -- nc -zv -w 2 telemetry 4317"
+    ],
+    "explanation": "Every Service port has a protocol (`TCP` by default, or `UDP`/`SCTP`), and kube-proxy only forwards that protocol. A UDP port 4317 doesn't accept TCP connections, so clients see timeouts even though selectors and endpoints are correct.\n\nOTLP collectors often expose 4317 (gRPC) and 4318 (HTTP), both TCP.",
+    "references": [
+      "https://kubernetes.io/docs/reference/networking/service-protocols/"
+    ],
+    "cert": "cka"
+  }
+]

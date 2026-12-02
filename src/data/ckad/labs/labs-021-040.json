@@ -1,0 +1,2120 @@
+[
+  {
+    "id": "ckad-021",
+    "number": 21,
+    "title": "Build, Tag and Push a Container Image",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "image",
+      "dockerfile",
+      "podman"
+    ],
+    "summary": "Fix a Dockerfile, build the image, push it to the node's registry and deploy it.",
+    "scenario": "The source of the `greeter` web app is in `/root/greeter`. Its `Dockerfile` doesn't build yet.\n\n1. Fix the Dockerfile so it builds. Keep the base image `nginx:1.27-alpine` and make the image run as user `101`.\n2. Build it with `podman` and tag it `localhost:5000/greeter:1.0`.\n3. Push the image to the registry at `localhost:5000`.\n4. Also save the image as an archive to `/root/greeter-1.0.tar`.\n5. Create Deployment `greeter` in namespace `apps` that runs `localhost:5000/greeter:1.0` with 2 replicas.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/greeter/Dockerfile",
+          "content": "FROM nginx:1.27-alpine\nCOPY site/index.htm /usr/share/nginx/html/index.html\nCOPY nginx.conf /etc/nginx/conf.d/default.conf\nUSER root\nEXPOSE 8080\n"
+        },
+        {
+          "path": "/root/greeter/site/index.html",
+          "content": "<h1>Hello from greeter</h1>\n"
+        },
+        {
+          "path": "/root/greeter/nginx.conf",
+          "content": "server {\n  listen 8080;\n  root /usr/share/nginx/html;\n}\n"
+        }
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The image was built with the right user",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "podman inspect localhost:5000/greeter:1.0 --format '{{.Config.User}}'",
+            "matches": "^101$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The image is in the registry and archived",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run pull-check --image=localhost:5000/greeter:1.0 --dry-run=client -o name",
+            "contains": "pod/pull-check"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "podman push localhost:5000/greeter:1.0"
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/greeter-1.0.tar"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "greeter runs from the pushed image",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "greeter",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "apps",
+            "equals": "localhost:5000/greeter:1.0"
+          },
+          {
+            "type": "podCount",
+            "namespace": "apps",
+            "selector": "app=greeter",
+            "min": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`podman build -t localhost:5000/greeter:1.0 /root/greeter` shows which step fails.",
+        "cost": 5
+      },
+      {
+        "text": "`COPY` sources are relative to the build context; check the file names in `/root/greeter`.",
+        "cost": 10
+      },
+      {
+        "text": "`podman push localhost:5000/greeter:1.0`, `podman save -o /root/greeter-1.0.tar localhost:5000/greeter:1.0`, then `kubectl create deployment greeter -n apps --image=localhost:5000/greeter:1.0 --replicas=2`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat /root/greeter/Dockerfile",
+      "ls /root/greeter",
+      "sed -i 's#COPY site/index.htm #COPY site/index.html #' /root/greeter/Dockerfile",
+      "sed -i 's#^USER root#USER 101#' /root/greeter/Dockerfile",
+      "podman build -t localhost:5000/greeter:1.0 /root/greeter",
+      "podman push localhost:5000/greeter:1.0",
+      "podman save -o /root/greeter-1.0.tar localhost:5000/greeter:1.0",
+      "kubectl create deployment greeter -n apps --image=localhost:5000/greeter:1.0 --replicas=2",
+      "kubectl get pods -n apps"
+    ],
+    "explanation": "Each Dockerfile instruction becomes a layer; `COPY` can only read files inside the build context (the directory you pass to `build`), so a typo in the source path fails the build at that step. `USER` sets the default user for the container process, which is what `runAsNonRoot` checks at runtime.\n\nThe kubelet pulls from a registry, never from the local `podman images` store, so an image must be pushed before a pod can use it, under the exact name (registry, repository and tag) the pod references. `podman save` produces an OCI/Docker archive for air-gapped transfer (`podman load -i` or `ctr images import`).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/images/",
+      "https://docs.docker.com/reference/dockerfile/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-022",
+    "number": 22,
+    "title": "Share Files between Containers with an emptyDir",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "multi-container",
+      "volumes",
+      "emptydir"
+    ],
+    "summary": "Add a helper container that reads what the main container writes through a shared emptyDir volume.",
+    "scenario": "Pod `reporter` in namespace `jobs` writes a status line to `/output/status.txt` every few seconds, but nothing collects it.\n\nRecreate the pod (same name and namespace) so that:\n\n1. It has an `emptyDir` volume named `shared`, mounted at `/output` in the existing `reporter` container.\n2. A second container `reader` (image `busybox:1.36`) mounts the same volume at `/input` and runs `tail -F /input/status.txt`.\n\n`kubectl logs reporter -n jobs -c reader` must show the status lines.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: jobs\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: reporter\n  namespace: jobs\nspec:\n  containers:\n  - name: reporter\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"mkdir -p /output; while true; do echo status ok >> /output/status.txt; sleep 5; done\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Both containers share an emptyDir",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "reporter",
+            "query": "spec.volumes[?(@.name=='shared')].emptyDir",
+            "namespace": "jobs",
+            "exists": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "reporter",
+            "query": "spec.containers[?(@.name=='reporter')].volumeMounts[0].mountPath",
+            "namespace": "jobs",
+            "equals": "/output"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "reporter",
+            "query": "spec.containers[?(@.name=='reader')].volumeMounts[0].mountPath",
+            "namespace": "jobs",
+            "equals": "/input"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The reader runs and sees the writer's output",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pod reporter -n jobs",
+            "matches": "reporter\\s+2/2\\s+Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec reporter -n jobs -c reader -- cat /input/status.txt",
+            "contains": "status ok"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Pods can't gain containers in place: `kubectl get pod reporter -n jobs -o yaml > /root/reporter.yaml`, edit, then `kubectl replace --force -f`.",
+        "cost": 5
+      },
+      {
+        "text": "Declare the volume once under `spec.volumes` and mount it in both containers with `volumeMounts`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl delete pod reporter -n jobs",
+      "cat <<EOF | kubectl apply -f -\napiVersion: v1\nkind: Pod\nmetadata:\n  name: reporter\n  namespace: jobs\nspec:\n  volumes:\n  - name: shared\n    emptyDir: {}\n  containers:\n  - name: reporter\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"while true; do echo status ok >> /output/status.txt; sleep 5; done\"]\n    volumeMounts:\n    - name: shared\n      mountPath: /output\n  - name: reader\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"tail -F /input/status.txt\"]\n    volumeMounts:\n    - name: shared\n      mountPath: /input\nEOF",
+      "kubectl get pod reporter -n jobs",
+      "kubectl logs reporter -n jobs -c reader"
+    ],
+    "explanation": "Containers in a pod share the network namespace but not their filesystems. An `emptyDir` volume is created when the pod is scheduled, lives as long as the pod, and can be mounted by any of its containers, possibly at different paths. It's the standard way to wire adapter and log-shipping sidecars to an application that writes files.\n\nMost of a pod's spec is immutable, so adding a container means recreating the pod (or changing the template of the Deployment that owns it).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/storage/volumes/#emptydir",
+      "https://kubernetes.io/docs/tasks/access-application-cluster/communicate-containers-same-pod-shared-volume/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-023",
+    "number": 23,
+    "title": "Stop Overlapping CronJob Runs",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "cronjob",
+      "job"
+    ],
+    "summary": "Tune a CronJob so runs never overlap, failed runs give up quickly and only a little history is kept.",
+    "scenario": "CronJob `sync` in namespace `etl` runs every 5 minutes, but a slow run sometimes overlaps the next one and duplicates data.\n\nChange it so that:\n\n1. A new run is **skipped** while the previous one is still running.\n2. Each Job retries a failing pod at most **2** times and is stopped after **240** seconds.\n3. Only the last **2** successful and **1** failed Jobs are kept.\n4. A run that could not start within **60** seconds of its scheduled time is skipped.\n\nKeep the schedule and the container unchanged.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: etl\n---\napiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: sync\n  namespace: etl\nspec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: OnFailure\n          containers:\n          - name: sync\n            image: busybox:1.36\n            command: [\"sh\", \"-c\", \"echo syncing; sleep 30\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Runs don't overlap and late starts are skipped",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.concurrencyPolicy",
+            "namespace": "etl",
+            "equals": "Forbid"
+          },
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.startingDeadlineSeconds",
+            "namespace": "etl",
+            "equals": 60
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Each Job is bounded",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.jobTemplate.spec.backoffLimit",
+            "namespace": "etl",
+            "equals": 2
+          },
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.jobTemplate.spec.activeDeadlineSeconds",
+            "namespace": "etl",
+            "equals": 240
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "History is trimmed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.successfulJobsHistoryLimit",
+            "namespace": "etl",
+            "equals": 2
+          },
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.failedJobsHistoryLimit",
+            "namespace": "etl",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Schedule and container are unchanged",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.schedule",
+            "namespace": "etl",
+            "equals": "*/5 * * * *"
+          },
+          {
+            "type": "resourceField",
+            "kind": "CronJob",
+            "name": "sync",
+            "query": "spec.jobTemplate.spec.template.spec.containers[0].image",
+            "namespace": "etl",
+            "equals": "busybox:1.36"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl explain cronjob.spec` lists `concurrencyPolicy`, `startingDeadlineSeconds` and the two history limits.",
+        "cost": 5
+      },
+      {
+        "text": "`backoffLimit` and `activeDeadlineSeconds` belong to the Job, so they go under `spec.jobTemplate.spec`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl patch cronjob sync -n etl --type=merge -p '{\"spec\":{\"concurrencyPolicy\":\"Forbid\",\"startingDeadlineSeconds\":60,\"successfulJobsHistoryLimit\":2,\"failedJobsHistoryLimit\":1,\"jobTemplate\":{\"spec\":{\"backoffLimit\":2,\"activeDeadlineSeconds\":240}}}}'",
+      "kubectl get cronjob sync -n etl -o yaml"
+    ],
+    "explanation": "`concurrencyPolicy` decides what happens when a run is due while the previous Job is still active: `Allow` (default) starts another, `Forbid` skips the new one, `Replace` kills the old one. `startingDeadlineSeconds` makes the controller skip a run it couldn't start in time (for example after controller downtime) instead of catching up.\n\nOn the Job, `backoffLimit` caps pod retries (default 6) and `activeDeadlineSeconds` is a wall-clock limit for the whole Job, after which its pods are terminated with reason `DeadlineExceeded`.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#concurrency-policy",
+      "https://kubernetes.io/docs/concepts/workloads/controllers/job/#job-termination-and-cleanup"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-024",
+    "number": 24,
+    "title": "Persist Uploads with a PersistentVolumeClaim",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "pvc",
+      "volumes",
+      "deployment"
+    ],
+    "summary": "Request storage with a PVC and mount it into a Deployment so uploads survive pod restarts.",
+    "scenario": "Deployment `uploads` in namespace `media` keeps user uploads in `/data`, which is lost every time a pod restarts.\n\n1. Create a PVC `uploads-data` in `media` requesting **2Gi** with access mode `ReadWriteOnce` from StorageClass `local-path`.\n2. Mount it at `/data` in the `uploads` container (volume name `data`).\n\nThe Deployment must run with the claim bound.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: media\n---\napiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: local-path\nprovisioner: rancher.io/local-path\nvolumeBindingMode: WaitForFirstConsumer\nreclaimPolicy: Delete\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: uploads\n  namespace: media\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: uploads\n  template:\n    metadata:\n      labels:\n        app: uploads\n    spec:\n      containers:\n      - name: uploads\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The claim is bound with the requested size",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "uploads-data",
+            "query": "spec.resources.requests.storage",
+            "namespace": "media",
+            "equals": "2Gi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "uploads-data",
+            "query": "spec.storageClassName",
+            "namespace": "media",
+            "equals": "local-path"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PersistentVolumeClaim",
+            "name": "uploads-data",
+            "query": "status.phase",
+            "namespace": "media",
+            "equals": "Bound"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment mounts the claim at /data",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "uploads",
+            "query": "spec.template.spec.volumes[?(@.name=='data')].persistentVolumeClaim.claimName",
+            "namespace": "media",
+            "equals": "uploads-data"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "uploads",
+            "query": "spec.template.spec.containers[0].volumeMounts[?(@.name=='data')].mountPath",
+            "namespace": "media",
+            "equals": "/data"
+          },
+          {
+            "type": "podCount",
+            "namespace": "media",
+            "selector": "app=uploads",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A `local-path` claim stays `Pending` until a pod uses it (`WaitForFirstConsumer`); that is expected.",
+        "cost": 5
+      },
+      {
+        "text": "Add `volumes: [{name: data, persistentVolumeClaim: {claimName: uploads-data}}]` to the pod template and a matching `volumeMounts` entry.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<EOF | kubectl apply -f -\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: uploads-data\n  namespace: media\nspec:\n  storageClassName: local-path\n  accessModes: [\"ReadWriteOnce\"]\n  resources:\n    requests:\n      storage: 2Gi\nEOF",
+      "kubectl patch deployment uploads -n media -p '{\"spec\":{\"template\":{\"spec\":{\"volumes\":[{\"name\":\"data\",\"persistentVolumeClaim\":{\"claimName\":\"uploads-data\"}}],\"containers\":[{\"name\":\"uploads\",\"volumeMounts\":[{\"name\":\"data\",\"mountPath\":\"/data\"}]}]}}}}'",
+      "kubectl get pvc,pods -n media"
+    ],
+    "explanation": "A PersistentVolumeClaim is the application's request for storage: size, access mode and class. The class's provisioner creates a matching PersistentVolume; with `volumeBindingMode: WaitForFirstConsumer` it waits until a pod using the claim is scheduled, so the volume is created on the right node.\n\n`ReadWriteOnce` means one **node** can mount it read-write, so a Deployment using it should keep to one replica (or all replicas must land on the same node); use a StatefulSet with `volumeClaimTemplates` when each replica needs its own volume.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-025",
+    "number": 25,
+    "title": "Upgrade a Helm Release and Roll It Back",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "helm",
+      "rollback"
+    ],
+    "summary": "Upgrade a release to a new chart version with extra replicas, then roll back when it misbehaves.",
+    "scenario": "Release `cache` (chart `bitnami/redis`) runs in namespace `cache`. The `bitnami` repository is already configured.\n\n1. Find the chart version the release currently runs and write it (for example `19.6.4`) to `/root/cache-version.txt`.\n2. Upgrade the release to chart version **20.1.7**, keeping the values it was installed with and setting `replicaCount=3`.\n3. The new version turns out to be incompatible: roll the release back to **revision 1**.\n\nAfter the rollback the release must run its original chart version, and `helm history` must show all three revisions.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/.config/helm/repositories.yaml",
+          "content": "apiVersion: \"\"\ngenerated: \"0001-01-01T00:00:00Z\"\nrepositories:\n- name: bitnami\n  url: https://charts.bitnami.com/bitnami\n"
+        }
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: cache\n"
+      ],
+      "commands": [
+        "helm install cache bitnami/redis -n cache --version 19.6.4 --set service.port=6379"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The original version was recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/cache-version.txt",
+            "pattern": "^19\\.6\\.4\\s*$",
+            "flags": "m"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The upgrade happened with the requested values",
+        "checks": [
+          {
+            "type": "historyMatches",
+            "pattern": "helm upgrade cache"
+          },
+          {
+            "type": "commandOutput",
+            "command": "helm get values cache -n cache --revision 2",
+            "contains": "replicaCount: 3"
+          },
+          {
+            "type": "commandOutput",
+            "command": "helm history cache -n cache",
+            "matches": "^2\\s.*redis-20\\.1\\.7"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The release was rolled back to revision 1",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "helm history cache -n cache",
+            "matches": "^3\\s.*deployed\\s+redis-19\\.6\\.4.*Rollback to 1"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cache-redis",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "cache",
+            "equals": "redis:7.2.5"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`helm list -n cache` shows the chart version in the CHART column.",
+        "cost": 5
+      },
+      {
+        "text": "`helm upgrade cache bitnami/redis -n cache --version 20.1.7 --reuse-values --set replicaCount=3`.",
+        "cost": 10
+      },
+      {
+        "text": "`helm rollback cache 1 -n cache` creates a new revision with the old manifest.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "helm list -n cache",
+      "echo 19.6.4 > /root/cache-version.txt",
+      "helm upgrade cache bitnami/redis -n cache --version 20.1.7 --reuse-values --set replicaCount=3",
+      "helm history cache -n cache",
+      "helm rollback cache 1 -n cache",
+      "helm history cache -n cache"
+    ],
+    "explanation": "Every `helm install`, `upgrade` and `rollback` writes a new revision; a rollback is not \"undo\" but a new revision whose manifest and values are copied from the old one, so the history stays complete. `--reuse-values` merges your new `--set` flags onto the previous release's values; without it Helm starts again from the chart's defaults plus only what you pass now.\n\nBecause Helm records the rendered manifest, `helm get manifest` and `helm get values --revision N` let you see exactly what any revision deployed.",
+    "references": [
+      "https://helm.sh/docs/helm/helm_upgrade/",
+      "https://helm.sh/docs/helm/helm_rollback/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-026",
+    "number": 26,
+    "title": "Tune a Rolling Update for Zero Downtime",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "rollout",
+      "deployment",
+      "strategy"
+    ],
+    "summary": "Configure maxSurge and maxUnavailable so a rollout never drops below full capacity, then roll out a new image.",
+    "scenario": "Deployment `storefront` in namespace `web` runs 4 replicas of `nginx:1.26`. During the last release, half the pods were down at once.\n\n1. Change its update strategy to `RollingUpdate` with **maxUnavailable 0** and **maxSurge 1**.\n2. Make Kubernetes wait until a new pod has been ready for **10 seconds** before counting it as available.\n3. Roll out image `nginx:1.27` and wait for the rollout to finish.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: web\nspec:\n  replicas: 4\n  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxUnavailable: 50%\n      maxSurge: 0\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.26\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The strategy keeps full capacity",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.strategy.type",
+            "namespace": "web",
+            "equals": "RollingUpdate"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.strategy.rollingUpdate.maxUnavailable",
+            "namespace": "web",
+            "equals": 0
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.strategy.rollingUpdate.maxSurge",
+            "namespace": "web",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.minReadySeconds",
+            "namespace": "web",
+            "equals": 10
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The new image is rolled out",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "web",
+            "equals": "nginx:1.27"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl rollout status deployment/storefront -n web",
+            "contains": "successfully rolled out"
+          },
+          {
+            "type": "podCount",
+            "namespace": "web",
+            "selector": "app=storefront",
+            "min": 4
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl explain deployment.spec.strategy.rollingUpdate`.",
+        "cost": 5
+      },
+      {
+        "text": "Patch the strategy and `minReadySeconds` first, then `kubectl set image deployment/storefront storefront=nginx:1.27 -n web`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl patch deployment storefront -n web -p '{\"spec\":{\"minReadySeconds\":10,\"strategy\":{\"type\":\"RollingUpdate\",\"rollingUpdate\":{\"maxUnavailable\":0,\"maxSurge\":1}}}}'",
+      "kubectl set image deployment/storefront storefront=nginx:1.27 -n web",
+      "kubectl rollout status deployment/storefront -n web"
+    ],
+    "explanation": "`maxUnavailable` is how many pods below the desired count the rollout may go; `maxSurge` is how many above it may be created. `0/1` replaces pods strictly one at a time and never reduces capacity, at the cost of a slower rollout and one extra pod's worth of resources. The defaults (`25%/25%`) trade some capacity for speed.\n\n`minReadySeconds` makes a new pod count as available only after it has stayed ready that long, which catches containers that pass their readiness probe and crash right after.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-027",
+    "number": 27,
+    "title": "Batch Several Changes into One Rollout",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "rollout",
+      "deployment"
+    ],
+    "summary": "Pause a Deployment, make several template changes, then resume so they ship as a single revision.",
+    "scenario": "Deployment `api` in namespace `prod` needs three changes that must go out **together as one rollout**:\n\n- image `nginx:1.27`\n- environment variable `LOG_LEVEL=info`\n- memory limit `256Mi`\n\nPause the Deployment, make the changes, then resume it. Exactly **one** new revision may be created by these changes.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: prod\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: nginx:1.26\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "All three changes are live",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "prod",
+            "equals": "nginx:1.27"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].env[?(@.name=='LOG_LEVEL')].value",
+            "namespace": "prod",
+            "equals": "info"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].resources.limits.memory",
+            "namespace": "prod",
+            "equals": "256Mi"
+          },
+          {
+            "type": "podCount",
+            "namespace": "prod",
+            "selector": "app=api",
+            "min": 2
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "They shipped as one revision and the Deployment is resumed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl rollout history deployment/api -n prod",
+            "matches": "^2\\s"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl rollout history deployment/api -n prod",
+            "notContains": "\n3 "
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.paused",
+            "namespace": "prod",
+            "absent": true
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "kubectl rollout pause"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl rollout pause deployment/api -n prod` stops new ReplicaSets from being created.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl set image`, `kubectl set env` and `kubectl set resources` while paused, then `kubectl rollout resume`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl rollout pause deployment/api -n prod",
+      "kubectl set image deployment/api api=nginx:1.27 -n prod",
+      "kubectl set env deployment/api LOG_LEVEL=info -n prod",
+      "kubectl set resources deployment/api -n prod --limits=memory=256Mi",
+      "kubectl rollout resume deployment/api -n prod",
+      "kubectl rollout status deployment/api -n prod",
+      "kubectl rollout history deployment/api -n prod"
+    ],
+    "explanation": "Every change to the pod template normally starts a rollout and a new revision. While a Deployment is paused, the controller still records template changes but doesn't act on them; `resume` then rolls out the combined template once. That avoids three back-to-back rollouts (and three intermediate states that were never tested together) and keeps `rollout undo` meaningful.\n\nPaused Deployments also ignore `rollout undo`, so remember to resume.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#pausing-and-resuming-a-deployment"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-028",
+    "number": 28,
+    "title": "Generate a ConfigMap and Labels with Kustomize",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "kustomize",
+      "configmap"
+    ],
+    "summary": "Write a kustomization that generates a hashed ConfigMap from a file, prefixes names and labels everything.",
+    "scenario": "The manifests for the `quotes` app are in `/root/quotes`: `deployment.yaml` and `app.properties`.\n\nCreate `/root/quotes/kustomization.yaml` so that `kubectl apply -k /root/quotes`:\n\n1. deploys into namespace `quotes`;\n2. prefixes every name with `prod-`;\n3. adds the label `env: prod` to every resource **and** the pod selector/template;\n4. generates a ConfigMap `quotes-config` from `app.properties` (the Deployment already mounts a ConfigMap called `quotes-config`).\n\nThen apply it.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/quotes/deployment.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: quotes\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: quotes\n  template:\n    metadata:\n      labels:\n        app: quotes\n    spec:\n      containers:\n      - name: quotes\n        image: nginx:1.27\n        volumeMounts:\n        - name: config\n          mountPath: /etc/quotes\n      volumes:\n      - name: config\n        configMap:\n          name: quotes-config\n"
+        },
+        {
+          "path": "/root/quotes/app.properties",
+          "content": "quotes.source=internal\nquotes.cache.ttl=60\n"
+        }
+      ],
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: quotes\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The kustomization renders the requested changes",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl kustomize /root/quotes",
+            "contains": "name: prod-quotes"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl kustomize /root/quotes",
+            "matches": "name: prod-quotes-config-[a-z0-9]{10}"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl kustomize /root/quotes",
+            "contains": "env: prod"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It was applied",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "prod-quotes",
+            "query": "metadata.labels.env",
+            "namespace": "quotes",
+            "equals": "prod"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "prod-quotes",
+            "query": "spec.selector.matchLabels.env",
+            "namespace": "quotes",
+            "equals": "prod"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "prod-quotes",
+            "query": "spec.template.spec.volumes[0].configMap.name",
+            "namespace": "quotes",
+            "matches": "^prod-quotes-config-[a-z0-9]{10}$"
+          },
+          {
+            "type": "podCount",
+            "namespace": "quotes",
+            "selector": "env=prod",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Fields: `namespace`, `namePrefix`, `labels` (with `includeSelectors: true`) or `commonLabels`, `resources`, `configMapGenerator`.",
+        "cost": 10
+      },
+      {
+        "text": "A generated ConfigMap gets a content-hash suffix and kustomize rewrites references to it in the Deployment.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<EOF > /root/quotes/kustomization.yaml\napiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnamespace: quotes\nnamePrefix: prod-\nlabels:\n- pairs:\n    env: prod\n  includeSelectors: true\n  includeTemplates: true\nresources:\n- deployment.yaml\nconfigMapGenerator:\n- name: quotes-config\n  files:\n  - app.properties\nEOF",
+      "kubectl kustomize /root/quotes",
+      "kubectl apply -k /root/quotes",
+      "kubectl get deploy,cm,pods -n quotes"
+    ],
+    "explanation": "`configMapGenerator` builds a ConfigMap from files or literals and appends a hash of its content to the name. Because kustomize also rewrites every reference to it, changing `app.properties` produces a new ConfigMap name, which changes the pod template and triggers a rollout: config changes become regular, revertible deployments.\n\n`labels` with `includeSelectors: true` (or the older `commonLabels`) also changes selectors, which are immutable on an existing Deployment, so decide on selector labels before the first apply.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/#configmapgenerator"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-029",
+    "number": 29,
+    "title": "Keep Unready Pods out of the Service",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "probes",
+      "readiness",
+      "service"
+    ],
+    "summary": "Add a readiness probe so pods only receive traffic once they can serve it, and fix the one that can't.",
+    "scenario": "Service `search` in namespace `search` sends traffic to every pod of Deployment `search`, including pods that are still warming up.\n\n1. Add an HTTP **readiness** probe to the `search` container: `GET /healthz` on port 80, every 5 seconds, after an initial delay of 3 seconds.\n2. The pods must become ready; the image serves `/healthz` only if the probe uses the right port name or number.\n\n`kubectl get endpoints search -n search` must list the pods once they are ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: search\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: search\n  namespace: search\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: search\n  template:\n    metadata:\n      labels:\n        app: search\n    spec:\n      containers:\n      - name: search\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n        command: [\"sh\", \"-c\", \"mkdir -p /usr/share/nginx/html && echo ok > /usr/share/nginx/html/healthz && nginx -g 'daemon off;'\"]\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: search\n  namespace: search\nspec:\n  selector:\n    app: search\n  ports:\n  - port: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The readiness probe is configured",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "search",
+            "query": "spec.template.spec.containers[0].readinessProbe.httpGet.path",
+            "namespace": "search",
+            "equals": "/healthz"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "search",
+            "query": "spec.template.spec.containers[0].readinessProbe.periodSeconds",
+            "namespace": "search",
+            "equals": 5
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "search",
+            "query": "spec.template.spec.containers[0].readinessProbe.initialDelaySeconds",
+            "namespace": "search",
+            "equals": 3
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pods are ready and back in the Service",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "search",
+            "selector": "app=search",
+            "min": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get endpoints search -n search",
+            "matches": "search\\s+10\\.244\\.\\d+\\.\\d+:80,10\\.244"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A failing readiness probe never restarts the container; it only removes the pod from Service endpoints.",
+        "cost": 5
+      },
+      {
+        "text": "Use `port: 80` (or the container port's name, if it has one) in `httpGet`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl patch deployment search -n search -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"search\",\"readinessProbe\":{\"httpGet\":{\"path\":\"/healthz\",\"port\":80},\"initialDelaySeconds\":3,\"periodSeconds\":5}}]}}}}'",
+      "kubectl rollout status deployment/search -n search",
+      "kubectl get endpoints search -n search"
+    ],
+    "explanation": "Readiness answers \"should this pod get traffic right now?\". While it fails, the endpoints controller lists the pod under `notReadyAddresses`, so Services and Ingresses skip it, but the container keeps running. Liveness answers \"is it stuck?\" and restarts the container when it fails, so the two probes should check different things: a liveness probe that depends on a database will restart every pod during a database outage.\n\nDuring a rolling update, readiness also decides when a new pod counts as available, which is what makes the rollout wait instead of replacing every pod with a broken one.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-readiness-probes"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-030",
+    "number": 30,
+    "title": "Give a Slow-Starting App a Startup Probe",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "probes",
+      "startup",
+      "liveness"
+    ],
+    "summary": "A liveness probe kills an app before it finishes starting; protect start-up with a startup probe instead of weakening liveness.",
+    "scenario": "Deployment `ledger` in namespace `finance` takes up to two minutes to start. Its liveness probe (`tcpSocket` on port 80, `initialDelaySeconds: 5`, `periodSeconds: 10`, `failureThreshold: 3`) kills it in a loop.\n\n1. Add a **startup probe** that checks the same TCP port every 10 seconds and allows up to **12** failures (2 minutes).\n2. Leave the liveness probe exactly as it is.\n\nThe pods must run without restarts.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: finance\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: finance\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n      annotations:\n        cks.lab/startup-seconds: 90\n    spec:\n      containers:\n      - name: ledger\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n        livenessProbe:\n          tcpSocket:\n            port: 80\n          initialDelaySeconds: 5\n          periodSeconds: 10\n          failureThreshold: 3\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A startup probe covers the start-up window",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].startupProbe.tcpSocket.port",
+            "namespace": "finance",
+            "equals": 80
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].startupProbe.failureThreshold",
+            "namespace": "finance",
+            "equals": 12
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].startupProbe.periodSeconds",
+            "namespace": "finance",
+            "equals": 10
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Liveness is unchanged",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].livenessProbe.initialDelaySeconds",
+            "namespace": "finance",
+            "equals": 5
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].livenessProbe.failureThreshold",
+            "namespace": "finance",
+            "equals": 3
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The pods run",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "finance",
+            "selector": "app=ledger",
+            "min": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n finance -l app=ledger --no-headers",
+            "matches": "1/1\\s+Running\\s+0\\s"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Liveness and readiness probes don't start until the startup probe has succeeded once.",
+        "cost": 5
+      },
+      {
+        "text": "`failureThreshold x periodSeconds` is the maximum start-up time.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl describe pod -n finance -l app=ledger | grep -A3 Liveness",
+      "kubectl patch deployment ledger -n finance -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"ledger\",\"startupProbe\":{\"tcpSocket\":{\"port\":80},\"periodSeconds\":10,\"failureThreshold\":12}}]}}}}'",
+      "kubectl rollout status deployment/ledger -n finance",
+      "kubectl get pods -n finance"
+    ],
+    "explanation": "Before startup probes, slow applications were handled with a large `initialDelaySeconds` on the liveness probe, which also delays detecting a real hang after every restart. A startup probe runs only until it succeeds; until then liveness and readiness are suspended. Afterwards the liveness probe runs with its normal, tight settings.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-startup-probes"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-031",
+    "number": 31,
+    "title": "Find the Most-Restarted Pod and Its Events",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "debugging",
+      "events",
+      "kubectl"
+    ],
+    "summary": "Use sorting and field selectors to find the unstable pod in a namespace and save its warning events.",
+    "scenario": "Namespace `checkout` runs several pods; one of them restarts repeatedly.\n\n1. Write the name of the pod with the **most restarts** in `checkout` to `/root/unstable-pod.txt`.\n2. Write all **Warning** events of namespace `checkout` to `/root/checkout-warnings.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: checkout\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: cart-api\n  namespace: checkout\nspec:\n  containers:\n  - name: cart-api\n    image: nginx:1.27\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: cart-worker\n  namespace: checkout\nspec:\n  containers:\n  - name: cart-worker\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"echo connecting to queue; exit 1\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: payments\n  namespace: checkout\nspec:\n  containers:\n  - name: payments\n    image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The unstable pod was identified",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/unstable-pod.txt",
+            "pattern": "^cart-worker\\s*$",
+            "flags": "m"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Warning events were saved",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/checkout-warnings.txt",
+            "pattern": "Warning"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/checkout-warnings.txt",
+            "pattern": "cart-worker"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pods -n checkout --sort-by=.status.containerStatuses[0].restartCount` sorts ascending: the last line is the answer.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get events -n checkout --field-selector type=Warning`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n checkout --sort-by=.status.containerStatuses[0].restartCount",
+      "kubectl get pods -n checkout --sort-by=.status.containerStatuses[0].restartCount --no-headers | tail -1 | awk '{print $1}' > /root/unstable-pod.txt",
+      "kubectl get events -n checkout --field-selector type=Warning > /root/checkout-warnings.txt",
+      "cat /root/unstable-pod.txt /root/checkout-warnings.txt"
+    ],
+    "explanation": "`--sort-by` takes a JSONPath into each object and works with any field, which beats scanning tables by eye: `.status.containerStatuses[0].restartCount` for restarts, `.metadata.creationTimestamp` for age, `.lastTimestamp` for events. Events are namespaced, kept for one hour by default, and filterable by `type`, `reason` and `involvedObject.name` with `--field-selector`.",
+    "references": [
+      "https://kubernetes.io/docs/reference/kubectl/quick-reference/#viewing-and-finding-resources"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-032",
+    "number": 32,
+    "title": "Mount One Secret Key as a Read-Only File",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secret",
+      "volumes"
+    ],
+    "summary": "Project a single key of a Secret to a specific file path with restrictive permissions.",
+    "scenario": "The `billing` app in namespace `billing` expects its API key in the file `/etc/billing/api.key`. Secret `billing-credentials` holds the key under `api-key` (and other keys the app must not see).\n\nUpdate Deployment `billing` so that:\n\n1. only the `api-key` entry of the Secret is mounted, as file `api.key` in directory `/etc/billing`;\n2. the file has mode `0400`;\n3. the volume is mounted read-only.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: billing\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: billing-credentials\n  namespace: billing\ntype: Opaque\nstringData:\n  api-key: sk-live-7f3a9c2e\n  db-password: Pa55w0rd-billing\n  admin-token: adm-91c3\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing\n  namespace: billing\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: billing\n  template:\n    metadata:\n      labels:\n        app: billing\n    spec:\n      containers:\n      - name: billing\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Only the api-key entry is projected",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.volumes[0].secret.secretName",
+            "namespace": "billing",
+            "equals": "billing-credentials"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.volumes[0].secret.items[0].key",
+            "namespace": "billing",
+            "equals": "api-key"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.volumes[0].secret.items[0].path",
+            "namespace": "billing",
+            "equals": "api.key"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Permissions and mount are locked down",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.volumes[0].secret.defaultMode",
+            "namespace": "billing",
+            "equals": 256
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.containers[0].volumeMounts[0].mountPath",
+            "namespace": "billing",
+            "equals": "/etc/billing"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.containers[0].volumeMounts[0].readOnly",
+            "namespace": "billing",
+            "equals": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The app sees exactly one file",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec deploy/billing -n billing -- cat /etc/billing/api.key",
+            "contains": "sk-live-7f3a"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec deploy/billing -n billing -- ls /etc/billing",
+            "matches": "^api\\.key\\s*$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`items: [{key: api-key, path: api.key}]` under `volumes[].secret` limits which keys become files.",
+        "cost": 5
+      },
+      {
+        "text": "Modes are octal in YAML (`0400`) but JSON has no octal: use decimal `256` in a JSON patch.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl patch deployment billing -n billing -p '{\"spec\":{\"template\":{\"spec\":{\"volumes\":[{\"name\":\"creds\",\"secret\":{\"secretName\":\"billing-credentials\",\"defaultMode\":256,\"items\":[{\"key\":\"api-key\",\"path\":\"api.key\"}]}}],\"containers\":[{\"name\":\"billing\",\"volumeMounts\":[{\"name\":\"creds\",\"mountPath\":\"/etc/billing\",\"readOnly\":true}]}]}}}}'",
+      "kubectl rollout status deployment/billing -n billing",
+      "kubectl exec deploy/billing -n billing -- ls /etc/billing"
+    ],
+    "explanation": "A Secret volume turns each key into a file; `items` selects keys and renames them, so a container gets exactly the credentials it needs. `defaultMode` (or a per-item `mode`) sets the file permissions; `0400` is 256 in decimal, which is how it shows up in JSON output.\n\nMounted Secrets are kept on tmpfs and updated in place when the Secret changes (unless mounted with `subPath`), whereas environment variables from Secrets are fixed at container start and visible to anything that can read the process environment.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#projection-of-secret-keys-to-specific-paths"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-033",
+    "number": 33,
+    "title": "Default Requests and Limits with a LimitRange",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "limitrange",
+      "resources"
+    ],
+    "summary": "Give every container in a namespace default requests and limits, and cap what a single container may ask for.",
+    "scenario": "Developers keep deploying containers without resources into namespace `sandbox`.\n\n1. Create a LimitRange `container-defaults` in `sandbox` for type `Container` with:\n   - default request `100m` CPU / `128Mi` memory,\n   - default limit `500m` CPU / `256Mi` memory,\n   - maximum `1` CPU / `512Mi` memory.\n2. Recreate pod `scratch` (already running without resources) so that it picks up the defaults.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sandbox\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: scratch\n  namespace: sandbox\nspec:\n  containers:\n  - name: scratch\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The LimitRange has the requested values",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "container-defaults",
+            "query": "spec.limits[0].type",
+            "namespace": "sandbox",
+            "equals": "Container"
+          },
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "container-defaults",
+            "query": "spec.limits[0].defaultRequest.cpu",
+            "namespace": "sandbox",
+            "equals": "100m"
+          },
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "container-defaults",
+            "query": "spec.limits[0].default.memory",
+            "namespace": "sandbox",
+            "equals": "256Mi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "container-defaults",
+            "query": "spec.limits[0].max.cpu",
+            "namespace": "sandbox",
+            "equals": "1"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "scratch received the defaults",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "scratch",
+            "query": "spec.containers[0].resources.requests.memory",
+            "namespace": "sandbox",
+            "equals": "128Mi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "scratch",
+            "query": "spec.containers[0].resources.limits.cpu",
+            "namespace": "sandbox",
+            "equals": "500m"
+          },
+          {
+            "type": "podCount",
+            "namespace": "sandbox",
+            "min": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Oversized containers are rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run big -n sandbox --image=nginx:1.27 --dry-run=server --overrides='{\"spec\":{\"containers\":[{\"name\":\"big\",\"image\":\"nginx:1.27\",\"resources\":{\"limits\":{\"cpu\":\"2\"}}}]}}'",
+            "contains": "maximum cpu usage per Container is 1"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl explain limitrange.spec.limits`: `default` is the default limit, `defaultRequest` the default request.",
+        "cost": 5
+      },
+      {
+        "text": "Defaults are applied by admission when a pod is created; existing pods keep what they had.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<EOF | kubectl apply -f -\napiVersion: v1\nkind: LimitRange\nmetadata:\n  name: container-defaults\n  namespace: sandbox\nspec:\n  limits:\n  - type: Container\n    defaultRequest:\n      cpu: 100m\n      memory: 128Mi\n    default:\n      cpu: 500m\n      memory: 256Mi\n    max:\n      cpu: \"1\"\n      memory: 512Mi\nEOF",
+      "kubectl get pod scratch -n sandbox -o yaml > /root/scratch.yaml",
+      "kubectl delete pod scratch -n sandbox",
+      "kubectl run scratch -n sandbox --image=busybox:1.36 -- sleep 3600",
+      "kubectl get pod scratch -n sandbox -o jsonpath='{.spec.containers[0].resources}'"
+    ],
+    "explanation": "The LimitRanger admission plugin mutates new pods: containers without requests or limits get the namespace defaults, and containers that exceed `max` (or go below `min`) are rejected. It's the usual companion to a ResourceQuota on CPU/memory, because once such a quota exists every pod *must* specify requests and limits, and LimitRange defaults make that automatic.\n\nAdmission only runs on create and update, so pods that already exist are untouched.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/policy/limit-range/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-034",
+    "number": 34,
+    "title": "Let an App Read Only Its Own ConfigMaps",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "rbac",
+      "serviceaccount",
+      "configmap"
+    ],
+    "summary": "Create a ServiceAccount whose token can read two named ConfigMaps and nothing else, and run the app with it.",
+    "scenario": "The `notifier` app in namespace `alerts` reads its configuration from the Kubernetes API at runtime.\n\n1. Create ServiceAccount `notifier` in `alerts`.\n2. Allow it to `get` and `watch` **only** the ConfigMaps `notifier-config` and `notifier-templates` in `alerts` (Role `notifier-config-reader`, RoleBinding of the same name).\n3. Run Deployment `notifier` with that ServiceAccount.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: alerts\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notifier-config\n  namespace: alerts\ndata:\n  channel: \"#oncall\"\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notifier-templates\n  namespace: alerts\ndata:\n  page.tmpl: \"{{ .Alert }} fired\"\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: db-config\n  namespace: alerts\ndata:\n  host: db.internal\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: notifier\n  namespace: alerts\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: notifier\n  template:\n    metadata:\n      labels:\n        app: notifier\n    spec:\n      containers:\n      - name: notifier\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "notifier can read its two ConfigMaps",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:alerts:notifier",
+            "verb": "get",
+            "resource": "configmaps",
+            "expect": true,
+            "namespace": "alerts",
+            "name": "notifier-config"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:alerts:notifier",
+            "verb": "watch",
+            "resource": "configmaps",
+            "expect": true,
+            "namespace": "alerts",
+            "name": "notifier-templates"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "…and nothing else",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:alerts:notifier",
+            "verb": "get",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "alerts",
+            "name": "db-config"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:alerts:notifier",
+            "verb": "list",
+            "resource": "configmaps",
+            "expect": false,
+            "namespace": "alerts"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:alerts:notifier",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "alerts"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The Deployment runs as notifier",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "notifier",
+            "query": "spec.template.spec.serviceAccountName",
+            "namespace": "alerts",
+            "equals": "notifier"
+          },
+          {
+            "type": "podCount",
+            "namespace": "alerts",
+            "selector": "app=notifier",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`--resource-name` restricts a rule to specific objects: `kubectl create role notifier-config-reader -n alerts --verb=get,watch --resource=configmaps --resource-name=notifier-config --resource-name=notifier-templates`.",
+        "cost": 10
+      },
+      {
+        "text": "`list` can't be limited by name, so it stays out.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl set serviceaccount deployment notifier notifier -n alerts`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl create serviceaccount notifier -n alerts",
+      "kubectl create role notifier-config-reader -n alerts --verb=get,watch --resource=configmaps --resource-name=notifier-config --resource-name=notifier-templates",
+      "kubectl create rolebinding notifier-config-reader -n alerts --role=notifier-config-reader --serviceaccount=alerts:notifier",
+      "kubectl set serviceaccount deployment notifier notifier -n alerts",
+      "kubectl auth can-i get configmaps/db-config -n alerts --as=system:serviceaccount:alerts:notifier"
+    ],
+    "explanation": "`resourceNames` narrows a rule to named objects. It works for `get`, `watch` (with a field selector on the name), `update`, `patch` and `delete`, but not for `list` or `create`, because those requests don't carry a single name.\n\nRunning each app under its own ServiceAccount instead of `default` means a compromised pod only gets the permissions that app needs, and makes audit logs show which workload did what.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-035",
+    "number": 35,
+    "title": "Make a Pod Pass the Restricted Pod Security Standard",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "pod-security",
+      "securitycontext",
+      "admission"
+    ],
+    "summary": "A namespace enforces the restricted profile; fix a Deployment's security context until its pods are admitted.",
+    "scenario": "Namespace `secure` enforces Pod Security Standard `restricted`. Deployment `web` (image `nginxinc/nginx-unprivileged:1.27`) exists but has **no pods**: the ReplicaSet can't create them.\n\nFix the Deployment's pod template so its pods are admitted and run. Don't change the namespace labels.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: secure\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: secure\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginxinc/nginx-unprivileged:1.27\n        ports:\n        - containerPort: 8080\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The namespace still enforces restricted",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "secure",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "restricted"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pod template is restricted-compliant",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+            "namespace": "secure",
+            "equals": false
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "spec.template.spec.containers[0].securityContext.capabilities.drop",
+            "namespace": "secure",
+            "includes": "ALL"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get deploy web -n secure -o jsonpath='{.spec.template.spec.securityContext.runAsNonRoot}{.spec.template.spec.containers[0].securityContext.runAsNonRoot}'",
+            "contains": "true"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get deploy web -n secure -o jsonpath='{.spec.template.spec.securityContext.seccompProfile.type}{.spec.template.spec.containers[0].securityContext.seccompProfile.type}'",
+            "contains": "RuntimeDefault"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "web runs",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "secure",
+            "selector": "app=web",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe rs -n secure` (or `kubectl get events -n secure`) shows the `FailedCreate` message listing each violation.",
+        "cost": 5
+      },
+      {
+        "text": "restricted needs: `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `runAsNonRoot: true` and `seccompProfile.type: RuntimeDefault`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl apply --dry-run=server` on a pod with the same spec shows the violations instantly.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get events -n secure --field-selector reason=FailedCreate",
+      "kubectl patch deployment web -n secure -p '{\"spec\":{\"template\":{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"web\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}}}'",
+      "kubectl rollout status deployment/web -n secure",
+      "kubectl get pods -n secure"
+    ],
+    "explanation": "Pod Security Admission checks pods, not Deployments: a non-compliant Deployment is accepted (with a warning), and the failure only appears as `FailedCreate` events on its ReplicaSet, so \"Deployment exists, no pods\" is the typical symptom.\n\nThe `restricted` profile requires that the container can't gain privileges, drops all capabilities (only `NET_BIND_SERVICE` may be added back), runs as non-root and uses the runtime's default seccomp profile. An image that already runs as a non-root UID, like `nginx-unprivileged`, satisfies `runAsNonRoot` without needing `runAsUser`.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted",
+      "https://kubernetes.io/docs/concepts/security/pod-security-admission/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-036",
+    "number": 36,
+    "title": "Read-Only Root Filesystem with Writable Scratch Space",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "securitycontext",
+      "volumes"
+    ],
+    "summary": "Lock a container's filesystem read-only and give it emptyDir volumes only where it really writes.",
+    "scenario": "Deployment `proxy` in namespace `edge` runs `nginx:1.27`. Security requires that its root filesystem be **read-only**.\n\n1. Set `readOnlyRootFilesystem: true` on the `proxy` container.\n2. nginx needs to write to `/var/cache/nginx` and `/var/run`: give it `emptyDir` volumes there (names `cache` and `run`) so it keeps running.\n3. Also drop all Linux capabilities except `NET_BIND_SERVICE`, `CHOWN`, `SETUID` and `SETGID`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: edge\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: proxy\n  namespace: edge\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: proxy\n  template:\n    metadata:\n      labels:\n        app: proxy\n    spec:\n      containers:\n      - name: proxy\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The root filesystem is read-only",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            "namespace": "edge",
+            "equals": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "nginx has its writable paths",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.containers[0].volumeMounts[?(@.name=='cache')].mountPath",
+            "namespace": "edge",
+            "equals": "/var/cache/nginx"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.containers[0].volumeMounts[?(@.name=='run')].mountPath",
+            "namespace": "edge",
+            "equals": "/var/run"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.volumes[?(@.name=='cache')].emptyDir",
+            "namespace": "edge",
+            "exists": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Capabilities are minimal",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.containers[0].securityContext.capabilities.drop",
+            "namespace": "edge",
+            "includes": "ALL"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "proxy",
+            "query": "spec.template.spec.containers[0].securityContext.capabilities.add",
+            "namespace": "edge",
+            "includes": "NET_BIND_SERVICE"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "proxy runs and can't write elsewhere",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "edge",
+            "selector": "app=proxy",
+            "min": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec deploy/proxy -n edge -- touch /etc/test",
+            "contains": "Read-only file system"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Set only `readOnlyRootFilesystem` first and look at `kubectl logs`: nginx tells you which path it can't write.",
+        "cost": 5
+      },
+      {
+        "text": "Volumes go in `spec.template.spec.volumes`, mounts in the container's `volumeMounts`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl patch deployment proxy -n edge -p '{\"spec\":{\"template\":{\"spec\":{\"volumes\":[{\"name\":\"cache\",\"emptyDir\":{}},{\"name\":\"run\",\"emptyDir\":{}}],\"containers\":[{\"name\":\"proxy\",\"securityContext\":{\"readOnlyRootFilesystem\":true,\"capabilities\":{\"drop\":[\"ALL\"],\"add\":[\"NET_BIND_SERVICE\",\"CHOWN\",\"SETUID\",\"SETGID\"]}},\"volumeMounts\":[{\"name\":\"cache\",\"mountPath\":\"/var/cache/nginx\"},{\"name\":\"run\",\"mountPath\":\"/var/run\"}]}]}}}}'",
+      "kubectl rollout status deployment/proxy -n edge",
+      "kubectl exec deploy/proxy -n edge -- touch /etc/test"
+    ],
+    "explanation": "A read-only root filesystem stops an attacker (or a bug) from modifying binaries and configuration inside the container. Most applications still need a few writable locations, such as caches, PID files and `/tmp`, which you provide with `emptyDir` volumes; anything else that must persist belongs in a PersistentVolume.\n\nStock nginx starts as root to bind port 80 and switch to the `nginx` user, which is why it needs `NET_BIND_SERVICE`, `CHOWN`, `SETUID` and `SETGID` after dropping everything else.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/security-context/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-037",
+    "number": 37,
+    "title": "Default-Deny a Namespace and Open One Path",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 300,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy"
+    ],
+    "summary": "Deny all ingress in a namespace, then allow only the web tier to reach the API on its port.",
+    "scenario": "Namespace `tiers` runs pods `web` (label `tier=web`), `api` (label `tier=api`, port 8080) and `db` (label `tier=db`, port 5432).\n\n1. Create NetworkPolicy `default-deny-ingress` that blocks **all** incoming traffic to every pod in `tiers`.\n2. Create NetworkPolicy `api-from-web` that allows only `tier=web` pods to reach `tier=api` pods on TCP **8080**.\n\n`db` must stay unreachable from both `web` and `api`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tiers\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: tiers\n  labels:\n    tier: web\nspec:\n  containers:\n  - name: web\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: tiers\n  labels:\n    tier: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27\n    ports:\n    - containerPort: 8080\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: db\n  namespace: tiers\n  labels:\n    tier: db\nspec:\n  containers:\n  - name: db\n    image: nginx:1.27\n    ports:\n    - containerPort: 5432\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Everything is denied by default",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-ingress",
+            "query": "spec.podSelector",
+            "namespace": "tiers",
+            "equals": {}
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny-ingress",
+            "query": "spec.policyTypes",
+            "namespace": "tiers",
+            "includes": "Ingress"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "web reaches the API, nothing reaches db",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "tiers",
+              "pod": "web"
+            },
+            "to": "tiers/api",
+            "port": 8080,
+            "expect": "allow"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "tiers",
+              "pod": "web"
+            },
+            "to": "tiers/db",
+            "port": 5432,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "tiers",
+              "pod": "api"
+            },
+            "to": "tiers/db",
+            "port": 5432,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "tiers",
+              "pod": "db"
+            },
+            "to": "tiers/api",
+            "port": 8080,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The allow rule is scoped to the API port",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "api-from-web",
+            "query": "spec.ingress[0].ports[0].port",
+            "namespace": "tiers",
+            "equals": 8080
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A default deny is a policy with `podSelector: {}`, `policyTypes: [Ingress]` and no `ingress` rules.",
+        "cost": 5
+      },
+      {
+        "text": "The allow policy selects `tier: api` and has `from: [{podSelector: {matchLabels: {tier: web}}}]` with `ports: [{port: 8080}]`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<EOF | kubectl apply -f -\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny-ingress\n  namespace: tiers\nspec:\n  podSelector: {}\n  policyTypes: [\"Ingress\"]\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: api-from-web\n  namespace: tiers\nspec:\n  podSelector:\n    matchLabels:\n      tier: api\n  policyTypes: [\"Ingress\"]\n  ingress:\n  - from:\n    - podSelector:\n        matchLabels:\n          tier: web\n    ports:\n    - protocol: TCP\n      port: 8080\nEOF",
+      "kubectl get networkpolicy -n tiers"
+    ],
+    "explanation": "NetworkPolicies are allow-lists that add up: a pod selected by any policy for a direction accepts only what at least one of those policies allows. The empty `podSelector: {}` selects every pod, so a policy with no rules is a namespace-wide default deny, and every other policy then opens one specific path.\n\nPorts in a policy are the **pod's** ports (after Service translation), not the Service port.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-deny-all-ingress-traffic"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-038",
+    "number": 38,
+    "title": "Expose a Deployment with kubectl expose",
+    "domain": 5,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "service",
+      "expose"
+    ],
+    "summary": "Create a ClusterIP Service for a Deployment whose container listens on a non-standard port.",
+    "scenario": "Deployment `inventory` in namespace `stock` runs a web server on container port **8080**.\n\n1. Expose it with a ClusterIP Service named `inventory` that listens on port **80** and forwards to the container's port 8080.\n2. Verify from pod `tester` that `http://inventory.stock.svc.cluster.local` answers.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: stock\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: inventory\n  namespace: stock\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: inventory\n  template:\n    metadata:\n      labels:\n        app: inventory\n    spec:\n      containers:\n      - name: inventory\n        image: nginxinc/nginx-unprivileged:1.27\n        ports:\n        - containerPort: 8080\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: tester\n  namespace: stock\nspec:\n  containers:\n  - name: tester\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Service maps 80 to 8080",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "inventory",
+            "query": "spec.type",
+            "namespace": "stock",
+            "equals": "ClusterIP"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "inventory",
+            "query": "spec.ports[0].port",
+            "namespace": "stock",
+            "equals": 80
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "inventory",
+            "query": "spec.ports[0].targetPort",
+            "namespace": "stock",
+            "equals": 8080
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Service answers by DNS name",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec tester -n stock -- wget -qO- -T2 http://inventory.stock.svc.cluster.local",
+            "contains": "Welcome to nginx"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl expose deployment inventory -n stock --port=80 --target-port=8080`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get endpoints inventory -n stock` must list the pod IPs with port 8080.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl expose deployment inventory -n stock --port=80 --target-port=8080",
+      "kubectl get endpoints inventory -n stock",
+      "kubectl exec tester -n stock -- wget -qO- -T2 http://inventory.stock.svc.cluster.local"
+    ],
+    "explanation": "`kubectl expose` copies the Deployment's selector into a new Service, so it always matches the right pods. `port` is what clients connect to on the Service's cluster IP; `targetPort` is where the pods listen. When they differ and you omit `--target-port`, the Service forwards to the same number as `port`, a common cause of \"connection refused\" through a Service while the pod itself works.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/service/#defining-a-service"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-039",
+    "number": 39,
+    "title": "Route an Exact Path and a Prefix with Ingress",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "ingress",
+      "pathtype"
+    ],
+    "summary": "Combine Exact and Prefix path types so a health endpoint and an app share one host without clashing.",
+    "scenario": "Host `docs.example.com` must route:\n\n- exactly `/status` (and nothing below it) to Service `status` on port 80,\n- everything else under `/` to Service `docs` on port 80.\n\nCreate Ingress `docs` in namespace `docs` (class `nginx`) for this.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: docs\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: docs\n  namespace: docs\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: docs\n  template:\n    metadata:\n      labels:\n        app: docs\n    spec:\n      containers:\n      - name: docs\n        image: hashicorp/http-echo:1.0\n        args: [\"-text=docs-page\", \"-listen=:80\"]\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: docs\n  namespace: docs\nspec:\n  selector:\n    app: docs\n  ports:\n  - port: 80\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: status\n  namespace: docs\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: status\n  template:\n    metadata:\n      labels:\n        app: status\n    spec:\n      containers:\n      - name: status\n        image: hashicorp/http-echo:1.0\n        args: [\"-text=status-ok\", \"-listen=:80\"]\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: status\n  namespace: docs\nspec:\n  selector:\n    app: status\n  ports:\n  - port: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Paths use the right types",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "docs",
+            "query": "spec.rules[0].http.paths[?(@.path=='/status')].pathType",
+            "namespace": "docs",
+            "equals": "Exact"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "docs",
+            "query": "spec.rules[0].http.paths[?(@.path=='/')].pathType",
+            "namespace": "docs",
+            "equals": "Prefix"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Ingress",
+            "name": "docs",
+            "query": "spec.ingressClassName",
+            "namespace": "docs",
+            "equals": "nginx"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Requests reach the right backend",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://docs.example.com/status",
+            "matches": "^status-"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://docs.example.com/status/details",
+            "matches": "^docs-"
+          },
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://docs.example.com/guide",
+            "matches": "^docs-"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`Exact` matches only the identical path; `Prefix` matches by path segments (`/status` also covers `/status/x`).",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create ingress docs -n docs --class=nginx --rule='docs.example.com/status=status:80' --rule='docs.example.com/*=docs:80'` makes `/status` Exact and `/*` a Prefix of `/`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create ingress docs -n docs --class=nginx --rule='docs.example.com/status=status:80' --rule='docs.example.com/*=docs:80'",
+      "kubectl get ingress docs -n docs -o yaml",
+      "curl -s http://docs.example.com/status",
+      "curl -s http://docs.example.com/guide"
+    ],
+    "explanation": "Each Ingress path has a `pathType`: `Exact` matches the path literally; `Prefix` matches whole `/`-separated segments, so `/status` matches `/status` and `/status/x` but not `/statuses`. When several paths match, the longest one wins, with `Exact` preferred over `Prefix` at equal length.\n\n`ImplementationSpecific` leaves matching to the controller (for ingress-nginx, regex support), so prefer the two portable types.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/ingress/#path-types"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-040",
+    "number": 40,
+    "title": "Point an App at a Service in Another Namespace",
+    "domain": 5,
+    "difficulty": "easy",
+    "xp": 150,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "service",
+      "dns",
+      "configmap"
+    ],
+    "summary": "Fix an app that uses a short Service name for a backend that lives in a different namespace.",
+    "scenario": "Deployment `frontend` in namespace `web` calls its backend at the URL in its `BACKEND_URL` environment variable, currently `http://catalog`. The `catalog` Service lives in namespace `catalog`, so every call fails.\n\n1. Change `BACKEND_URL` to the backend's fully-qualified Service DNS name (keep `http://` and port 80 implicit).\n2. From a `frontend` pod, `wget -qO- $BACKEND_URL` must return the catalog page.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: catalog\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: catalog\n  namespace: catalog\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: catalog\n  template:\n    metadata:\n      labels:\n        app: catalog\n    spec:\n      containers:\n      - name: catalog\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: catalog\n  namespace: catalog\nspec:\n  selector:\n    app: catalog\n  ports:\n  - port: 80\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        env:\n        - name: BACKEND_URL\n          value: http://catalog\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "BACKEND_URL uses the FQDN",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "spec.template.spec.containers[0].env[?(@.name=='BACKEND_URL')].value",
+            "namespace": "web",
+            "equals": "http://catalog.catalog.svc.cluster.local"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The backend answers from the frontend",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec deploy/frontend -n web -- wget -qO- -T2 http://catalog.catalog.svc.cluster.local",
+            "contains": "Welcome to nginx"
+          },
+          {
+            "type": "podCount",
+            "namespace": "web",
+            "selector": "app=frontend",
+            "min": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A short name like `catalog` is looked up in the pod's own namespace first (`search web.svc.cluster.local ...` in `/etc/resolv.conf`).",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl set env deployment/frontend -n web BACKEND_URL=http://catalog.catalog.svc.cluster.local`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl exec deploy/frontend -n web -- cat /etc/resolv.conf",
+      "kubectl set env deployment/frontend -n web BACKEND_URL=http://catalog.catalog.svc.cluster.local",
+      "kubectl rollout status deployment/frontend -n web",
+      "kubectl exec deploy/frontend -n web -- wget -qO- -T2 http://catalog.catalog.svc.cluster.local"
+    ],
+    "explanation": "Service DNS names are `<service>.<namespace>.svc.<cluster-domain>`. Pods get a search path starting with their own namespace, so `catalog` resolves only to a Service in the caller's namespace; `catalog.catalog` works across namespaces, and the full name with `.svc.cluster.local` is unambiguous and avoids extra lookups through the search list.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#namespaces-of-services"
+    ],
+    "cert": "ckad"
+  }
+]

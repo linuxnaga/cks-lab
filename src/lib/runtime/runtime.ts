@@ -112,7 +112,13 @@ export class MockRuntime {
         podSecurityDefaults: () => this.podSecurityDefaults(),
         imagePolicy: () => this.imagePolicy(),
         admissionPlugins: () => (this.componentHealth("kube-apiserver").running ? (this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").filter(Boolean) : []),
+        nodePortRange: () => {
+          const m = (this.apiServerFlags().get("service-node-port-range") ?? "").match(/^(\d+)-(\d+)$/);
+          return m ? [Number(m[1]), Number(m[2])] : [30000, 32767];
+        },
         containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
+        schedulerRunning: () => this.componentHealth("kube-scheduler").running && this.apiServerHealth().running,
+        controllerManagerRunning: () => this.componentHealth("kube-controller-manager").running && this.apiServerHealth().running,
       },
       state.cluster,
     );
@@ -166,6 +172,14 @@ export class MockRuntime {
     rt.state.falcoLoadedRules = falco.rules;
     // A broken rule file left in place means Falco failed at its last start.
     if (falco.error) Object.assign(rt.state.services.falco, { active: false, error: falco.error });
+    // Likewise a kubelet config the kubelet cannot load leaves it crash-looping (node NotReady).
+    const kcfg = rt.readKubeletConfigFile();
+    if (!kcfg.ok && !(rt.vfs.isFile("/var/lib/kubelet/config.yaml") && rt.vfs.read("/var/lib/kubelet/config.yaml").includes("protectKernelDefaults")) && rt.state.services.kubelet.active) Object.assign(rt.state.services.kubelet, { active: false, error: kcfg.error });
+    for (const line of setup.commands ?? []) {
+      const res = rt.exec(line, { recordHistory: false });
+      if (res.code !== 0) throw new Error(`lab setup command failed: ${line}\n${res.output}`);
+    }
+    rt.state.cwd = setup.cwd ?? "/root";
     return rt;
   }
 
@@ -178,6 +192,7 @@ export class MockRuntime {
   }
 
   exec(input: string, opts: { recordHistory?: boolean } = {}): ExecOutcome {
+    this.cluster.syncCustomKinds();
     const trimmed = input.trim();
     if (trimmed && opts.recordHistory !== false) {
       this.state.history.push(trimmed);
@@ -276,6 +291,15 @@ export class MockRuntime {
       }
       if (parsed.flags.has("audit-log-path") && !parsed.flags.has("audit-policy-file")) {
         // Real apiserver starts but logs nothing; keep it running.
+      }
+      const etcdServers = parsed.flags.get("etcd-servers");
+      if (etcdServers !== undefined) {
+        const listening = /^https:\/\/(127\.0\.0\.1|localhost|172\.30\.1\.2):2379$/;
+        const bad = etcdServers.split(",").find((u) => !listening.test(u.trim()));
+        if (bad || !etcdServers) {
+          const addr = (bad ?? "").replace(/^\w+:\/\//, "");
+          return { component, running: false, error: `W0115 09:00:00.000000       1 logging.go:59] [core] [Channel #1 SubChannel #2]grpc: addrConn.createTransport failed to connect to {Addr: "${addr}", ServerName: "${addr}", }. Err: connection error: desc = "transport: Error while dialing: dial tcp ${addr}: connect: connection refused"\nE0115 09:00:00.000000       1 run.go:72] "command failed" err="context deadline exceeded"` };
+        }
       }
       const authz = parsed.flags.get("authorization-mode");
       if (authz !== undefined) {
@@ -586,6 +610,34 @@ export class MockRuntime {
       };
       out.push(doc);
     }
+    // Any other Pod manifest in the kubelet's staticPodPath becomes a mirror pod on the control plane node.
+    const dir = String((this.state.kubeletLoaded as Record<string, unknown> | undefined)?.staticPodPath ?? "/etc/kubernetes/manifests").replace(/\/$/, "");
+    const known = new Set(Object.values(MANIFEST_PATH));
+    const created = new Date(this.state.startedAt).toISOString().replace(/\.\d+Z$/, "Z");
+    (this.vfs.isDir(dir) ? this.vfs.list(dir) : []).forEach((f, i) => {
+      const path = `${dir}/${f}`;
+      if (known.has(path) || !/\.(ya?ml|json)$/.test(f) || !this.vfs.isFile(path)) return;
+      let doc: K8sObject | undefined;
+      try {
+        doc = YAML.parse(this.vfs.read(path)) as K8sObject;
+      } catch {
+        return;
+      }
+      if (!doc || doc.kind !== "Pod" || !doc.metadata?.name) return;
+      const pod = clone(doc);
+      const ns = pod.metadata.namespace ?? "default";
+      const containers = (((pod.spec as Record<string, unknown> | undefined)?.containers as Record<string, unknown>[] | undefined) ?? []);
+      pod.metadata = { ...pod.metadata, name: `${doc.metadata.name}-controlplane`, namespace: ns, uid: `static-${ns}-${doc.metadata.name}`, creationTimestamp: created, annotations: { ...(pod.metadata.annotations ?? {}), "kubernetes.io/config.source": "file", "kubernetes.io/config.mirror": `static-${f}` }, ownerReferences: [{ kind: "Node", name: "controlplane" }] };
+      (pod.spec as Record<string, unknown>).nodeName = "controlplane";
+      (pod as Record<string, unknown>).status = {
+        phase: "Running",
+        podIP: `10.244.0.${200 + i}`,
+        hostIP: "172.30.1.2",
+        conditions: [{ type: "Ready", status: "True" }],
+        containerStatuses: containers.map((c) => ({ name: c.name, image: c.image, ready: true, restartCount: 0, state: { running: { startedAt: created } } })),
+      };
+      out.push(pod);
+    });
     return out;
   }
 
@@ -604,6 +656,11 @@ export class MockRuntime {
         const bad = Object.entries(KUBELET_KERNEL_DEFAULTS).filter(([k, v]) => (this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]) !== v);
         if (bad.length) return { ok: false, error: `failed to run Kubelet: failed to start ContainerManager: [${bad.map(([k, v]) => `invalid kernel flag: ${k.replace(/\./g, "/")}, expected value: ${v}, actual value: ${this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]}`).join(", ")}]` };
       }
+      const ca = (((doc.authentication as Record<string, unknown> | undefined)?.x509 as Record<string, unknown> | undefined)?.clientCAFile) as string | undefined;
+      if (ca && !this.vfs.isFile(ca)) return { ok: false, error: `failed to run Kubelet: unable to load client CA file ${ca}: open ${ca}: no such file or directory` };
+      const sp = doc.staticPodPath as string | undefined;
+      if (doc.cgroupDriver !== undefined && !["systemd", "cgroupfs"].includes(String(doc.cgroupDriver))) return { ok: false, error: `failed to run Kubelet: invalid configuration: cgroupDriver must be one of "systemd", "cgroupfs", got "${doc.cgroupDriver}"` };
+      if (sp && !sp.startsWith("/")) return { ok: false, error: `failed to run Kubelet: invalid configuration: staticPodPath (--pod-manifest-path) ${sp} must be an absolute path` };
       return { ok: true, config: doc };
     } catch (e) {
       return { ok: false, error: `failed to load Kubelet config file ${path}, error: yaml: ${(e as Error).message.split("\n")[0]}` };

@@ -6,7 +6,7 @@ import { COMPONENTS, K8S_VERSION, MANIFEST_PATH, NODE_IP, parseStaticPod } from 
 import { K8S_PATCH_RELEASES } from "../packages";
 import { shortHash, queryOne, type K8sObject } from "../k8s";
 import { imageRepository, lookupImage, normalizeImage } from "../images";
-import { decodePem, fromBase64, sha256 } from "../crypto";
+import { decodePem, encodePem, fromBase64, sha256 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { falcoAlerts } from "./security";
 
@@ -465,22 +465,149 @@ function kubeadmUpgrade(ctx: CmdCtx, sub: string | undefined, kubeadmVersion: st
   return fail(`unknown command "${sub ?? ""}" for "kubeadm upgrade"`);
 }
 
+const KUBEADM_CERTS: { name: string; path: string; ca: string; long: string }[] = [
+  { name: "apiserver", path: "/etc/kubernetes/pki/apiserver.crt", ca: "ca", long: "certificate for serving the Kubernetes API" },
+  { name: "apiserver-etcd-client", path: "/etc/kubernetes/pki/apiserver-etcd-client.crt", ca: "etcd-ca", long: "certificate the apiserver uses to access etcd" },
+  { name: "apiserver-kubelet-client", path: "/etc/kubernetes/pki/apiserver-kubelet-client.crt", ca: "ca", long: "certificate for the API server to connect to kubelet" },
+  { name: "etcd-healthcheck-client", path: "/etc/kubernetes/pki/etcd/healthcheck-client.crt", ca: "etcd-ca", long: "certificate for liveness probes to healthcheck etcd" },
+  { name: "etcd-peer", path: "/etc/kubernetes/pki/etcd/peer.crt", ca: "etcd-ca", long: "certificate for etcd nodes to communicate with each other" },
+  { name: "etcd-server", path: "/etc/kubernetes/pki/etcd/server.crt", ca: "etcd-ca", long: "certificate for serving etcd" },
+  { name: "front-proxy-client", path: "/etc/kubernetes/pki/front-proxy-client.crt", ca: "front-proxy-ca", long: "certificate for the front proxy client" },
+];
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Parses openssl's "Jan 15 09:00:00 2027 GMT". */
+export function parseCertDate(s: string): number {
+  const m = s.match(/^(\w{3})\s+(\d+)\s+(\d+):(\d+):(\d+)\s+(\d{4})/);
+  if (!m) return NaN;
+  return Date.UTC(Number(m[6]), MONTHS.indexOf(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+}
+
+function residual(notAfter: string, now: number): string {
+  const ms = parseCertDate(notAfter) - now;
+  if (Number.isNaN(ms)) return "<unknown>";
+  if (ms <= 0) return "<invalid>";
+  const days = Math.floor(ms / 86_400_000);
+  if (days >= 365 * 2) return `${Math.floor(days / 365)}y`;
+  if (days >= 1) return `${days}d`;
+  return `${Math.floor(ms / 3_600_000)}h`;
+}
+
+function fmtCertDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${MONTHS[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, " ")} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} ${d.getUTCFullYear()} GMT`;
+}
+
+function kubeadmCerts(ctx: CmdCtx, sub: string | undefined): CmdResult {
+  const now = ctx.rt.clock();
+  if (sub === "check-expiration") {
+    const rows = [["CERTIFICATE", "EXPIRES", "RESIDUAL TIME", "CERTIFICATE AUTHORITY", "EXTERNALLY MANAGED"]];
+    for (const c of KUBEADM_CERTS) {
+      const m = ctx.rt.vfs.isFile(c.path) ? decodePem(ctx.rt.vfs.read(c.path)) : null;
+      rows.push([c.name, m?.kind === "cert" ? m.notAfter.replace(/\s+/g, " ") : "<missing>", m?.kind === "cert" ? residual(m.notAfter, now) : "", c.ca, "no"]);
+    }
+    const cas = [["CERTIFICATE AUTHORITY", "EXPIRES", "RESIDUAL TIME", "EXTERNALLY MANAGED"]];
+    for (const [n, p] of [["ca", "/etc/kubernetes/pki/ca.crt"], ["etcd-ca", "/etc/kubernetes/pki/etcd/ca.crt"], ["front-proxy-ca", "/etc/kubernetes/pki/front-proxy-ca.crt"]]) {
+      const m = ctx.rt.vfs.isFile(p) ? decodePem(ctx.rt.vfs.read(p)) : null;
+      cas.push([n, m?.kind === "cert" ? m.notAfter.replace(/\s+/g, " ") : "<missing>", m?.kind === "cert" ? residual(m.notAfter, now) : "", "no"]);
+    }
+    return ok("[check-expiration] Reading configuration from the cluster...\n[check-expiration] FYI: You can look at this config file with 'kubectl -n kube-system get cm kubeadm-config -o yaml'\n\n" + table(rows) + "\n" + table(cas));
+  }
+  if (sub === "renew") {
+    const which = ctx.argv.slice(3).filter((x) => !x.startsWith("-"));
+    if (!which.length) return fail('Error: missing subcommand; "renew" is not meant to be run on its own\nTo see the stack trace of this error execute with --v=5 or higher');
+    const targets = which[0] === "all" ? KUBEADM_CERTS : KUBEADM_CERTS.filter((c) => c.name === which[0]);
+    const kubeconfigs = ["admin.conf", "super-admin.conf", "controller-manager.conf", "scheduler.conf"];
+    if (!targets.length && !kubeconfigs.includes(which[0])) return fail(`unknown command "${which[0]}" for "kubeadm certs renew"`);
+    let out = "[renew] Reading configuration from the cluster...\n[renew] FYI: You can look at this config file with 'kubectl -n kube-system get cm kubeadm-config -o yaml'\n\n";
+    for (const c of targets) {
+      const m = ctx.rt.vfs.isFile(c.path) ? decodePem(ctx.rt.vfs.read(c.path)) : null;
+      if (m?.kind !== "cert") return fail(`${out}error: failed to renew ${c.long}: open ${c.path}: no such file or directory`);
+      const renewed = { ...m, notBefore: fmtCertDate(now), notAfter: fmtCertDate(now + 365 * 86_400_000), serial: sha256(`${m.serial}:${now}`).slice(0, 16) };
+      ctx.rt.vfs.write(c.path, encodePem(renewed));
+      out += `${c.long} renewed\n`;
+    }
+    if (which[0] === "all") for (const k of kubeconfigs) out += `certificate embedded in the kubeconfig file for ${k === "admin.conf" ? "the admin to use and for kubeadm itself" : k === "super-admin.conf" ? "the super-admin" : k === "scheduler.conf" ? "the scheduler manager to use" : "the controller manager to use"} renewed\n`;
+    else if (kubeconfigs.includes(which[0])) out += `certificate embedded in the kubeconfig file for ${which[0]} renewed\n`;
+    return ok(`${out}\nDone renewing certificates. You must restart the kube-apiserver, kube-controller-manager, kube-scheduler and etcd, so that they can use the new certificates.\n`);
+  }
+  return fail(`unknown command "${sub ?? ""}" for "kubeadm certs"`);
+}
+
+const BASE_TOKEN = { id: "abcdef", secret: "0123456789abcdef", expires: "2026-01-16T09:00:00Z" };
+
+function tokenSecrets(ctx: CmdCtx): K8sObject[] {
+  return ctx.rt.cluster.list("Secret", "kube-system").filter((s) => (s as Record<string, unknown>).type === "bootstrap.kubernetes.io/token");
+}
+
+function kubeadmToken(ctx: CmdCtx, sub: string | undefined): CmdResult {
+  const now = ctx.rt.clock();
+  const a = parseArgs(ctx.argv.slice(3), { bool: ["print-join-command"], string: ["ttl", "description", "groups", "usages"] });
+  const ttlText = (exp: string | undefined) => {
+    if (!exp) return "<forever>";
+    const ms = Date.parse(exp) - now;
+    if (ms <= 0) return "<invalid>";
+    const h = Math.floor(ms / 3_600_000);
+    return h >= 1 ? `${h}h` : `${Math.max(1, Math.floor(ms / 60_000))}m`;
+  };
+  if (sub === "list") {
+    const rows = [["TOKEN", "TTL", "EXPIRES", "USAGES", "DESCRIPTION", "EXTRA GROUPS"]];
+    if (!ctx.rt.vfs.isFile("/etc/kubernetes/.bootstrap-token-deleted")) rows.push([`${BASE_TOKEN.id}.${BASE_TOKEN.secret}`, ttlText(BASE_TOKEN.expires), BASE_TOKEN.expires, "authentication,signing", "<none>", "system:bootstrappers:kubeadm:default-node-token"]);
+    for (const s of tokenSecrets(ctx)) {
+      const d = Object.fromEntries(Object.entries(((s as Spec).data as Record<string, string>) ?? {}).map(([k, v]) => [k, fromBase64(v)]));
+      const usages = ["authentication", "signing"].filter((u) => d[`usage-bootstrap-${u}`] === "true").join(",");
+      rows.push([`${d["token-id"]}.${d["token-secret"]}`, ttlText(d.expiration), d.expiration ?? "<never>", usages, d.description ?? "<none>", d["auth-extra-groups"] ?? "system:bootstrappers:kubeadm:default-node-token"]);
+    }
+    return ok(table(rows));
+  }
+  if (sub === "create") {
+    const ttl = String(a.flags.ttl ?? "24h");
+    const m = ttl.match(/^(\d+)(h|m|s)?$/) ?? ttl.match(/^(\d+)h0m0s$/);
+    if (!m) return fail(`invalid argument "${ttl}" for "--ttl" flag: time: invalid duration "${ttl}"`);
+    const secs = Number(m[1]) * (m[2] === "m" ? 60 : m[2] === "s" ? 1 : 3600);
+    const n = tokenSecrets(ctx).length + 1;
+    const id = shortHash(`token-id-${n}-${now}`, 6).toLowerCase().replace(/[^a-z0-9]/g, "x");
+    const secret = (shortHash(`token-secret-${n}-${now}`, 8) + shortHash(`token-secret2-${n}`, 8)).toLowerCase().replace(/[^a-z0-9]/g, "x");
+    const data: Record<string, string> = { "token-id": id, "token-secret": secret, "usage-bootstrap-authentication": "true", "usage-bootstrap-signing": "true", "auth-extra-groups": "system:bootstrappers:kubeadm:default-node-token" };
+    if (secs > 0) data.expiration = new Date(now + secs * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    if (a.flags.description) data.description = String(a.flags.description);
+    ctx.rt.cluster.apply({ apiVersion: "v1", kind: "Secret", metadata: { name: `bootstrap-token-${id}`, namespace: "kube-system" }, type: "bootstrap.kubernetes.io/token", stringData: data } as K8sObject, "create");
+    ctx.rt.cluster.reconcile();
+    const token = `${id}.${secret}`;
+    if (a.flags["print-join-command"]) return ok(`kubeadm join ${NODE_IP}:6443 --token ${token} --discovery-token-ca-cert-hash sha256:${sha256("ca-public-key")}\n`);
+    return ok(`${token}\n`);
+  }
+  if (sub === "delete") {
+    const ids = a.positional;
+    if (!ids.length) return fail("missing argument; 'token delete' is missing token of form \"[a-z0-9]{6}\" or \"[a-z0-9]{6}\\.[a-z0-9]{16}\"");
+    let out = "";
+    for (const raw of ids) {
+      const id = raw.split(".")[0];
+      if (id === BASE_TOKEN.id) {
+        ctx.rt.vfs.write("/etc/kubernetes/.bootstrap-token-deleted", "");
+        out += `bootstrap token "${id}" deleted\n`;
+        continue;
+      }
+      if (!ctx.rt.cluster.get("Secret", `bootstrap-token-${id}`, "kube-system")) return fail(`${out}failed to delete bootstrap token: secrets "bootstrap-token-${id}" not found`);
+      ctx.rt.cluster.delete("Secret", `bootstrap-token-${id}`, "kube-system");
+      out += `bootstrap token "${id}" deleted\n`;
+    }
+    return ok(out);
+  }
+  if (sub === "generate") return ok(`${shortHash(`gen-${now}`, 6).toLowerCase()}.${shortHash(`gen2-${now}`, 16).toLowerCase()}\n`);
+  return fail(`unknown command "${sub ?? ""}" for "kubeadm token"`);
+}
+
 const kubeadm: Command = (ctx) => {
   const [sub, sub2] = ctx.argv.slice(1);
   const kubeadmVersion = ctx.rt.packageVersion("kubeadm");
   if (!kubeadmVersion) return fail("bash: kubeadm: command not found", 127);
   if (sub === "version") return ok(`kubeadm version: &version.Info{Major:"1", Minor:"31", GitVersion:"${kubeadmVersion}", GitTreeState:"clean", GoVersion:"go1.22.8", Compiler:"gc", Platform:"linux/amd64"}\n`);
-  if (sub === "certs" && sub2 === "check-expiration") {
-    const certs: [string, string][] = [["admin.conf", "/etc/kubernetes/pki/ca.crt"], ["apiserver", "/etc/kubernetes/pki/apiserver.crt"], ["apiserver-etcd-client", "/etc/kubernetes/pki/apiserver-etcd-client.crt"], ["apiserver-kubelet-client", "/etc/kubernetes/pki/apiserver-kubelet-client.crt"], ["front-proxy-client", "/etc/kubernetes/pki/front-proxy-client.crt"], ["etcd-server", "/etc/kubernetes/pki/etcd/server.crt"]];
-    const rows = [["CERTIFICATE", "EXPIRES", "RESIDUAL TIME", "CERTIFICATE AUTHORITY", "EXTERNALLY MANAGED"]];
-    for (const [n, p] of certs) {
-      const m = ctx.rt.vfs.isFile(p) ? decodePem(ctx.rt.vfs.read(p)) : null;
-      rows.push([n, m?.kind === "cert" ? m.notAfter : "<missing>", "364d", n.startsWith("etcd") || n.includes("etcd") ? "etcd-ca" : n.startsWith("front") ? "front-proxy-ca" : "ca", "no"]);
-    }
-    return ok("[check-expiration] Reading configuration from the cluster...\n\n" + table(rows));
-  }
+  if (sub === "certs") return kubeadmCerts(ctx, sub2);
   if (sub === "upgrade") return kubeadmUpgrade(ctx, sub2, kubeadmVersion);
-  if (sub === "token" && sub2 === "list") return ok(table([["TOKEN", "TTL", "EXPIRES", "USAGES", "DESCRIPTION", "EXTRA GROUPS"], ["abcdef.0123456789abcdef", "23h", "2026-01-16T09:00:00Z", "authentication,signing", "<none>", "system:bootstrappers:kubeadm:default-node-token"]]));
+  if (sub === "token") return kubeadmToken(ctx, sub2);
   return fail(`unknown command "${sub ?? ""}" for "kubeadm"`);
 };
 

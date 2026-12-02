@@ -1,0 +1,684 @@
+[
+  {
+    "id": "ckad-q-001",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "job"
+    ],
+    "scenario": "A Job must succeed 5 times, running at most 2 pods at once.",
+    "prompt": "Which spec fits?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`parallelism: 5, completions: 2`",
+        "explanation": "Reversed."
+      },
+      {
+        "id": "b",
+        "text": "`replicas: 5, maxSurge: 2`",
+        "explanation": "Those are Deployment fields."
+      },
+      {
+        "id": "c",
+        "text": "`backoffLimit: 5, parallelism: 2`",
+        "explanation": "backoffLimit counts failures, not successes."
+      },
+      {
+        "id": "d",
+        "text": "`completions: 5, parallelism: 2`",
+        "explanation": "Correct. completions counts successes; parallelism caps concurrency."
+      }
+    ],
+    "correct": "d",
+    "explanation": "`completions` = required successes, `parallelism` = concurrent pods."
+  },
+  {
+    "id": "ckad-q-002",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "cronjob"
+    ],
+    "scenario": "A CronJob's runs sometimes take longer than its 10-minute schedule, and overlapping runs corrupt data.",
+    "prompt": "What should you set?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`concurrencyPolicy: Forbid`",
+        "explanation": "Correct. A new run is skipped while the previous one is still active."
+      },
+      {
+        "id": "b",
+        "text": "`successfulJobsHistoryLimit: 0`",
+        "explanation": "Only affects how many finished Jobs are kept."
+      },
+      {
+        "id": "c",
+        "text": "`startingDeadlineSeconds: 600`",
+        "explanation": "Controls how late a missed run may start, not overlap."
+      },
+      {
+        "id": "d",
+        "text": "`suspend: true`",
+        "explanation": "Stops all runs."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Forbid skips, Replace cancels, Allow (default) overlaps."
+  },
+  {
+    "id": "ckad-q-003",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "sidecar"
+    ],
+    "scenario": "A Job's pod has a log-shipping sidecar defined as a regular container. The main container finishes but the Job never completes.",
+    "prompt": "What is the best fix on Kubernetes 1.29+?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Use `restartPolicy: OnFailure`",
+        "explanation": "The sidecar still never exits."
+      },
+      {
+        "id": "b",
+        "text": "Move the sidecar to `initContainers` with `restartPolicy: Always`",
+        "explanation": "Correct. Native sidecars are stopped automatically when the main containers finish."
+      },
+      {
+        "id": "c",
+        "text": "Set `backoffLimit: 0`",
+        "explanation": "Does not stop the sidecar."
+      },
+      {
+        "id": "d",
+        "text": "Add a liveness probe to the sidecar",
+        "explanation": "Would not make it exit."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Native sidecars do not count towards pod completion."
+  },
+  {
+    "id": "ckad-q-004",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "init-container"
+    ],
+    "scenario": "A pod shows `Init:0/1` for minutes. Its init container runs `until nslookup db; do sleep 2; done`.",
+    "prompt": "What is the likely cause?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The node is out of memory",
+        "explanation": "Would show different errors."
+      },
+      {
+        "id": "b",
+        "text": "The pod lacks a readiness probe",
+        "explanation": "Readiness probes do not affect init containers."
+      },
+      {
+        "id": "c",
+        "text": "The Service `db` does not exist in the pod's namespace",
+        "explanation": "Correct. The loop waits until `db` resolves."
+      },
+      {
+        "id": "d",
+        "text": "The main container image is missing",
+        "explanation": "Main containers have not started yet; their image is irrelevant now."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Check what the init container waits for: `kubectl logs <pod> -c <init>`."
+  },
+  {
+    "id": "ckad-q-005",
+    "domain": 2,
+    "difficulty": "easy",
+    "tags": [
+      "rollout"
+    ],
+    "scenario": "After `kubectl set image deploy/web web=nginx:1.277` the new pods are in `ImagePullBackOff`.",
+    "prompt": "What restores the previous version fastest?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`kubectl delete deploy web`",
+        "explanation": "Causes an outage."
+      },
+      {
+        "id": "b",
+        "text": "`kubectl rollout restart deploy/web`",
+        "explanation": "Restarts with the same broken image."
+      },
+      {
+        "id": "c",
+        "text": "`kubectl scale deploy/web --replicas=0`",
+        "explanation": "Causes an outage."
+      },
+      {
+        "id": "d",
+        "text": "`kubectl rollout undo deploy/web`",
+        "explanation": "Correct. Restores the previous revision's template."
+      }
+    ],
+    "correct": "d",
+    "explanation": "`rollout undo` reverts to the previous revision (or `--to-revision=N`)."
+  },
+  {
+    "id": "ckad-q-006",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "blue-green"
+    ],
+    "scenario": "Deployments `web-blue` and `web-green` both run. Service `web` selects `app=web, version=blue`.",
+    "prompt": "How do you switch all traffic to green?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Change the Service selector to `version: green`",
+        "explanation": "Correct. The selector decides the endpoints; the switch is immediate."
+      },
+      {
+        "id": "b",
+        "text": "Scale blue to 0 only",
+        "explanation": "Leaves the Service with no endpoints."
+      },
+      {
+        "id": "c",
+        "text": "Delete the Service and expose green",
+        "explanation": "Works but causes downtime and changes the ClusterIP."
+      },
+      {
+        "id": "d",
+        "text": "Add `version: green` to blue's pods",
+        "explanation": "That would mislabel blue pods."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Blue/green switches traffic with one routing change."
+  },
+  {
+    "id": "ckad-q-007",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "canary"
+    ],
+    "scenario": "Service `api` selects `app=api`. Stable runs 3 pods with `app=api,track=stable`.",
+    "prompt": "How many canary replicas labelled `app=api,track=canary` give about 25% canary traffic?",
+    "options": [
+      {
+        "id": "a",
+        "text": "4",
+        "explanation": "4 of 7 is about 57%."
+      },
+      {
+        "id": "b",
+        "text": "1",
+        "explanation": "Correct. 1 of 4 endpoints is the canary."
+      },
+      {
+        "id": "c",
+        "text": "2",
+        "explanation": "2 of 5 is 40%."
+      },
+      {
+        "id": "d",
+        "text": "3",
+        "explanation": "3 of 6 is 50%."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Traffic splits by endpoint count when both share the selector."
+  },
+  {
+    "id": "ckad-q-008",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "kustomize"
+    ],
+    "scenario": "An overlay sets `namePrefix: staging-` and a patch file `limits.yaml` that targets the base Deployment `blog`.",
+    "prompt": "Which name must `limits.yaml` use?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Either works",
+        "explanation": "Only the original name matches."
+      },
+      {
+        "id": "b",
+        "text": "Patches cannot be combined with namePrefix",
+        "explanation": "They combine fine."
+      },
+      {
+        "id": "c",
+        "text": "`blog`",
+        "explanation": "Correct. Patches match the original resource name before prefixes are applied."
+      },
+      {
+        "id": "d",
+        "text": "`staging-blog`",
+        "explanation": "The prefix is added after patches are matched."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Kustomize applies patches to the base names, then transforms names."
+  },
+  {
+    "id": "ckad-q-009",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "probes"
+    ],
+    "scenario": "A pod restarts every 30 seconds. Events show `Liveness probe failed: HTTP probe failed with statuscode: 404`.",
+    "prompt": "What is wrong?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The readiness probe is too strict",
+        "explanation": "Readiness failures do not restart containers."
+      },
+      {
+        "id": "b",
+        "text": "The image cannot be pulled",
+        "explanation": "The container is running."
+      },
+      {
+        "id": "c",
+        "text": "The container is OOMKilled",
+        "explanation": "OOMKills show reason OOMKilled, not probe failures."
+      },
+      {
+        "id": "d",
+        "text": "The liveness probe's path does not exist in the app",
+        "explanation": "Correct. A 404 means the probe hits a path the app does not serve."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Fix `livenessProbe.httpGet.path`/`port` to a real health endpoint."
+  },
+  {
+    "id": "ckad-q-010",
+    "domain": 3,
+    "difficulty": "easy",
+    "tags": [
+      "logs"
+    ],
+    "scenario": "Pod `transform` has containers `app` and `metrics-agent`.",
+    "prompt": "Which command shows only the agent's logs?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`kubectl logs transform -c metrics-agent`",
+        "explanation": "Correct."
+      },
+      {
+        "id": "b",
+        "text": "`kubectl logs transform/metrics-agent`",
+        "explanation": "Not valid syntax."
+      },
+      {
+        "id": "c",
+        "text": "`kubectl logs transform --container-name metrics-agent`",
+        "explanation": "The flag is `-c`/`--container`."
+      },
+      {
+        "id": "d",
+        "text": "`kubectl logs metrics-agent`",
+        "explanation": "Looks for a pod named metrics-agent."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Use `-c` to pick a container; `--all-containers` for all of them."
+  },
+  {
+    "id": "ckad-q-011",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "deprecation"
+    ],
+    "scenario": "Applying a manifest fails with `no matches for kind \"CronJob\" in version \"batch/v1beta1\"` on Kubernetes 1.31.",
+    "prompt": "What do you change?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Enable the beta API in the API server",
+        "explanation": "Removed APIs cannot be re-enabled."
+      },
+      {
+        "id": "b",
+        "text": "`apiVersion: batch/v1`",
+        "explanation": "Correct. CronJob is stable in batch/v1 since 1.21; v1beta1 was removed in 1.25."
+      },
+      {
+        "id": "c",
+        "text": "`apiVersion: batch/v2`",
+        "explanation": "Does not exist."
+      },
+      {
+        "id": "d",
+        "text": "`kind: ScheduledJob`",
+        "explanation": "Old alpha name, long gone."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Check `kubectl api-resources` for the served version."
+  },
+  {
+    "id": "ckad-q-012",
+    "domain": 4,
+    "difficulty": "easy",
+    "tags": [
+      "configmap"
+    ],
+    "scenario": "A Deployment reads `LOG_LEVEL` from ConfigMap `app` via `configMapKeyRef`. You change the ConfigMap.",
+    "prompt": "When do running pods see the new value?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Never; ConfigMaps are immutable",
+        "explanation": "ConfigMaps are mutable unless `immutable: true`."
+      },
+      {
+        "id": "b",
+        "text": "Only after deleting the ConfigMap",
+        "explanation": "Deleting breaks new pods."
+      },
+      {
+        "id": "c",
+        "text": "After the pods are restarted (e.g. `kubectl rollout restart`)",
+        "explanation": "Correct. Env vars are set once at container start."
+      },
+      {
+        "id": "d",
+        "text": "Within a minute, automatically",
+        "explanation": "That applies to files from a ConfigMap volume (without subPath)."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Mounted files update; environment variables do not."
+  },
+  {
+    "id": "ckad-q-013",
+    "domain": 4,
+    "difficulty": "easy",
+    "tags": [
+      "secret"
+    ],
+    "scenario": "A pod is stuck in `CreateContainerConfigError`. Events say `secret \"db-credentials\" not found`.",
+    "prompt": "What fixes it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Restart the kubelet",
+        "explanation": "The kubelet is fine."
+      },
+      {
+        "id": "b",
+        "text": "Add a readiness probe",
+        "explanation": "Unrelated."
+      },
+      {
+        "id": "c",
+        "text": "Change the image pull policy",
+        "explanation": "Unrelated."
+      },
+      {
+        "id": "d",
+        "text": "Create Secret `db-credentials` with the referenced keys",
+        "explanation": "Correct. The kubelet retries once the Secret exists."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Create the missing object with the key names the pod references."
+  },
+  {
+    "id": "ckad-q-014",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "securitycontext"
+    ],
+    "scenario": "A container must not gain more privileges than its parent process and must have no Linux capabilities.",
+    "prompt": "Which container securityContext fits?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`",
+        "explanation": "Correct."
+      },
+      {
+        "id": "b",
+        "text": "`privileged: false` only",
+        "explanation": "Not privileged is the default; capabilities remain."
+      },
+      {
+        "id": "c",
+        "text": "`runAsNonRoot: true` only",
+        "explanation": "Does not drop capabilities or block escalation."
+      },
+      {
+        "id": "d",
+        "text": "`readOnlyRootFilesystem: true`",
+        "explanation": "Unrelated to privileges."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Combine no_new_privs with dropping all capabilities."
+  },
+  {
+    "id": "ckad-q-015",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "resources",
+      "quota"
+    ],
+    "scenario": "A Deployment has 0 pods. `kubectl get events` shows `failed quota: compute: must specify limits.cpu,limits.memory`.",
+    "prompt": "Which fix works?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Scale the Deployment to 1",
+        "explanation": "Still rejected."
+      },
+      {
+        "id": "b",
+        "text": "Add CPU and memory limits (and requests) to the container",
+        "explanation": "Correct. The quota requires these fields on every new pod."
+      },
+      {
+        "id": "c",
+        "text": "Delete the Deployment's ReplicaSet",
+        "explanation": "It is recreated with the same template."
+      },
+      {
+        "id": "d",
+        "text": "Add a PodDisruptionBudget",
+        "explanation": "Unrelated to admission."
+      }
+    ],
+    "correct": "b",
+    "explanation": "A LimitRange with defaults would also satisfy the quota."
+  },
+  {
+    "id": "ckad-q-016",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "serviceaccount",
+      "rbac"
+    ],
+    "scenario": "An app in namespace `ops` gets `pods is forbidden: User \"system:serviceaccount:ops:default\" cannot list resource \"pods\"`.",
+    "prompt": "What is the least-privilege fix?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Disable RBAC",
+        "explanation": "Never."
+      },
+      {
+        "id": "b",
+        "text": "Run the pod with `hostNetwork: true`",
+        "explanation": "Unrelated to API authorization."
+      },
+      {
+        "id": "c",
+        "text": "A dedicated ServiceAccount bound to a Role allowing get/list/watch on pods, used by the Deployment",
+        "explanation": "Correct."
+      },
+      {
+        "id": "d",
+        "text": "Bind ClusterRole `cluster-admin` to `ops:default`",
+        "explanation": "Grossly over-privileged and affects every pod using default."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Give each workload its own ServiceAccount with only the permissions it needs."
+  },
+  {
+    "id": "ckad-q-017",
+    "domain": 5,
+    "difficulty": "easy",
+    "tags": [
+      "service"
+    ],
+    "scenario": "Container port `8080` is named `http`. The Service should listen on 80.",
+    "prompt": "Which Service port spec is correct?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`port: http, targetPort: 80`",
+        "explanation": "`port` must be a number."
+      },
+      {
+        "id": "b",
+        "text": "`port: 8080, targetPort: 80`",
+        "explanation": "Reversed."
+      },
+      {
+        "id": "c",
+        "text": "`nodePort: 80, targetPort: 8080`",
+        "explanation": "Node ports must be in 30000-32767."
+      },
+      {
+        "id": "d",
+        "text": "`port: 80, targetPort: http`",
+        "explanation": "Correct. targetPort may reference the container port's name."
+      }
+    ],
+    "correct": "d",
+    "explanation": "`port` is the Service port, `targetPort` the pod port (number or name)."
+  },
+  {
+    "id": "ckad-q-018",
+    "domain": 5,
+    "difficulty": "hard",
+    "tags": [
+      "networkpolicy"
+    ],
+    "scenario": "Pod `api` has an egress policy allowing only TCP 5432 to `app=postgres`. Connections by IP work, but `psql -h postgres` fails.",
+    "prompt": "Why?",
+    "options": [
+      {
+        "id": "a",
+        "text": "DNS traffic to CoreDNS on port 53 is blocked",
+        "explanation": "Correct. Name resolution is egress traffic and needs its own allow rule."
+      },
+      {
+        "id": "b",
+        "text": "Egress policies cannot target pods",
+        "explanation": "They can."
+      },
+      {
+        "id": "c",
+        "text": "Postgres needs an ingress policy too",
+        "explanation": "No ingress policy selects postgres, so ingress is open."
+      },
+      {
+        "id": "d",
+        "text": "The policy must also allow UDP 5432",
+        "explanation": "Postgres uses TCP."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Always allow DNS in egress policies."
+  },
+  {
+    "id": "ckad-q-019",
+    "domain": 5,
+    "difficulty": "medium",
+    "tags": [
+      "ingress"
+    ],
+    "scenario": "An Ingress has rules for hosts `blog.example.com` and `shop.example.com`. A request arrives for `www.example.com`.",
+    "prompt": "Where does ingress-nginx send it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "It drops the connection",
+        "explanation": "The controller answers with 404."
+      },
+      {
+        "id": "b",
+        "text": "To the default backend (404)",
+        "explanation": "Correct. No rule matches the Host header."
+      },
+      {
+        "id": "c",
+        "text": "To the first rule's Service",
+        "explanation": "Rules are matched by host."
+      },
+      {
+        "id": "d",
+        "text": "To both Services round-robin",
+        "explanation": "No."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Name-based routing matches on the Host header."
+  },
+  {
+    "id": "ckad-q-020",
+    "domain": 5,
+    "difficulty": "medium",
+    "tags": [
+      "service"
+    ],
+    "scenario": "A Service exposes ports 80 (`http`) and 9100 (`metrics`) with `type: NodePort`.",
+    "prompt": "Which statement is true?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Ports need no names in a multi-port Service",
+        "explanation": "Names are mandatory with more than one port."
+      },
+      {
+        "id": "b",
+        "text": "NodePort Services cannot have two ports",
+        "explanation": "They can."
+      },
+      {
+        "id": "c",
+        "text": "Both ports get a node port",
+        "explanation": "Correct. Every port of a NodePort Service gets a node port."
+      },
+      {
+        "id": "d",
+        "text": "Only the first port gets a node port",
+        "explanation": "All ports are exposed."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Split into two Services if the metrics port must stay internal."
+  }
+]

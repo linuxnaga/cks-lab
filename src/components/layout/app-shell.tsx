@@ -7,6 +7,8 @@ import { useProgress } from "@/lib/store/progress-context";
 import { XpBar } from "@/components/gamification/xp-bar";
 import { LevelUpModal, XpToasts } from "@/components/gamification/notifications";
 import { cn } from "@/lib/utils";
+import { getCert } from "@/lib/certs";
+import { CertSwitcher } from "@/components/certs/cert-switcher";
 
 const NAV = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -18,7 +20,8 @@ const NAV = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const { progress, hydrated } = useProgress();
+  const { progress, hydrated, cert } = useProgress();
+  const track = getCert(cert);
   const [open, setOpen] = React.useState(false);
   const fullBleed = pathname.startsWith("/labs/");
 
@@ -31,10 +34,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <ShieldCheck className="size-5" />
         </div>
         <div className="leading-tight">
-          <div className="font-bold tracking-tight">CKS Lab</div>
-          <div className="text-[10px] uppercase tracking-widest text-muted-foreground">Security Specialist</div>
+          <div className="font-bold tracking-tight">Kube Cert Lab</div>
+          <div className="text-[10px] uppercase tracking-widest text-muted-foreground" suppressHydrationWarning>
+            {hydrated ? `${track.code} · ${track.tagline}` : "CKA · CKAD · CKS"}
+          </div>
         </div>
       </Link>
+      <CertSwitcher />
       <nav className="flex flex-col gap-1">
         {NAV.map(({ href, label, icon: Icon }) => {
           const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
@@ -81,7 +87,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <button onClick={() => setOpen((o) => !o)} aria-label="Toggle navigation">
             {open ? <X className="size-5" /> : <Menu className="size-5" />}
           </button>
-          <span className="font-semibold">CKS Lab</span>
+          <span className="font-semibold">Kube Cert Lab</span>
+          {hydrated && (
+            <span className="text-xs font-semibold" style={{ color: track.color }}>
+              {track.code}
+            </span>
+          )}
           <XpBar xp={hydrated ? progress.totalXp : 0} compact className="ml-auto w-40" />
         </header>
         <main className={cn("flex-1", fullBleed ? "" : "mx-auto w-full max-w-6xl p-4 md:p-8")}>{children}</main>

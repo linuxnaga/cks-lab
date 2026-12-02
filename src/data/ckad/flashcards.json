@@ -1,0 +1,306 @@
+[
+  {
+    "id": "ckad-fc-001",
+    "domain": 1,
+    "tags": [
+      "job"
+    ],
+    "front": "Which Job fields control how many pods run and how failures are handled?",
+    "back": "`completions` (successes needed), `parallelism` (pods at once), `backoffLimit` (retries before Failed, default 6), `activeDeadlineSeconds` (time limit) and `ttlSecondsAfterFinished` (auto-cleanup). Pods need `restartPolicy: Never` or `OnFailure`.",
+    "code": "kubectl create job pi --image=perl:5.34 -- perl -Mbignum=bpi -wle 'print bpi(200)'"
+  },
+  {
+    "id": "ckad-fc-002",
+    "domain": 1,
+    "tags": [
+      "cronjob"
+    ],
+    "front": "What does a CronJob's `concurrencyPolicy` do?",
+    "back": "`Allow` (default) lets runs overlap, `Forbid` skips a new run while one is active, `Replace` cancels the running Job and starts the new one. `successfulJobsHistoryLimit`/`failedJobsHistoryLimit` bound how many finished Jobs are kept.",
+    "code": "kubectl create cronjob report --image=busybox:1.36 --schedule='30 2 * * *' -- sh -c 'echo done'\nkubectl create job report-now --from=cronjob/report"
+  },
+  {
+    "id": "ckad-fc-003",
+    "domain": 1,
+    "tags": [
+      "sidecar"
+    ],
+    "front": "What is a native sidecar container?",
+    "back": "An init container with `restartPolicy: Always` (beta since 1.29, on by default). It starts before the app containers, keeps running alongside them, is restarted if it exits and does not block Job completion.",
+    "code": "initContainers:\n- name: log-shipper\n  image: busybox:1.36\n  restartPolicy: Always\n  command: [sh, -c, 'tail -F /var/log/app/app.log']"
+  },
+  {
+    "id": "ckad-fc-004",
+    "domain": 1,
+    "tags": [
+      "init-container"
+    ],
+    "front": "How do init containers run?",
+    "back": "Sequentially, each to completion, before any app container starts. If one fails, the kubelet restarts it (per the pod's restartPolicy) and the pod shows `Init:N/M` or `Init:CrashLoopBackOff`.",
+    "code": "kubectl logs api -c wait-for-db"
+  },
+  {
+    "id": "ckad-fc-005",
+    "domain": 1,
+    "tags": [
+      "volumes"
+    ],
+    "front": "Which volume types share data between containers of one pod?",
+    "back": "`emptyDir` (lives with the pod; `medium: Memory` for tmpfs). For data that must survive the pod, use a `persistentVolumeClaim`; for config, `configMap`/`secret`/`projected` volumes.",
+    "code": "volumes:\n- name: shared\n  emptyDir: {}"
+  },
+  {
+    "id": "ckad-fc-006",
+    "domain": 1,
+    "tags": [
+      "image",
+      "dockerfile"
+    ],
+    "front": "How do you build and run an image locally for a CKAD task without Docker?",
+    "back": "With Podman (or Buildah): `podman build -t app:1.0 .`, `podman save` to an archive. Keep images small with multi-stage builds and pin base image tags.",
+    "code": "podman build -t registry.local/app:1.0 .\npodman save registry.local/app:1.0 -o /root/app.tar"
+  },
+  {
+    "id": "ckad-fc-007",
+    "domain": 2,
+    "tags": [
+      "rollout"
+    ],
+    "front": "How do you update a Deployment's image and watch the rollout?",
+    "back": "`kubectl set image deploy/<name> <container>=<image>`, then `kubectl rollout status deploy/<name>`. `kubectl rollout pause`/`resume` batch several changes into one rollout.",
+    "code": "kubectl set image deploy/web web=nginx:1.27\nkubectl rollout status deploy/web"
+  },
+  {
+    "id": "ckad-fc-008",
+    "domain": 2,
+    "tags": [
+      "rollout"
+    ],
+    "front": "How do you roll back to a specific revision?",
+    "back": "`kubectl rollout history deploy/<name>` to list revisions, `--revision=N` for details, then `kubectl rollout undo deploy/<name> --to-revision=N`. The restored template becomes a new revision.",
+    "code": "kubectl rollout undo deploy/frontend --to-revision=1"
+  },
+  {
+    "id": "ckad-fc-009",
+    "domain": 2,
+    "tags": [
+      "blue-green"
+    ],
+    "front": "How do you implement blue/green with plain Kubernetes objects?",
+    "back": "Run both versions as separate Deployments with a `version` label and switch the Service selector from `version: blue` to `version: green`. Rolling back is switching the selector back.",
+    "code": "kubectl patch svc web -p '{\"spec\":{\"selector\":{\"app\":\"web\",\"version\":\"green\"}}}'"
+  },
+  {
+    "id": "ckad-fc-010",
+    "domain": 2,
+    "tags": [
+      "canary"
+    ],
+    "front": "How do you send roughly 10% of traffic to a canary without a service mesh?",
+    "back": "Run the canary as a second Deployment whose pods carry the Service's selector labels, with replicas in a 1:9 ratio to stable. Traffic splits by pod count.",
+    "code": "kubectl scale deploy web-stable --replicas=9\nkubectl scale deploy web-canary --replicas=1"
+  },
+  {
+    "id": "ckad-fc-011",
+    "domain": 2,
+    "tags": [
+      "kustomize"
+    ],
+    "front": "What is the difference between `resources`, `patches` and `images` in a kustomization?",
+    "back": "`resources` lists the base files/directories, `patches` applies strategic-merge or JSON 6902 patches (matched by kind and original name), `images` overrides image names/tags/digests everywhere.",
+    "code": "kubectl kustomize overlays/staging\nkubectl apply -k overlays/staging"
+  },
+  {
+    "id": "ckad-fc-012",
+    "domain": 2,
+    "tags": [
+      "helm"
+    ],
+    "front": "Which Helm commands cover a typical release lifecycle?",
+    "back": "`helm repo add/update`, `helm search repo`, `helm install <rel> <chart> -n <ns> --set k=v` (or `-f values.yaml`), `helm upgrade --install`, `helm list`, `helm history`, `helm rollback <rel> <rev>`, `helm uninstall`.",
+    "code": "helm upgrade --install web bitnami/nginx -n web --create-namespace --set replicaCount=2"
+  },
+  {
+    "id": "ckad-fc-013",
+    "domain": 3,
+    "tags": [
+      "probes"
+    ],
+    "front": "What is the difference between liveness, readiness and startup probes?",
+    "back": "Liveness failure restarts the container. Readiness failure removes the pod from Service endpoints without restarting it. A startup probe disables the other two until it succeeds, for slow-starting apps.",
+    "code": "livenessProbe:\n  httpGet: {path: /, port: 80}\nreadinessProbe:\n  tcpSocket: {port: 80}\n  periodSeconds: 5"
+  },
+  {
+    "id": "ckad-fc-014",
+    "domain": 3,
+    "tags": [
+      "probes"
+    ],
+    "front": "Which probe mechanisms exist?",
+    "back": "`httpGet` (2xx/3xx is success), `tcpSocket` (port accepts connections), `exec` (command exits 0) and `grpc` (gRPC health checking). Tune with `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`.",
+    "code": "kubectl describe pod docs-xxx | grep -A2 Liveness"
+  },
+  {
+    "id": "ckad-fc-015",
+    "domain": 3,
+    "tags": [
+      "logs",
+      "debugging"
+    ],
+    "front": "How do you read logs from one container of a multi-container pod or from all pods of a Deployment?",
+    "back": "`kubectl logs <pod> -c <container>`, `--all-containers`, `--previous` for the last crash, `-f` to follow, `--since=10m` / `--tail=50`. `kubectl logs deploy/<name>` picks one pod; `-l app=x` reads several.",
+    "code": "kubectl logs -l app=api --all-containers --tail=20"
+  },
+  {
+    "id": "ckad-fc-016",
+    "domain": 3,
+    "tags": [
+      "debugging"
+    ],
+    "front": "How do you debug a pod whose image has no shell?",
+    "back": "`kubectl debug -it <pod> --image=busybox:1.36 --target=<container>` adds an ephemeral container sharing the process namespace. `kubectl debug node/<node> -it --image=...` debugs a node.",
+    "code": "kubectl debug -it api-7c9 --image=busybox:1.36 --target=api"
+  },
+  {
+    "id": "ckad-fc-017",
+    "domain": 3,
+    "tags": [
+      "deprecation"
+    ],
+    "front": "How do you find out which API version to use for a kind?",
+    "back": "`kubectl api-resources` lists served kinds with their group/version; `kubectl explain <kind>` shows the preferred version and fields. The deprecation guide lists removals per release (e.g. CronJob batch/v1beta1 removed in 1.25).",
+    "code": "kubectl api-resources | grep -i cronjob\nkubectl explain cronjob.spec.jobTemplate"
+  },
+  {
+    "id": "ckad-fc-018",
+    "domain": 4,
+    "tags": [
+      "configmap"
+    ],
+    "front": "What are the ways to consume a ConfigMap in a pod?",
+    "back": "As env vars (`env[].valueFrom.configMapKeyRef` or all keys via `envFrom.configMapRef`), as files (a `configMap` volume, each key a file) or via command arguments using `$(VAR)`. Volume files update live; env vars only on restart.",
+    "code": "kubectl create configmap app --from-file=app.properties --from-literal=LOG_LEVEL=debug"
+  },
+  {
+    "id": "ckad-fc-019",
+    "domain": 4,
+    "tags": [
+      "secret"
+    ],
+    "front": "How do you create a generic Secret and read a value back?",
+    "back": "`kubectl create secret generic <name> --from-literal=key=value` (or `--from-file`). Values are base64-encoded in `.data`, not encrypted; decode with `base64 -d`.",
+    "code": "kubectl create secret generic db --from-literal=password='S3cure!pass'\nkubectl get secret db -o jsonpath='{.data.password}' | base64 -d"
+  },
+  {
+    "id": "ckad-fc-020",
+    "domain": 4,
+    "tags": [
+      "secret"
+    ],
+    "front": "What happens when a pod references a Secret that does not exist?",
+    "back": "With env references the container waits in `CreateContainerConfigError`; with a volume the pod stays `ContainerCreating` (FailedMount). The kubelet retries, so creating the Secret fixes it. `optional: true` lets the pod start without it.",
+    "code": "kubectl describe pod billing | tail -5"
+  },
+  {
+    "id": "ckad-fc-021",
+    "domain": 4,
+    "tags": [
+      "securitycontext"
+    ],
+    "front": "Which security settings belong at pod level and which at container level?",
+    "back": "Pod: `runAsUser`, `runAsGroup`, `runAsNonRoot`, `fsGroup`, `seccompProfile`, `supplementalGroups` (defaults for all containers). Container: also `allowPrivilegeEscalation`, `capabilities`, `privileged`, `readOnlyRootFilesystem`, which override or extend the pod values.",
+    "code": "securityContext:\n  allowPrivilegeEscalation: false\n  readOnlyRootFilesystem: true\n  capabilities:\n    drop: [ALL]"
+  },
+  {
+    "id": "ckad-fc-022",
+    "domain": 4,
+    "tags": [
+      "resources",
+      "quota"
+    ],
+    "front": "What does a ResourceQuota on `limits.memory` force on new pods?",
+    "back": "Every new container in the namespace must declare a memory limit (or get one from a LimitRange default), and the namespace's total limits may not exceed the quota. Violations are rejected at admission (FailedCreate on the ReplicaSet).",
+    "code": "kubectl describe resourcequota compute -n team-b"
+  },
+  {
+    "id": "ckad-fc-023",
+    "domain": 4,
+    "tags": [
+      "resources"
+    ],
+    "front": "What does a LimitRange do?",
+    "back": "Sets per-container (or per-pod) `default` limits, `defaultRequest` requests, and `min`/`max` bounds in a namespace. Defaults are applied at pod creation; pods outside the bounds are rejected.",
+    "code": "kind: LimitRange\nspec:\n  limits:\n  - type: Container\n    default: {cpu: 500m, memory: 256Mi}\n    defaultRequest: {cpu: 100m, memory: 128Mi}"
+  },
+  {
+    "id": "ckad-fc-024",
+    "domain": 4,
+    "tags": [
+      "serviceaccount",
+      "rbac"
+    ],
+    "front": "How do you run a Deployment with its own ServiceAccount?",
+    "back": "Create the ServiceAccount, grant it a Role via RoleBinding, and set `spec.template.spec.serviceAccountName` (`kubectl set serviceaccount deploy/<name> <sa>`). Set `automountServiceAccountToken: false` when the app does not call the API.",
+    "code": "kubectl create sa pod-viewer\nkubectl create role pod-viewer --verb=get,list,watch --resource=pods\nkubectl create rolebinding pod-viewer --role=pod-viewer --serviceaccount=default:pod-viewer\nkubectl set serviceaccount deploy/dashboard pod-viewer"
+  },
+  {
+    "id": "ckad-fc-025",
+    "domain": 5,
+    "tags": [
+      "service"
+    ],
+    "front": "Why use a named `targetPort`?",
+    "back": "The Service forwards to whatever port each pod declares under that name, so the container port can change between releases without editing the Service.",
+    "code": "ports:\n- name: http\n  port: 80\n  targetPort: http"
+  },
+  {
+    "id": "ckad-fc-026",
+    "domain": 5,
+    "tags": [
+      "service"
+    ],
+    "front": "When must Service ports have names?",
+    "back": "When the Service defines more than one port; each name must be unique. Names also appear in Endpoints/EndpointSlices and SRV records (`_http._tcp.<svc>.<ns>.svc.cluster.local`).",
+    "code": "kubectl get endpointslices -l kubernetes.io/service-name=gateway"
+  },
+  {
+    "id": "ckad-fc-027",
+    "domain": 5,
+    "tags": [
+      "service"
+    ],
+    "front": "How do you quickly test a Service from inside the cluster?",
+    "back": "Start a throwaway pod: `kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://<svc>.<ns>` or exec into an existing pod.",
+    "code": "kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://catalog.store"
+  },
+  {
+    "id": "ckad-fc-028",
+    "domain": 5,
+    "tags": [
+      "ingress"
+    ],
+    "front": "How do you route two host names to two Services with one Ingress?",
+    "back": "Add one rule per `host`, each with its own paths and backend. `kubectl create ingress <name> --class=nginx --rule='a.example.com/*=svc-a:80' --rule='b.example.com/*=svc-b:80'`.",
+    "code": "kubectl create ingress media --class=nginx --rule='blog.media.example/*=blog:80' --rule='shop.media.example/*=shop:80'"
+  },
+  {
+    "id": "ckad-fc-029",
+    "domain": 5,
+    "tags": [
+      "networkpolicy"
+    ],
+    "front": "Why do egress NetworkPolicies often break name resolution, and how do you fix it?",
+    "back": "Once a pod is selected for Egress, all outbound traffic needs an allow rule, including DNS to CoreDNS. Add a rule to `kube-dns` pods in `kube-system` on UDP and TCP 53.",
+    "code": "egress:\n- to:\n  - namespaceSelector:\n      matchLabels: {kubernetes.io/metadata.name: kube-system}\n    podSelector:\n      matchLabels: {k8s-app: kube-dns}\n  ports:\n  - {protocol: UDP, port: 53}\n  - {protocol: TCP, port: 53}"
+  },
+  {
+    "id": "ckad-fc-030",
+    "domain": 5,
+    "tags": [
+      "networkpolicy"
+    ],
+    "front": "What does an empty `podSelector: {}` select?",
+    "back": "Every pod in the policy's namespace. In a `from`/`to` peer, `podSelector: {}` alone means all pods in the policy's namespace; `namespaceSelector: {}` means all namespaces.",
+    "code": "kind: NetworkPolicy\nspec:\n  podSelector: {}\n  policyTypes: [Ingress]"
+  }
+]

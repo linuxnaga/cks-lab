@@ -1,24 +1,29 @@
 /**
- * Core domain model for the CKS learning platform.
+ * Core domain model for the Kubernetes certification learning platform (CKA, CKAD, CKS).
  *
  * Content (labs, flashcards, questions) is authored as JSON under `src/data`
  * and validated at load time against these shapes (see `src/lib/content`).
  */
 
 // ---------------------------------------------------------------------------
-// CKS domains
+// Certifications and their domains
 // ---------------------------------------------------------------------------
 
+export type CertId = "cks" | "cka" | "ckad";
+
+/** Domain number within a certification (CKS has 6, CKA and CKAD have 5). */
 export type DomainId = 1 | 2 | 3 | 4 | 5 | 6;
 
 export interface Domain {
+  cert: CertId;
   id: DomainId;
   slug: string;
   name: string;
   weight: number; // exam weight in percent
   /** Planned total number of labs for the domain (used for mastery %). */
   plannedLabs: number;
-  labRange: [number, number];
+  /** Contiguous lab numbers of the domain, when the track numbers labs by domain (CKS). */
+  labRange?: [number, number];
   color: string; // tailwind-friendly hex
   skills: SkillNode[];
 }
@@ -87,6 +92,8 @@ export interface LabSetup {
   ufw?: { enabled?: boolean; incoming?: "allow" | "deny" | "reject"; outgoing?: "allow" | "deny" | "reject"; rules?: { action: "ALLOW" | "DENY" | "REJECT" | "LIMIT"; port: string; proto: "" | "tcp" | "udp"; from: string }[] };
   /** Extra kernel modules loaded when the lab starts. */
   modules?: string[];
+  /** Shell commands run once the cluster is up (e.g. `helm install`), before the learner starts; not recorded in history. */
+  commands?: string[];
   /** Simulated syscall events that the Falco engine evaluates rules against. */
   falcoEvents?: Record<string, string | number | boolean>[];
 }
@@ -120,7 +127,12 @@ export type Check =
   | { type: "serviceRestarted"; service: string }
   | { type: "apiServerHealthy" }
   | { type: "auditLevel"; user: string; groups?: string[]; verb: string; resource?: string; group?: string; namespace?: string; name?: string; path?: string; expect: "None" | "Metadata" | "Request" | "RequestResponse" }
-  | { type: "rbacCan"; as: string; groups?: string[]; verb: string; resource: string; namespace?: string; name?: string; expect: boolean };
+  | { type: "rbacCan"; as: string; groups?: string[]; verb: string; resource: string; namespace?: string; name?: string; expect: boolean }
+  /**
+   * Pods matching a label selector (kubectl -l syntax) in a namespace. Counts pods that are Running
+   * and Ready unless `phase` or `ready` say otherwise; `node` limits the count to one node.
+   */
+  | { type: "podCount"; namespace: string; selector?: string; phase?: string; ready?: boolean; node?: string; min?: number; max?: number };
 
 export interface LabObjective {
   id: string;
@@ -135,7 +147,8 @@ export interface LabHint {
 }
 
 export interface Lab {
-  id: string; // "lab-001"
+  id: string; // "lab-001" (CKS), "cka-001", "ckad-001"
+  cert: CertId;
   number: number;
   title: string;
   domain: DomainId;
@@ -163,6 +176,7 @@ export interface Lab {
 
 export interface Flashcard {
   id: string;
+  cert: CertId;
   domain: DomainId;
   tags: string[];
   front: string;
@@ -196,6 +210,7 @@ export interface QuestionOption {
 
 export interface Question {
   id: string;
+  cert: CertId;
   domain: DomainId;
   difficulty: Difficulty;
   tags: string[];
@@ -234,6 +249,8 @@ export interface LabProgress {
 
 export interface ExamResult {
   id: string;
+  /** Track the exam belongs to (results saved before tracks existed are CKS). */
+  cert?: CertId;
   mode: "exam" | "practice";
   domain?: DomainId;
   startedAt: number;
@@ -256,6 +273,8 @@ export interface XpEvent {
 export interface UserProgress {
   version: 1;
   displayName: string;
+  /** Certification track shown in the UI (defaults to CKS). */
+  activeCert?: CertId;
   totalXp: number; // lifetime earned (drives level/rank)
   spendableXp: number; // earned minus spent on hints
   streak: { current: number; longest: number; lastActiveDay?: string };

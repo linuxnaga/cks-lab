@@ -31,6 +31,13 @@ enum ReviewGrade {
   easy
 }
 
+/// Certification track a lab, card, question or exam belongs to.
+enum Cert {
+  cks
+  cka
+  ckad
+}
+
 enum ExamMode {
   exam
   practice
@@ -74,6 +81,7 @@ model UserProgress {
   streakCurrent  Int       @default(0)
   streakLongest  Int       @default(0)
   lastActiveDay  DateTime? @db.Date
+  activeCert     Cert      @default(cks)
   updatedAt      DateTime  @updatedAt
 
   @@index([totalXp(sort: Desc)])
@@ -84,7 +92,8 @@ model LabAttempt {
   id               String     @id @default(cuid())
   userId           String
   user             User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  labId            String     // e.g. "lab-001"
+  labId            String     // e.g. "lab-001" (CKS), "cka-001", "ckad-001"
+  cert             Cert       @default(cks)
   status           LabStatus  @default(NOT_STARTED)
   attempts         Int        @default(0)
   hintsRevealed    Int        @default(0)
@@ -147,6 +156,7 @@ model ExamAttempt {
   id           String    @id @default(cuid())
   userId       String
   user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cert         Cert      @default(cks)
   mode         ExamMode
   domain       Int?
   total        Int
@@ -157,7 +167,7 @@ model ExamAttempt {
   finishedAt   DateTime
   answers      QuestionAnswer[]
 
-  @@index([userId, finishedAt])
+  @@index([userId, cert, finishedAt])
 }
 
 /// Badge catalogue; definitions live in code (src/lib/gamification/badges.ts) and are seeded here.

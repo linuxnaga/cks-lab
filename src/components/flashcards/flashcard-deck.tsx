@@ -3,8 +3,9 @@ import * as React from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { BookOpenCheck, Keyboard, RotateCw, Sparkles } from "lucide-react";
 import type { DomainId, Flashcard, ReviewGrade } from "@/lib/types";
-import { FLASHCARDS } from "@/lib/content";
-import { DOMAINS, getDomain } from "@/lib/domains";
+import { flashcardsFor } from "@/lib/content";
+import { domainsFor, getDomain } from "@/lib/domains";
+import { getCert } from "@/lib/certs";
 import { useProgress } from "@/lib/store/progress-context";
 import { isDue, isMastered, newSrsState, previewIntervals } from "@/lib/srs/sm2";
 import { FLASHCARD_XP } from "@/lib/gamification/xp";
@@ -25,15 +26,19 @@ const GRADES: { grade: ReviewGrade; label: string; key: string; className: strin
 type Mode = "due" | "all";
 
 export function FlashcardDeck() {
-  const { progress, hydrated, reviewFlashcard } = useProgress();
+  const { progress, hydrated, reviewFlashcard, cert } = useProgress();
+  const FLASHCARDS = flashcardsFor(cert);
+  const DOMAINS = domainsFor(cert);
+  const track = getCert(cert);
   const [domain, setDomain] = React.useState<DomainId | 0>(0);
+  React.useEffect(() => setDomain(0), [cert]);
   const [mode, setMode] = React.useState<Mode>("due");
   const [queue, setQueue] = React.useState<string[]>([]);
   const [flipped, setFlipped] = React.useState(false);
   const [sessionStats, setSessionStats] = React.useState({ reviewed: 0, xp: 0 });
   const [now, setNow] = React.useState(0);
 
-  const pool = React.useMemo(() => FLASHCARDS.filter((c) => !domain || c.domain === domain), [domain]);
+  const pool = React.useMemo(() => flashcardsFor(cert).filter((c) => !domain || c.domain === domain), [cert, domain]);
 
   const buildQueue = React.useCallback(() => {
     const t = Date.now();
@@ -88,13 +93,15 @@ export function FlashcardDeck() {
   const dueCount = hydrated ? pool.filter((c) => isDue(progress.srs[c.id], now || Date.now())).length : pool.length;
   const mastered = pool.filter((c) => isMastered(progress.srs[c.id])).length;
   const learning = pool.filter((c) => progress.srs[c.id] && !isMastered(progress.srs[c.id])).length;
-  const d = card ? getDomain(card.domain) : undefined;
+  const d = card ? getDomain(card.cert, card.domain) : undefined;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Flashcards</h1>
+          <h1 className="text-2xl font-bold tracking-tight">
+            Flashcards <span style={{ color: track.color }}>· {track.code}</span>
+          </h1>
           <p className="text-sm text-muted-foreground">Spaced repetition (SM-2). Cards you find hard come back sooner; easy ones fade out for weeks.</p>
         </div>
         <div className="flex gap-2 text-xs">

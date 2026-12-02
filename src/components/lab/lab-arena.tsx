@@ -9,6 +9,7 @@ import { verifyLab, type VerifyReport } from "@/lib/verify/engine";
 import { useProgress } from "@/lib/store/progress-context";
 import { deleteLabSnapshot, loadLabSnapshot, saveLabSnapshot } from "@/lib/storage/lab-snapshots";
 import { getDomain } from "@/lib/domains";
+import { getCert } from "@/lib/certs";
 import { getLab, nextLab } from "@/lib/content";
 import { formatDuration, cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -20,14 +21,14 @@ import { Terminal, type TerminalHandle } from "./terminal";
 import { EditorPane } from "./editor-pane";
 
 const BANNER = (lab: Lab, resumed: boolean) =>
-  `\x1b[1;36mCKS Lab ${String(lab.number).padStart(3, "0")}\x1b[0m · ${lab.title}\n` +
+  `\x1b[1;36m${getCert(lab.cert).code} Lab ${String(lab.number).padStart(3, "0")}\x1b[0m · ${lab.title}\n` +
   `\x1b[2mKubernetes v1.31 · controlplane + node01 · kubectl alias: k · tab completion enabled\x1b[0m\n` +
   (resumed ? `\x1b[33mResumed your previous session. Use "Reset lab" to start over.\x1b[0m\n` : "") +
   "\n";
 
 export function LabArena({ labId }: { labId: string }) {
   const lab = getLab(labId) as Lab;
-  const { progress, hydrated, startLab, recordVerify, completeLab, revealHint, holdCelebrations } = useProgress();
+  const { progress, hydrated, startLab, recordVerify, completeLab, revealHint, holdCelebrations, cert, setCert } = useProgress();
   const entry = progress.labs[lab.id];
   const [rt, setRt] = React.useState<MockRuntime | null>(null);
   const [resumed, setResumed] = React.useState(false);
@@ -41,7 +42,7 @@ export function LabArena({ labId }: { labId: string }) {
   const termRef = React.useRef<TerminalHandle>(null);
   const elapsedRef = React.useRef(0);
   const saveTimer = React.useRef<number | undefined>(undefined);
-  const domain = getDomain(lab.domain);
+  const domain = getDomain(lab.cert, lab.domain);
   const next = nextLab(lab.id);
   const completed = entry?.status === "completed";
   const hintsRevealed = entry?.hintsRevealed ?? 0;
@@ -64,6 +65,12 @@ export function LabArena({ labId }: { labId: string }) {
       cancelled = true;
     };
   }, [lab]);
+
+  // Opening a lab from another track (e.g. a shared link) switches the track with it.
+  React.useEffect(() => {
+    if (hydrated && cert !== lab.cert) setCert(lab.cert);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated, lab.cert]);
 
   React.useEffect(() => {
     if (hydrated) startLab(lab);
@@ -153,7 +160,7 @@ export function LabArena({ labId }: { labId: string }) {
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span style={{ color: domain.color }}>D{domain.id} {domain.name}</span>
             <span>·</span>
-            <span>Lab {String(lab.number).padStart(3, "0")}</span>
+            <span>{getCert(lab.cert).code} Lab {String(lab.number).padStart(3, "0")}</span>
             {completed && (
               <Badge variant="success" className="ml-1">
                 <CheckCircle2 /> Completed

@@ -2,8 +2,9 @@
 import Link from "next/link";
 import { motion } from "framer-motion";
 import { CheckCircle2, Lock, Sparkles } from "lucide-react";
-import { DOMAINS } from "@/lib/domains";
-import { FLASHCARDS, LABS, QUESTIONS } from "@/lib/content";
+import { domainsFor } from "@/lib/domains";
+import { flashcardsFor, labsFor, questionsFor } from "@/lib/content";
+import { getCert } from "@/lib/certs";
 import { computeMastery } from "@/lib/gamification/engine";
 import { useProgress } from "@/lib/store/progress-context";
 import { Card } from "@/components/ui/card";
@@ -11,12 +12,19 @@ import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 
 export function SkillTree() {
-  const { progress } = useProgress();
+  const { progress, cert } = useProgress();
+  const track = getCert(cert);
+  const LABS = labsFor(cert);
+  const FLASHCARDS = flashcardsFor(cert);
+  const QUESTIONS = questionsFor(cert);
+  const DOMAINS = domainsFor(cert);
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">Skill Tree</h1>
+        <h1 className="text-2xl font-bold tracking-tight">
+          Skill Tree <span style={{ color: track.color }}>· {track.code}</span>
+        </h1>
         <p className="text-sm text-muted-foreground">Every lab you complete lights up the skills it trains. Master a skill by completing all of its labs.</p>
       </div>
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">

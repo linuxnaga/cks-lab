@@ -65,7 +65,7 @@ export function parseArgs(args: string[], spec: ArgSpec): ParsedArgs {
       const body = a.slice(1);
       const first = canon(body[0]);
       if (str.has(first)) {
-        if (body.length > 1) setStr(first, body.slice(1).replace(/^=/, ""));
+        if (body.length > 1) setStr(first, body.slice(1) === "=" ? "=" : body.slice(1).replace(/^=/, ""));
         else if (i + 1 < args.length) setStr(first, args[++i]);
         else setStr(first, "");
         continue;

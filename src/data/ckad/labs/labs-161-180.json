@@ -1,0 +1,1749 @@
+[
+  {
+    "id": "ckad-161",
+    "number": 161,
+    "title": "Run a Log Collector on Every Node",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "daemonset",
+      "hostpath",
+      "tolerations"
+    ],
+    "summary": "Choose a DaemonSet for a per-node agent and let it run on the control plane too.",
+    "scenario": "The platform team needs exactly one log collector on **every** node, including the control plane, reading the node's `/var/log`.\n\nCreate DaemonSet `node-logger` in namespace `logging`:\n\n- label `app: node-logger`, image `fluent/fluent-bit:3.1`\n- mount the node's `/var/log` read-only at `/var/log`\n- tolerate the control plane's `node-role.kubernetes.io/control-plane:NoSchedule` taint",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: logging\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A DaemonSet runs the collector",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "node-logger",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "logging",
+            "equals": "fluent/fluent-bit:3.1"
+          },
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "node-logger",
+            "query": "spec.template.spec.volumes[0].hostPath.path",
+            "namespace": "logging",
+            "equals": "/var/log"
+          },
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "node-logger",
+            "query": "spec.template.spec.containers[0].volumeMounts[0].readOnly",
+            "namespace": "logging",
+            "equals": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It runs on both nodes",
+        "checks": [
+          {
+            "type": "podCount",
+            "namespace": "logging",
+            "selector": "app=node-logger",
+            "min": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A Deployment can't guarantee one pod per node; a DaemonSet does. Start from `kubectl create deploy ... --dry-run=client -o yaml` and change the kind.",
+        "cost": 5
+      },
+      {
+        "text": "Remove `replicas` and `strategy`, add a `hostPath` volume and a toleration with `operator: Exists` for the control-plane taint.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: node-logger\n  namespace: logging\nspec:\n  selector:\n    matchLabels:\n      app: node-logger\n  template:\n    metadata:\n      labels:\n        app: node-logger\n    spec:\n      tolerations:\n      - key: node-role.kubernetes.io/control-plane\n        operator: Exists\n        effect: NoSchedule\n      containers:\n      - name: node-logger\n        image: fluent/fluent-bit:3.1\n        volumeMounts:\n        - name: varlog\n          mountPath: /var/log\n          readOnly: true\n      volumes:\n      - name: varlog\n        hostPath:\n          path: /var/log\nEOF",
+      "kubectl get pods -n logging -o wide"
+    ],
+    "explanation": "A DaemonSet places one pod on each eligible node and adds pods automatically when nodes join. Without the toleration, the control plane's `NoSchedule` taint keeps it off that node, which is often what you want for apps but not for node agents.\n\nMount host paths read-only unless the agent really needs to write; a writable `hostPath` lets a compromised container change the node.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-162",
+    "number": 162,
+    "title": "Don't Retry a Job that Failed on Bad Input",
+    "domain": 1,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "jobs",
+      "pod-failure-policy",
+      "retries"
+    ],
+    "summary": "Use a podFailurePolicy so a Job retries transient failures but stops at once on a known fatal exit code.",
+    "scenario": "Job `import` in namespace `etl` retries up to 6 times. That is right for network errors, but when the input file is invalid the importer exits with code **2**, and retrying only wastes time.\n\nRecreate the Job (same name, image and command) so that:\n\n- it still retries other failures, with `backoffLimit: 6`\n- an exit code of `2` from container `import` **fails the whole Job immediately**",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: etl\n",
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: import\n  namespace: etl\nspec:\n  backoffLimit: 6\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: import\n        image: busybox:1.36\n        command: [\"sh\", \"-c\", \"echo importing; exit 0\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Exit code 2 fails the Job",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.podFailurePolicy.rules[0].action",
+            "namespace": "etl",
+            "equals": "FailJob"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.podFailurePolicy.rules[0].onExitCodes.operator",
+            "namespace": "etl",
+            "equals": "In"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.podFailurePolicy.rules[0].onExitCodes.values[0]",
+            "namespace": "etl",
+            "equals": 2
+          },
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.podFailurePolicy.rules[0].onExitCodes.containerName",
+            "namespace": "etl",
+            "equals": "import"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Other failures are still retried",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.backoffLimit",
+            "namespace": "etl",
+            "equals": 6
+          },
+          {
+            "type": "resourceField",
+            "kind": "Job",
+            "name": "import",
+            "query": "spec.template.spec.restartPolicy",
+            "namespace": "etl",
+            "equals": "Never"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Job specs are immutable: `kubectl get job import -n etl -o yaml > job.yaml`, delete the Job, edit and re-apply.",
+        "cost": 5
+      },
+      {
+        "text": "`podFailurePolicy.rules: [{action: FailJob, onExitCodes: {containerName: import, operator: In, values: [2]}}]`; it requires `restartPolicy: Never`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl delete job import -n etl",
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: import\n  namespace: etl\nspec:\n  backoffLimit: 6\n  podFailurePolicy:\n    rules:\n    - action: FailJob\n      onExitCodes:\n        containerName: import\n        operator: In\n        values: [2]\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: import\n        image: busybox:1.36\n        command: [\"sh\", \"-c\", \"echo importing; exit 0\"]\nEOF",
+      "kubectl get job import -n etl -o yaml"
+    ],
+    "explanation": "A pod failure policy decides per failed pod: `FailJob` stops the Job, `Ignore` doesn't count the failure against `backoffLimit` (useful for `DisruptionTarget`, for example a node drain), and `Count` is the default behaviour. Rules can match exit codes or pod conditions.\n\nThe policy only works with `restartPolicy: Never`, because the kubelet would otherwise restart the container in place and the Job controller would never see the exit code.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-failure-policy"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-163",
+    "number": 163,
+    "title": "Start All StatefulSet Replicas at Once",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "statefulset",
+      "pod-management-policy"
+    ],
+    "summary": "Create a StatefulSet that keeps stable identities but launches its pods in parallel.",
+    "scenario": "The search shards each need a stable name, but they don't depend on each other, so starting them one by one only slows down recovery.\n\nCreate StatefulSet `shard` in namespace `search` with 3 replicas of `nginx:1.27`, label `app: shard`, governed by the existing headless Service `shard`, that creates and deletes its pods **in parallel**.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: search\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: shard\n  namespace: search\nspec:\n  clusterIP: None\n  selector:\n    app: shard\n  ports:\n  - port: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The StatefulSet starts pods in parallel",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "StatefulSet",
+            "name": "shard",
+            "query": "spec.podManagementPolicy",
+            "namespace": "search",
+            "equals": "Parallel"
+          },
+          {
+            "type": "resourceField",
+            "kind": "StatefulSet",
+            "name": "shard",
+            "query": "spec.serviceName",
+            "namespace": "search",
+            "equals": "shard"
+          },
+          {
+            "type": "resourceField",
+            "kind": "StatefulSet",
+            "name": "shard",
+            "query": "spec.replicas",
+            "namespace": "search",
+            "equals": 3
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "All three shards run with stable names",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "shard-0",
+            "query": "status.phase",
+            "namespace": "search",
+            "equals": "Running"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "shard-1",
+            "query": "status.phase",
+            "namespace": "search",
+            "equals": "Running"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "shard-2",
+            "query": "status.phase",
+            "namespace": "search",
+            "equals": "Running"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`spec.podManagementPolicy` is `OrderedReady` (default) or `Parallel`; it can't be changed later.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: shard\n  namespace: search\nspec:\n  serviceName: shard\n  replicas: 3\n  podManagementPolicy: Parallel\n  selector:\n    matchLabels:\n      app: shard\n  template:\n    metadata:\n      labels:\n        app: shard\n    spec:\n      containers:\n      - name: shard\n        image: nginx:1.27\nEOF",
+      "kubectl get pods -n search"
+    ],
+    "explanation": "`OrderedReady` creates `shard-0`, waits until it is Ready, then creates `shard-1`, and scales down in reverse. `Parallel` keeps the stable names, DNS records and per-pod volumes, but skips the waiting, which suits sharded or peer-to-peer systems where members don't bootstrap from each other.\n\nThe policy only affects scaling; rolling updates still replace one pod at a time.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#pod-management-policies"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-164",
+    "number": 164,
+    "title": "Shrink an Image with a Multi-Stage Build",
+    "domain": 1,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "image",
+      "dockerfile",
+      "multi-stage"
+    ],
+    "summary": "Split a Dockerfile into a build stage and a minimal runtime stage that runs as non-root.",
+    "scenario": "`/root/greeter/Dockerfile` builds a Go service and ships the whole Go toolchain in the final image, running as root.\n\nRewrite it as a **multi-stage** build:\n\n1. Stage `build` from `golang:1.23` compiles the binary to `/out/greeter` (keep `CGO_ENABLED=0`).\n2. The final stage starts from `gcr.io/distroless/static-debian12`, copies only the binary to `/greeter`, runs as user `65532:65532`, exposes `8080` and uses `ENTRYPOINT [\"/greeter\"]`.\n\nBuild it as `localhost:5000/greeter:2.0` and push it.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/greeter/Dockerfile",
+          "content": "FROM golang:1.23\nWORKDIR /src\nCOPY . .\nRUN go build -o /out/greeter .\nEXPOSE 8080\nCMD [\"/out/greeter\"]\n"
+        },
+        {
+          "path": "/root/greeter/main.go",
+          "content": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, \"hello\") })\n\thttp.ListenAndServe(\":8080\", nil)\n}\n"
+        },
+        {
+          "path": "/root/greeter/go.mod",
+          "content": "module greeter\n\ngo 1.23\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Dockerfile has two stages",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/greeter/Dockerfile",
+            "pattern": "^FROM golang:1\\.23 AS build",
+            "flags": "mi"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/greeter/Dockerfile",
+            "pattern": "^FROM gcr\\.io/distroless/static-debian12",
+            "flags": "m"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/greeter/Dockerfile",
+            "pattern": "^COPY --from=build /out/greeter /greeter",
+            "flags": "m"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The final image is minimal and non-root",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "docker inspect --format '{{.Config.User}}' localhost:5000/greeter:2.0",
+            "contains": "65532"
+          },
+          {
+            "type": "commandOutput",
+            "command": "docker inspect --format '{{json .Config.Entrypoint}}' localhost:5000/greeter:2.0",
+            "contains": "/greeter"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "It was pushed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /var/lib/registry/catalog.json",
+            "contains": "greeter:2.0"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Each `FROM` starts a new stage; name one with `AS build` and copy from it with `COPY --from=build`.",
+        "cost": 5
+      },
+      {
+        "text": "Only the last stage ends up in the image, so the toolchain and sources are left behind.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat > /root/greeter/Dockerfile <<'EOF'\nFROM golang:1.23 AS build\nWORKDIR /src\nCOPY . .\nRUN CGO_ENABLED=0 go build -o /out/greeter .\n\nFROM gcr.io/distroless/static-debian12\nCOPY --from=build /out/greeter /greeter\nUSER 65532:65532\nEXPOSE 8080\nENTRYPOINT [\"/greeter\"]\nEOF",
+      "cd /root/greeter",
+      "docker build -t localhost:5000/greeter:2.0 .",
+      "docker push localhost:5000/greeter:2.0",
+      "docker inspect --format '{{.Config.User}}' localhost:5000/greeter:2.0"
+    ],
+    "explanation": "Multi-stage builds keep compilers, package caches and source code out of the runtime image: smaller pulls, fewer CVEs and less for an attacker to use. A static Go binary needs nothing but itself, so `distroless/static` (or even `scratch`) is enough.\n\nSetting a numeric `USER` lets Kubernetes verify `runAsNonRoot: true` without knowing the image's `/etc/passwd`.",
+    "references": [
+      "https://docs.docker.com/build/building/multi-stage/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-165",
+    "number": 165,
+    "title": "Recover the Values a Release Was Installed With",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "helm",
+      "values"
+    ],
+    "summary": "Read back the user-supplied values of a Helm release and reuse them for an upgrade.",
+    "scenario": "Someone installed release `frontend` (chart `bitnami/nginx`) in namespace `web` with a few `--set` flags, and nobody wrote them down.\n\n1. Save the values that were supplied at install time to `/root/frontend-values.yaml`.\n2. Upgrade the release to `replicaCount=3`, **keeping every other value** that was set before.",
+    "setup": {
+      "commands": [
+        "helm repo add bitnami https://charts.bitnami.com/bitnami",
+        "helm install frontend bitnami/nginx -n web --create-namespace --version 18.1.6 --set replicaCount=1 --set service.type=NodePort"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The supplied values were saved",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/frontend-values.yaml",
+            "pattern": "service"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/frontend-values.yaml",
+            "pattern": "NodePort"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The upgrade kept the old values",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "helm get values frontend -n web",
+            "contains": "replicaCount: 3"
+          },
+          {
+            "type": "commandOutput",
+            "command": "helm get values frontend -n web",
+            "contains": "NodePort"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "frontend-nginx",
+            "query": "spec.type",
+            "namespace": "web",
+            "equals": "NodePort"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "A second revision exists",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "helm history frontend -n web",
+            "matches": "^2\\s"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`helm get values frontend -n web` prints only what the user supplied; `--all` adds the chart defaults.",
+        "cost": 5
+      },
+      {
+        "text": "`helm upgrade frontend bitnami/nginx -n web -f /root/frontend-values.yaml --set replicaCount=3` (or `--reuse-values`).",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "helm get values frontend -n web > /root/frontend-values.yaml",
+      "cat /root/frontend-values.yaml",
+      "helm upgrade frontend bitnami/nginx -n web --version 18.1.6 -f /root/frontend-values.yaml --set replicaCount=3",
+      "helm get values frontend -n web"
+    ],
+    "explanation": "`helm upgrade` without values resets everything to the chart defaults, a common way to lose settings. Either pass the saved values back with `-f`, or use `--reuse-values` (which merges new `--set` flags onto the last release's values). Keeping values files in Git avoids the problem altogether.",
+    "references": [
+      "https://helm.sh/docs/helm/helm_get_values/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-166",
+    "number": 166,
+    "title": "Stamp Every Resource with an Owner Annotation",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "kustomize",
+      "annotations",
+      "namespaces"
+    ],
+    "summary": "Use Kustomize to put a set of manifests in one namespace and annotate every object.",
+    "scenario": "`/root/payments` has `deployment.yaml` and `service.yaml` for app `ledger` and a `kustomization.yaml` that lists them.\n\nChange the kustomization so that every resource:\n\n- is created in namespace `payments` (don't edit the manifests themselves)\n- carries the annotations `owner: team-payments` and `oncall: \"#payments-oncall\"`\n\nThen apply it with `kubectl apply -k`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n"
+      ],
+      "files": [
+        {
+          "path": "/root/payments/deployment.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: nginx:1.27\n"
+        },
+        {
+          "path": "/root/payments/service.yaml",
+          "content": "apiVersion: v1\nkind: Service\nmetadata:\n  name: ledger\n  namespace: default\nspec:\n  selector:\n    app: ledger\n  ports:\n  - port: 80\n    targetPort: 80\n"
+        },
+        {
+          "path": "/root/payments/kustomization.yaml",
+          "content": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- deployment.yaml\n- service.yaml\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Both resources are in payments",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Deployment",
+            "name": "ledger",
+            "namespace": "payments"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Service",
+            "name": "ledger",
+            "namespace": "payments"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Both are annotated",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "metadata.annotations.owner",
+            "namespace": "payments",
+            "equals": "team-payments"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "ledger",
+            "query": "metadata.annotations.oncall",
+            "namespace": "payments",
+            "equals": "#payments-oncall"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The manifests weren't edited",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/payments/deployment.yaml",
+            "pattern": "owner",
+            "negate": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`namespace:` and `commonAnnotations:` in `kustomization.yaml` apply to every resource.",
+        "cost": 5
+      },
+      {
+        "text": "Quote `\"#payments-oncall\"`: an unquoted `#` starts a YAML comment.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat > /root/payments/kustomization.yaml <<'EOF'\napiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnamespace: payments\ncommonAnnotations:\n  owner: team-payments\n  oncall: \"#payments-oncall\"\nresources:\n- deployment.yaml\n- service.yaml\nEOF",
+      "kubectl kustomize /root/payments",
+      "kubectl apply -k /root/payments"
+    ],
+    "explanation": "`commonAnnotations` adds annotations to every resource (and to pod templates); `labels` with `includeSelectors: false` is the safer equivalent for labels, since `commonLabels` also rewrites selectors, which are immutable on Deployments.\n\nThe kustomization's `namespace` overrides whatever the manifests say, which makes the same files reusable across namespaces.",
+    "references": [
+      "https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/commonannotations/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-167",
+    "number": 167,
+    "title": "Pull Images from a Mirror with Kustomize",
+    "domain": 2,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "kustomize",
+      "images",
+      "registry"
+    ],
+    "summary": "Rewrite image names and tags at build time with the Kustomize images transformer.",
+    "scenario": "The cluster can no longer pull from Docker Hub. `/root/shop/deployment.yaml` uses `nginx:1.25` and `redis:7.2`, and the mirror is `registry.corp.example.com/mirror/`.\n\nEdit `/root/shop/kustomization.yaml` (not the Deployment) so that:\n\n- `nginx` becomes `registry.corp.example.com/mirror/nginx:1.27`\n- `redis` becomes `registry.corp.example.com/mirror/redis`, **keeping** its tag `7.2`\n\nApply it with `kubectl apply -k`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: mirror-test\n"
+      ],
+      "files": [
+        {
+          "path": "/root/shop/deployment.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\n  namespace: mirror-test\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    metadata:\n      labels:\n        app: shop\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.25\n      - name: cache\n        image: redis:7.2\n"
+        },
+        {
+          "path": "/root/shop/kustomization.yaml",
+          "content": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- deployment.yaml\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Images come from the mirror",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "shop",
+            "query": "spec.template.spec.containers[?(@.name=='web')].image",
+            "namespace": "mirror-test",
+            "equals": "registry.corp.example.com/mirror/nginx:1.27"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "shop",
+            "query": "spec.template.spec.containers[?(@.name=='cache')].image",
+            "namespace": "mirror-test",
+            "equals": "registry.corp.example.com/mirror/redis:7.2"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment file is unchanged",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/shop/deployment.yaml",
+            "pattern": "image: nginx:1\\.25"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "The `images` field matches by image `name` and can set `newName`, `newTag` or `digest`.",
+        "cost": 5
+      },
+      {
+        "text": "Leave `newTag` out for redis so its existing tag is kept. `kustomize edit set image` writes the same entries.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat > /root/shop/kustomization.yaml <<'EOF'\napiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- deployment.yaml\nimages:\n- name: nginx\n  newName: registry.corp.example.com/mirror/nginx\n  newTag: \"1.27\"\n- name: redis\n  newName: registry.corp.example.com/mirror/redis\nEOF",
+      "kubectl kustomize /root/shop | grep image:",
+      "kubectl apply -k /root/shop"
+    ],
+    "explanation": "The images transformer rewrites every container and init container whose image name matches, across all resources, without touching the source manifests. That makes registry moves and tag bumps a one-line change per image.\n\n`newTag` must be a string, so quote numeric tags such as `\"1.27\"`.",
+    "references": [
+      "https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/images/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-168",
+    "number": 168,
+    "title": "Uninstall a Release but Keep Its History",
+    "domain": 2,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "helm",
+      "uninstall",
+      "history"
+    ],
+    "summary": "Remove a Helm release's resources while keeping its record, so it can be inspected or rolled back.",
+    "scenario": "The `promo` release in namespace `campaign` is over, but the marketing team may want it back next quarter with exactly the same settings.\n\n1. Uninstall release `promo`, **keeping its history**.\n2. Save the list of uninstalled releases in `campaign` to `/root/uninstalled.txt`.",
+    "setup": {
+      "commands": [
+        "helm repo add bitnami https://charts.bitnami.com/bitnami",
+        "helm install promo bitnami/nginx -n campaign --create-namespace --version 18.1.6"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The release's resources are gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Deployment",
+            "name": "promo-nginx",
+            "namespace": "campaign",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Helm still knows the release",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "helm list -n campaign --uninstalled",
+            "matches": "^promo\\s.*uninstalled"
+          },
+          {
+            "type": "commandOutput",
+            "command": "helm history promo -n campaign",
+            "contains": "uninstalled"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The list was saved",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/uninstalled.txt",
+            "pattern": "promo"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`helm uninstall promo -n campaign --keep-history`.",
+        "cost": 5
+      },
+      {
+        "text": "`helm list -n campaign --uninstalled` lists releases kept that way.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "helm uninstall promo -n campaign --keep-history",
+      "helm list -n campaign --uninstalled > /root/uninstalled.txt",
+      "cat /root/uninstalled.txt"
+    ],
+    "explanation": "By default `helm uninstall` deletes the release's Secrets too, so its history and values are lost. With `--keep-history` the resources are removed but the release record stays with status `uninstalled`; `helm rollback promo <revision>` brings it back with the same values.",
+    "references": [
+      "https://helm.sh/docs/helm/helm_uninstall/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-169",
+    "number": 169,
+    "title": "Collect Logs from Every Replica at Once",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "logs",
+      "label-selector",
+      "debugging"
+    ],
+    "summary": "Read the logs of all pods behind a label in one command and tell the lines apart.",
+    "scenario": "Deployment `api` in namespace `orders` has three replicas, and one of them returns errors. Reading pod logs one by one is slow.\n\nSave the logs of **all** pods with label `app=api` to `/root/api-logs.txt`, with every line **prefixed by the pod it came from**.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: orders\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: orders\nspec:\n  replicas: 3\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n      annotations:\n        cks.lab/logs: \"GET /orders 200\"\n    spec:\n      containers:\n      - name: api\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Every pod's logs were collected with a prefix",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/api-logs.txt",
+            "pattern": "^\\[pod/api-[a-z0-9]+-[a-z0-9]+/api\\] ",
+            "flags": "m"
+          },
+          {
+            "type": "commandOutput",
+            "command": "grep -c '^\\[pod/api-' /root/api-logs.txt",
+            "gte": 3
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl logs -l app=api -n orders` reads every matching pod.",
+        "cost": 5
+      },
+      {
+        "text": "Add `--prefix` so each line starts with `[pod/<name>/<container>]`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl logs -n orders -l app=api --prefix > /root/api-logs.txt",
+      "cat /root/api-logs.txt"
+    ],
+    "explanation": "`kubectl logs -l` follows a label selector instead of a pod name (up to 5 pods concurrently with `-f`, raised with `--max-log-requests`). `--prefix` makes the output usable, and `--all-containers` includes sidecars.\n\n`kubectl logs deploy/api` is different: it picks **one** pod of the Deployment.",
+    "references": [
+      "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-170",
+    "number": 170,
+    "title": "Move an Autoscaler Manifest to the Current API",
+    "domain": 3,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "deprecation",
+      "hpa",
+      "api-versions"
+    ],
+    "summary": "Update an HPA manifest written for a removed API version and apply it.",
+    "scenario": "`/root/checkout-hpa.yaml` was written years ago, and `kubectl apply` now fails with `no matches for kind \"HorizontalPodAutoscaler\" in version \"autoscaling/v2beta2\"`.\n\nUpdate the file to the current stable API version (the spec itself doesn't need to change) and apply it.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\n  namespace: shop\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: checkout\n  template:\n    metadata:\n      labels:\n        app: checkout\n    spec:\n      containers:\n      - name: checkout\n        image: nginx:1.27\n        resources:\n          requests:\n            cpu: 100m\n"
+      ],
+      "files": [
+        {
+          "path": "/root/checkout-hpa.yaml",
+          "content": "apiVersion: autoscaling/v2beta2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: checkout\n  namespace: shop\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: checkout\n  minReplicas: 2\n  maxReplicas: 10\n  metrics:\n  - type: Resource\n    resource:\n      name: cpu\n      target:\n        type: Utilization\n        averageUtilization: 60\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The file uses the current version",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/checkout-hpa.yaml",
+            "query": "apiVersion",
+            "equals": "autoscaling/v2"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The HPA exists",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "HorizontalPodAutoscaler",
+            "name": "checkout",
+            "query": "spec.maxReplicas",
+            "namespace": "shop",
+            "equals": 10
+          },
+          {
+            "type": "resourceField",
+            "kind": "HorizontalPodAutoscaler",
+            "name": "checkout",
+            "query": "spec.metrics[0].resource.target.averageUtilization",
+            "namespace": "shop",
+            "equals": 60
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl api-resources | grep -i horizontal` or `kubectl explain hpa | head` shows the served version.",
+        "cost": 5
+      },
+      {
+        "text": "`autoscaling/v2beta2` was removed in 1.26; `autoscaling/v2` has the same `metrics` schema.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl explain hpa | head -3",
+      "sed -i 's#^apiVersion: autoscaling/v2beta2#apiVersion: autoscaling/v2#' /root/checkout-hpa.yaml",
+      "kubectl apply -f /root/checkout-hpa.yaml"
+    ],
+    "explanation": "`autoscaling/v2beta2` (removed in 1.26) and `v2beta1` (1.25) map field for field onto `autoscaling/v2`, so the fix is just the `apiVersion`. For other kinds the move can involve schema changes; `kubectl convert` (a separate plugin) helps there.\n\nCheck the deprecation guide before each cluster upgrade, and run `kubectl apply --dry-run=server` against your manifests to catch removed versions early.",
+    "references": [
+      "https://kubernetes.io/docs/reference/using-api/deprecation-guide/#horizontalpodautoscaler-v126"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-171",
+    "number": 171,
+    "title": "Record Why a Container Last Exited",
+    "domain": 3,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "debugging",
+      "jsonpath",
+      "crashloop"
+    ],
+    "summary": "Pull a crashing container's last exit code and reason out of the pod status.",
+    "scenario": "Pod `sync` in namespace `data` keeps restarting. Before changing anything, the team wants the facts.\n\n1. Write the **exit code** of the container's last termination to `/root/exit-code.txt` (just the number).\n2. Write the container's **restart count** to `/root/restarts.txt` (just the number).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: data\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: sync\n  namespace: data\nspec:\n  containers:\n  - name: sync\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"echo syncing; sleep 2; exit 3\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The exit code was recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/exit-code.txt",
+            "pattern": "^3\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The restart count was recorded",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "test \"$(cat /root/restarts.txt)\" = \"$(kubectl get pod sync -n data -o jsonpath='{.status.containerStatuses[0].restartCount}')\" && echo same",
+            "contains": "same"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod sync -n data` shows `Last State: Terminated` with the exit code.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get pod sync -n data -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get pod sync -n data -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}' > /root/exit-code.txt",
+      "kubectl get pod sync -n data -o jsonpath='{.status.containerStatuses[0].restartCount}' > /root/restarts.txt",
+      "cat /root/exit-code.txt /root/restarts.txt"
+    ],
+    "explanation": "While a container is in `CrashLoopBackOff`, its current `state` is `waiting`; the useful information is in `lastState.terminated`: `exitCode`, `reason` (`Error`, `OOMKilled`, `Completed`) and the timestamps. Exit code 137 means SIGKILL (often OOM), 143 means SIGTERM, and small numbers come from the application itself.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-172",
+    "number": 172,
+    "title": "Store a Certificate and Key as a TLS Secret",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "secrets",
+      "tls"
+    ],
+    "summary": "Create a kubernetes.io/tls Secret from a certificate and key file.",
+    "scenario": "The certificate and key for `api.example.com` are in `/root/certs/api.crt` and `/root/certs/api.key`.\n\nCreate Secret `api-tls` in namespace `edge` of type `kubernetes.io/tls` from those files, so an Ingress or Gateway can use it.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: edge\n"
+      ],
+      "files": [
+        {
+          "path": "/root/certs/api.crt",
+          "content": "{{cert:CN=api.example.com;issuer=CN=Example Corp CA;days=365;key=api;san=DNS:api.example.com}}"
+        },
+        {
+          "path": "/root/certs/api.key",
+          "content": "{{key:api}}"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Secret has the TLS type",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "api-tls",
+            "query": "type",
+            "namespace": "edge",
+            "equals": "kubernetes.io/tls"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It holds the certificate and key",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "api-tls",
+            "query": "data['tls.crt']",
+            "namespace": "edge",
+            "exists": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "api-tls",
+            "query": "data['tls.key']",
+            "namespace": "edge",
+            "exists": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret api-tls -n edge -o jsonpath='{.data.tls\\.crt}' | base64 -d | openssl x509 -noout -subject",
+            "contains": "api.example.com"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create secret tls api-tls -n edge --cert=/root/certs/api.crt --key=/root/certs/api.key`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl create secret tls api-tls -n edge --cert=/root/certs/api.crt --key=/root/certs/api.key",
+      "kubectl get secret api-tls -n edge"
+    ],
+    "explanation": "A TLS Secret must use the keys `tls.crt` and `tls.key`; `kubectl create secret tls` names them correctly and checks that the key matches the certificate. Creating a generic Secret with other key names is a common reason an Ingress silently falls back to its default certificate.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-173",
+    "number": 173,
+    "title": "Tell an App Its Own Memory Limit",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "downward-api",
+      "resources",
+      "env"
+    ],
+    "summary": "Expose a container's memory limit to it as an environment variable in megabytes.",
+    "scenario": "The JVM in pod `jvm` (namespace `runtime`) sizes its heap from the variable `MEMORY_LIMIT_MB`. Today the value is hard-coded and drifts from the real limit.\n\nRecreate the pod (image `busybox:1.36`, command `sleep 3600`, memory request `256Mi`, memory limit `512Mi`) so that `MEMORY_LIMIT_MB` comes **from the container's own memory limit**, expressed in MiB.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: runtime\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: jvm\n  namespace: runtime\nspec:\n  containers:\n  - name: jvm\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    env:\n    - name: MEMORY_LIMIT_MB\n      value: \"300\"\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The variable comes from the limit",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "jvm",
+            "query": "spec.containers[0].env[?(@.name=='MEMORY_LIMIT_MB')].valueFrom.resourceFieldRef.resource",
+            "namespace": "runtime",
+            "equals": "limits.memory"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "jvm",
+            "query": "spec.containers[0].resources.limits.memory",
+            "namespace": "runtime",
+            "equals": "512Mi"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The app sees the limit in MiB",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n runtime jvm -- printenv MEMORY_LIMIT_MB",
+            "matches": "^512\\s*$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`valueFrom.resourceFieldRef` exposes `requests.*` or `limits.*` of a container.",
+        "cost": 5
+      },
+      {
+        "text": "Set `divisor: 1Mi` to get `512` instead of a byte count.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl delete pod jvm -n runtime --now",
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: Pod\nmetadata:\n  name: jvm\n  namespace: runtime\nspec:\n  containers:\n  - name: jvm\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    resources:\n      requests:\n        memory: 256Mi\n      limits:\n        memory: 512Mi\n    env:\n    - name: MEMORY_LIMIT_MB\n      valueFrom:\n        resourceFieldRef:\n          containerName: jvm\n          resource: limits.memory\n          divisor: 1Mi\nEOF",
+      "kubectl exec -n runtime jvm -- printenv MEMORY_LIMIT_MB"
+    ],
+    "explanation": "`resourceFieldRef` is part of the Downward API: the kubelet fills in the value at container start, rounding up to the divisor. If no limit is set, the node's allocatable value is used instead, which is rarely what an app wants, so set the limit too.\n\nUnlike `fieldRef`, a `resourceFieldRef` in an env var defaults `containerName` to the container itself.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/inject-data-application/environment-variable-expose-pod-information/#use-container-fields-as-values-for-environment-variables"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-174",
+    "number": 174,
+    "title": "Let an App Read Exactly One Secret",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "rbac",
+      "secrets",
+      "resource-names"
+    ],
+    "summary": "Grant a ServiceAccount get access to one named Secret and nothing else.",
+    "scenario": "The `invoicer` app (ServiceAccount `invoicer`, namespace `billing`) fetches Secret `stripe-key` through the API. Namespace `billing` holds other Secrets it must not see.\n\nCreate Role `read-stripe-key` and RoleBinding `invoicer-read-stripe-key` so that `invoicer` can **get** `stripe-key` only. It must not be able to list Secrets or read any other Secret.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: billing\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: invoicer\n  namespace: billing\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: stripe-key\n  namespace: billing\nstringData:\n  key: sk_test_51Hx\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-password\n  namespace: billing\nstringData:\n  password: hunter2\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The app can read its Secret",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoicer",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": true,
+            "namespace": "billing",
+            "name": "stripe-key"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Nothing more",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoicer",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "billing",
+            "name": "db-password"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoicer",
+            "verb": "list",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "billing"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:billing:invoicer",
+            "verb": "watch",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "billing"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create role read-stripe-key -n billing --verb=get --resource=secrets --resource-name=stripe-key`.",
+        "cost": 5
+      },
+      {
+        "text": "`list` and `watch` can't be limited by `resourceNames` in a useful way: they would return every Secret.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: read-stripe-key\n  namespace: billing\nrules:\n- apiGroups: [\"\"]\n  resources: [\"secrets\"]\n  resourceNames: [\"stripe-key\"]\n  verbs: [\"get\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: invoicer-read-stripe-key\n  namespace: billing\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: read-stripe-key\nsubjects:\n- kind: ServiceAccount\n  name: invoicer\n  namespace: billing\nEOF",
+      "kubectl auth can-i get secret/stripe-key -n billing --as=system:serviceaccount:billing:invoicer"
+    ],
+    "explanation": "`resourceNames` restricts `get`, `update`, `patch` and `delete` to named objects. Granting `list` on Secrets is effectively granting read access to all of them, because the list response contains the data.\n\nMounting the Secret as a volume or env var needs no RBAC at all for the app; API access is only for apps that read Secrets at run time.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-175",
+    "number": 175,
+    "title": "Pin a Namespace's Pod Security Level to a Version",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "pod-security",
+      "namespaces",
+      "labels"
+    ],
+    "summary": "Enforce the restricted Pod Security Standard at a fixed version so upgrades don't change what's allowed.",
+    "scenario": "Namespace `payments` must only run pods that meet the **restricted** Pod Security Standard. The security team also wants the rules pinned to the **v1.31** definition, so a cluster upgrade never tightens them unexpectedly.\n\nLabel the namespace to:\n\n- enforce `restricted`, pinned to version `v1.31`\n- also warn on `restricted` (latest version)",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Restricted is enforced at v1.31",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "payments",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "restricted"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "payments",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce-version']",
+            "equals": "v1.31"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "payments",
+            "query": "metadata.labels['pod-security.kubernetes.io/warn']",
+            "equals": "restricted"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "A privileged-looking pod is rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run probe -n payments --image=nginx:1.27 --dry-run=server -o name 2>&1",
+            "contains": "violates PodSecurity"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Labels `pod-security.kubernetes.io/<mode>` and `pod-security.kubernetes.io/<mode>-version`; modes are `enforce`, `audit` and `warn`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl label ns payments pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.31 pod-security.kubernetes.io/warn=restricted`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl label ns payments pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.31 pod-security.kubernetes.io/warn=restricted",
+      "kubectl run probe -n payments --image=nginx:1.27 --dry-run=server -o name"
+    ],
+    "explanation": "Without a `-version` label, a mode uses `latest`, so the checks follow the cluster version. Pinning `enforce` to the version you've tested against while warning at `latest` gives you notice of changes before they block deployments.\n\nExisting pods are never evicted by a label change; `kubectl label --dry-run=server` reports which running pods would violate the new level.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/pod-security-admission/#pod-security-admission-labels-for-namespaces"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-176",
+    "number": 176,
+    "title": "Write a Secret Manifest without Encoding by Hand",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "secrets",
+      "stringdata",
+      "manifests"
+    ],
+    "summary": "Use stringData so the API server does the base64 encoding of awkward values.",
+    "scenario": "The SMTP credentials for namespace `mailer` contain characters that are easy to get wrong when encoding by hand.\n\nCreate Secret `smtp` in `mailer` **from a manifest using `stringData`** with:\n\n- `username`: `mailer@example.com`\n- `password`: `p@ss: w0rd!` (including the colon and the space)",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: mailer\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Secret decodes to the exact values",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret smtp -n mailer -o jsonpath='{.data.username}' | base64 -d",
+            "equals": "mailer@example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret smtp -n mailer -o jsonpath='{.data.password}' | base64 -d",
+            "equals": "p@ss: w0rd!"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "It is an Opaque Secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "smtp",
+            "query": "type",
+            "namespace": "mailer",
+            "equals": "Opaque"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`stringData` takes plain strings; the API server encodes them into `data` on write.",
+        "cost": 5
+      },
+      {
+        "text": "Quote the password in YAML: `password: \"p@ss: w0rd!\"`, because `: ` would otherwise start a mapping.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: smtp\n  namespace: mailer\ntype: Opaque\nstringData:\n  username: mailer@example.com\n  password: \"p@ss: w0rd!\"\nEOF",
+      "kubectl get secret smtp -n mailer -o jsonpath='{.data.password}' | base64 -d"
+    ],
+    "explanation": "`stringData` is write-only: it is merged into `data` (base64-encoded) and never returned. It avoids the classic `echo` mistake of encoding a trailing newline into the value. Base64 is an encoding, not encryption, so treat a Secret manifest as sensitive whichever field you use.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configmap-secret/managing-secret-using-config-file/"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-177",
+    "number": 177,
+    "title": "Open an Existing Service on a NodePort",
+    "domain": 5,
+    "difficulty": "easy",
+    "xp": 200,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "services",
+      "nodeport"
+    ],
+    "summary": "Change a ClusterIP Service to NodePort with a fixed port so testers can reach it from outside.",
+    "scenario": "Service `preview` in namespace `qa` is ClusterIP only, and the external testers need to reach it on node port `30180`.\n\nChange the existing Service (don't delete it) to type **NodePort** with node port `30180`, keeping port 80.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: qa\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: preview\n  namespace: qa\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: preview\n  template:\n    metadata:\n      labels:\n        app: preview\n      annotations:\n        cks.lab/http-response: \"preview ok\"\n    spec:\n      containers:\n      - name: preview\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: preview\n  namespace: qa\nspec:\n  selector:\n    app: preview\n  ports:\n  - port: 80\n    targetPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Service is a NodePort on 30180",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "preview",
+            "query": "spec.type",
+            "namespace": "qa",
+            "equals": "NodePort"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "preview",
+            "query": "spec.ports[0].nodePort",
+            "namespace": "qa",
+            "equals": 30180
+          },
+          {
+            "type": "resourceField",
+            "kind": "Service",
+            "name": "preview",
+            "query": "spec.ports[0].port",
+            "namespace": "qa",
+            "equals": 80
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The app answers on the node",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "curl -s http://172.30.1.2:30180/",
+            "contains": "preview ok"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl edit svc preview -n qa`, or a patch that sets `type` and `ports[0].nodePort`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch svc preview -n qa -p '{\"spec\":{\"type\":\"NodePort\",\"ports\":[{\"port\":80,\"nodePort\":30180}]}}'`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl patch svc preview -n qa -p '{\"spec\":{\"type\":\"NodePort\",\"ports\":[{\"port\":80,\"targetPort\":80,\"nodePort\":30180}]}}'",
+      "curl -s http://172.30.1.2:30180/"
+    ],
+    "explanation": "A NodePort Service keeps its ClusterIP and adds a port on every node that forwards to it, so in-cluster clients keep working. Ports are merged by `port` in a strategic merge patch, so only the listed port changes.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/service/#type-nodeport"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-178",
+    "number": 178,
+    "title": "Let a Reporting App Reach Only the Warehouse Database",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 300,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "networkpolicy",
+      "egress",
+      "namespaces"
+    ],
+    "summary": "Limit a pod's egress to one database in another namespace, plus DNS.",
+    "scenario": "Pod `reports` (label `app: reports`) in namespace `reports` should only talk to the PostgreSQL pods (`app: postgres`) in namespace `warehouse` on TCP `5432`. It must still resolve names.\n\nCreate NetworkPolicy `reports-egress` in `reports` that allows exactly that, plus DNS to CoreDNS in `kube-system`. Everything else going out of `reports` must be blocked.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: reports\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: warehouse\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: reports\n  namespace: reports\n  labels:\n    app: reports\nspec:\n  containers:\n  - name: reports\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: postgres\n  namespace: warehouse\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: postgres\n  template:\n    metadata:\n      labels:\n        app: postgres\n    spec:\n      containers:\n      - name: postgres\n        image: postgres:16\n        ports:\n        - containerPort: 5432\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: postgres\n  namespace: warehouse\nspec:\n  selector:\n    app: postgres\n  ports:\n  - port: 5432\n    targetPort: 5432\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cache\n  namespace: warehouse\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cache\n  template:\n    metadata:\n      labels:\n        app: cache\n    spec:\n      containers:\n      - name: cache\n        image: redis:7.2\n        ports:\n        - containerPort: 6379\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: cache\n  namespace: warehouse\nspec:\n  selector:\n    app: cache\n  ports:\n  - port: 6379\n    targetPort: 6379\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n      annotations:\n        cks.lab/http-response: \"web ok\"\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: default\nspec:\n  selector:\n    app: web\n  ports:\n  - port: 80\n    targetPort: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The database is reachable by name",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "reports"
+            },
+            "to": "postgres.warehouse",
+            "port": 5432,
+            "expect": "allow"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n reports reports -- nslookup postgres.warehouse.svc.cluster.local",
+            "contains": "Address: 10."
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Everything else is blocked",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "reports"
+            },
+            "to": "cache.warehouse",
+            "port": 6379,
+            "expect": "deny"
+          },
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "reports",
+              "pod": "reports"
+            },
+            "to": "web.default",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "One `to` entry with **both** `namespaceSelector` and `podSelector` means \"these pods in that namespace\".",
+        "cost": 5
+      },
+      {
+        "text": "Namespaces carry `kubernetes.io/metadata.name` automatically. Add a second rule for UDP and TCP 53 to `k8s-app: kube-dns` in `kube-system`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: reports-egress\n  namespace: reports\nspec:\n  podSelector:\n    matchLabels:\n      app: reports\n  policyTypes: [\"Egress\"]\n  egress:\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: warehouse\n      podSelector:\n        matchLabels:\n          app: postgres\n    ports:\n    - protocol: TCP\n      port: 5432\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: kube-system\n      podSelector:\n        matchLabels:\n          k8s-app: kube-dns\n    ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl exec -n reports reports -- nc -zv -w 2 postgres.warehouse 5432"
+    ],
+    "explanation": "In a `to`/`from` entry, `namespaceSelector` and `podSelector` together are ANDed; written as two separate list items (`- namespaceSelector` and `- podSelector`), they are ORed, which would allow every pod in `warehouse` plus every `app: postgres` pod in `reports`. Getting that dash wrong is the most common NetworkPolicy bug.\n\nOnce a pod is selected for egress, DNS is blocked too unless you allow it explicitly.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-179",
+    "number": 179,
+    "title": "A Policy that Lets in a Whole Namespace by Mistake",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "troubleshooting",
+      "selectors"
+    ],
+    "summary": "Fix an ingress rule whose selectors are ORed instead of ANDed.",
+    "scenario": "NetworkPolicy `allow-prometheus` in namespace `app` was meant to let **only** Prometheus (`app: prometheus` in namespace `monitoring`) scrape the `api` pods on port `9090`. A security review found that every pod in `monitoring` can reach them, and so can any pod labelled `app: prometheus` in other namespaces.\n\nFix the policy so only Prometheus in `monitoring` gets in.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: app\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: app\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: ghcr.io/acme/api:3.2\n    ports:\n    - containerPort: 9090\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: monitoring\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: grafana\n  namespace: monitoring\n  labels:\n    app: grafana\nspec:\n  containers:\n  - name: grafana\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: default\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-prometheus\n  namespace: app\nspec:\n  podSelector:\n    matchLabels:\n      app: api\n  policyTypes: [\"Ingress\"]\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: monitoring\n    - podSelector:\n        matchLabels:\n          app: prometheus\n    ports:\n    - protocol: TCP\n      port: 9090\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Prometheus can scrape",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "prometheus"
+            },
+            "to": "app/api",
+            "port": 9090,
+            "expect": "allow"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Other monitoring pods can't",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "monitoring",
+              "pod": "grafana"
+            },
+            "to": "app/api",
+            "port": 9090,
+            "expect": "deny"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Look-alikes elsewhere can't",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "default",
+              "pod": "prometheus"
+            },
+            "to": "app/api",
+            "port": 9090,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get netpol allow-prometheus -n app -o yaml`: count the dashes under `from`.",
+        "cost": 5
+      },
+      {
+        "text": "Make `podSelector` part of the same list item as `namespaceSelector` (remove its leading `-`).",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: allow-prometheus\n  namespace: app\nspec:\n  podSelector:\n    matchLabels:\n      app: api\n  policyTypes: [\"Ingress\"]\n  ingress:\n  - from:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: monitoring\n      podSelector:\n        matchLabels:\n          app: prometheus\n    ports:\n    - protocol: TCP\n      port: 9090\nEOF"
+    ],
+    "explanation": "Each item under `from` is a separate peer, and peers are ORed. A single item with both `namespaceSelector` and `podSelector` matches only pods that satisfy both. In YAML the difference is one dash, so read selectors carefully and test with real pods from each side.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors"
+    ],
+    "cert": "ckad"
+  },
+  {
+    "id": "ckad-180",
+    "number": 180,
+    "title": "Calls by Name Fail after an Egress Policy",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 250,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "networkpolicy",
+      "dns",
+      "troubleshooting"
+    ],
+    "summary": "Find that a new egress policy blocks DNS and allow lookups again without opening anything else.",
+    "scenario": "Since NetworkPolicy `checkout-egress` was added in namespace `checkout`, the `cart` pod can't call `http://payments`, although the policy explicitly allows traffic to the `payments` pods. Calling the pod IP directly works.\n\nFix the policy so that `cart` can reach `payments` by name again. Don't allow any other egress.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: checkout\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: cart\n  namespace: checkout\n  labels:\n    app: cart\nspec:\n  containers:\n  - name: cart\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\n  namespace: checkout\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: payments\n  template:\n    metadata:\n      labels:\n        app: payments\n      annotations:\n        cks.lab/http-response: \"payments ok\"\n    spec:\n      containers:\n      - name: payments\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: payments\n  namespace: checkout\nspec:\n  selector:\n    app: payments\n  ports:\n  - port: 80\n    targetPort: 80\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n      annotations:\n        cks.lab/http-response: \"web ok\"\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27\n        ports:\n        - containerPort: 80\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: default\nspec:\n  selector:\n    app: web\n  ports:\n  - port: 80\n    targetPort: 80\n",
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: checkout-egress\n  namespace: checkout\nspec:\n  podSelector: {}\n  policyTypes: [\"Egress\"]\n  egress:\n  - to:\n    - podSelector:\n        matchLabels:\n          app: payments\n    ports:\n    - protocol: TCP\n      port: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Names resolve again",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n checkout cart -- nslookup payments.checkout.svc.cluster.local",
+            "contains": "Address: 10."
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Payments is reachable by name",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n checkout cart -- wget -qO- -T 2 http://payments",
+            "contains": "payments ok"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Nothing else was opened",
+        "checks": [
+          {
+            "type": "connectivity",
+            "from": {
+              "namespace": "checkout",
+              "pod": "cart"
+            },
+            "to": "web.default",
+            "port": 80,
+            "expect": "deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl exec -n checkout cart -- nslookup payments` times out: the policy selects every pod for egress, so DNS is blocked too.",
+        "cost": 5
+      },
+      {
+        "text": "Add an egress rule to `k8s-app: kube-dns` in `kube-system` on UDP and TCP 53.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' | kubectl apply -f -\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: checkout-egress\n  namespace: checkout\nspec:\n  podSelector: {}\n  policyTypes: [\"Egress\"]\n  egress:\n  - to:\n    - podSelector:\n        matchLabels:\n          app: payments\n    ports:\n    - protocol: TCP\n      port: 80\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: kube-system\n      podSelector:\n        matchLabels:\n          k8s-app: kube-dns\n    ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl exec -n checkout cart -- wget -qO- -T 2 http://payments"
+    ],
+    "explanation": "The symptom \"IP works, name doesn't\" points at DNS. With egress isolation, every destination must be allowed, and the cluster DNS server is just another pod in `kube-system`. Allow both UDP and TCP 53, since large responses fall back to TCP.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/services-networking/network-policies/"
+    ],
+    "cert": "ckad"
+  }
+]

@@ -2,10 +2,11 @@
 import * as React from "react";
 import { motion } from "framer-motion";
 import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Clock, Flag, GraduationCap, History, Target, XCircle } from "lucide-react";
-import type { DomainId, ExamResult, Question } from "@/lib/types";
-import { QUESTIONS } from "@/lib/content";
-import { DOMAINS, getDomain } from "@/lib/domains";
-import { EXAM_PASS_BONUS, EXAM_PASS_PERCENT, QUIZ_ATTEMPT_XP, QUIZ_CORRECT_XP } from "@/lib/gamification/xp";
+import type { CertId, DomainId, ExamResult, Question } from "@/lib/types";
+import { questionsFor } from "@/lib/content";
+import { domainsFor, getDomain } from "@/lib/domains";
+import { getCert } from "@/lib/certs";
+import { EXAM_PASS_BONUS, QUIZ_ATTEMPT_XP, QUIZ_CORRECT_XP } from "@/lib/gamification/xp";
 import { useProgress } from "@/lib/store/progress-context";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -14,10 +15,9 @@ import { Progress } from "@/components/ui/progress";
 import { Markdown } from "@/components/markdown";
 import { cn, formatDuration, uid } from "@/lib/utils";
 
-const EXAM_MINUTES = 120;
-
 interface Session {
   id: string;
+  cert: CertId;
   mode: "exam" | "practice";
   domain?: DomainId;
   questions: Question[];
@@ -40,10 +40,15 @@ function shuffle<T>(xs: T[]): T[] {
 }
 
 export function ExamSimulator() {
-  const { progress, recordExam, answerQuestion } = useProgress();
+  const { progress, recordExam, answerQuestion, cert } = useProgress();
+  const track = getCert(cert);
+  const QUESTIONS = questionsFor(cert);
+  const DOMAINS = domainsFor(cert);
+  const EXAM_MINUTES = track.examMinutes;
   const [session, setSession] = React.useState<Session | null>(null);
   const [result, setResult] = React.useState<{ result: ExamResult; session: Session; xp: number } | null>(null);
   const [practiceDomain, setPracticeDomain] = React.useState<DomainId | 0>(0);
+  React.useEffect(() => setPracticeDomain(0), [cert]);
   const [now, setNow] = React.useState(Date.now());
 
   const finish = React.useCallback(
@@ -52,6 +57,7 @@ export function ExamSimulator() {
       const scorePercent = Math.round((correct / s.questions.length) * 100);
       const r: ExamResult = {
         id: s.id,
+        cert: s.cert,
         mode: s.mode,
         domain: s.domain,
         startedAt: s.startedAt,
@@ -59,7 +65,7 @@ export function ExamSimulator() {
         total: s.questions.length,
         correct,
         scorePercent,
-        passed: scorePercent >= EXAM_PASS_PERCENT,
+        passed: scorePercent >= getCert(s.cert).passPercent,
         answers: s.answers,
       };
       if (s.mode === "exam") for (const q of s.questions) if (s.answers[q.id]) answerQuestion(q.id, s.answers[q.id] === q.correct, { silent: true });
@@ -88,6 +94,7 @@ export function ExamSimulator() {
     setResult(null);
     setSession({
       id: uid("exam"),
+      cert,
       mode,
       domain: mode === "practice" && practiceDomain ? practiceDomain : undefined,
       questions: shuffle(pool),
@@ -100,16 +107,22 @@ export function ExamSimulator() {
     });
   };
 
+  const history = progress.exams.filter((e) => (e.cert ?? "cks") === cert);
+
   if (session) return <Runner session={session} setSession={setSession} onFinish={finish} now={now} onCheck={(q, ok) => answerQuestion(q.id, ok)} />;
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">Exam Simulator</h1>
-        <p className="text-sm text-muted-foreground">Scenario-based questions modelled on the CKS curriculum. The real exam is 2 hours, hands-on, with a 67% pass mark.</p>
+        <h1 className="text-2xl font-bold tracking-tight">
+          Exam Simulator <span style={{ color: track.color }}>· {track.code}</span>
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          Scenario-based questions modelled on the {track.code} curriculum. The real exam is {track.examMinutes / 60} hours, hands-on, with a {track.passPercent}% pass mark.
+        </p>
       </div>
 
-      {result && <Results data={result} onRetry={() => start(result.result.mode)} />}
+      {result && result.session.cert === cert && <Results data={result} onRetry={() => start(result.result.mode)} />}
 
       <div className="grid gap-4 md:grid-cols-2">
         <Card className="border-violet-500/30">
@@ -126,7 +139,7 @@ export function ExamSimulator() {
               <Badge variant="xp">+{QUIZ_CORRECT_XP} XP per correct answer</Badge>
               <Badge variant="xp">+{EXAM_PASS_BONUS} XP for passing</Badge>
             </div>
-            <Button className="w-full" onClick={() => start("exam")}>
+            <Button className="w-full" onClick={() => start("exam")} disabled={!QUESTIONS.length}>
               Start timed exam
             </Button>
           </CardContent>
@@ -150,14 +163,14 @@ export function ExamSimulator() {
                 );
               })}
             </select>
-            <Button className="w-full" variant="secondary" onClick={() => start("practice")}>
+            <Button className="w-full" variant="secondary" onClick={() => start("practice")} disabled={!QUESTIONS.length}>
               Start practice
             </Button>
           </CardContent>
         </Card>
       </div>
 
-      {progress.exams.length > 0 && (
+      {history.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -166,12 +179,12 @@ export function ExamSimulator() {
           </CardHeader>
           <CardContent>
             <ul className="divide-y text-sm">
-              {progress.exams.slice(0, 10).map((e) => (
+              {history.slice(0, 10).map((e) => (
                 <li key={e.id} className="flex items-center justify-between py-2">
                   <span className="flex items-center gap-2">
                     {e.passed ? <CheckCircle2 className="size-4 text-success" /> : <XCircle className="size-4 text-destructive" />}
                     <span className="capitalize">{e.mode}</span>
-                    {e.domain && <span className="text-muted-foreground">· {getDomain(e.domain).name}</span>}
+                    {e.domain && <span className="text-muted-foreground">· {getDomain(cert, e.domain).name}</span>}
                     <span className="text-xs text-muted-foreground">{new Date(e.finishedAt).toLocaleString()}</span>
                   </span>
                   <span className="tabular-nums">
@@ -191,7 +204,7 @@ function Runner({ session, setSession, onFinish, now, onCheck }: { session: Sess
   const q = session.questions[session.index];
   const chosen = session.answers[q.id];
   const checked = session.mode === "practice" && session.checked[q.id];
-  const d = getDomain(q.domain);
+  const d = getDomain(q.cert, q.domain);
   const remaining = session.deadline ? Math.max(0, Math.round((session.deadline - now) / 1000)) : undefined;
   const answered = Object.keys(session.answers).length;
   const update = (patch: Partial<Session>) => setSession((s) => (s ? { ...s, ...patch } : s));
@@ -340,7 +353,7 @@ function Runner({ session, setSession, onFinish, now, onCheck }: { session: Sess
 
 function Results({ data, onRetry }: { data: { result: ExamResult; session: Session; xp: number }; onRetry(): void }) {
   const { result, session, xp } = data;
-  const byDomain = DOMAINS.map((d) => {
+  const byDomain = domainsFor(session.cert).map((d) => {
     const qs = session.questions.filter((q) => q.domain === d.id);
     return { d, total: qs.length, correct: qs.filter((q) => result.answers[q.id] === q.correct).length };
   }).filter((x) => x.total);
@@ -355,7 +368,7 @@ function Results({ data, onRetry }: { data: { result: ExamResult; session: Sessi
             {result.mode === "exam" ? (result.passed ? "Passed" : "Not passed yet") : "Practice complete"}: {result.scorePercent}%
           </CardTitle>
           <CardDescription>
-            {result.correct} of {result.total} correct in {formatDuration(Math.round((result.finishedAt - result.startedAt) / 1000))}. Pass mark {EXAM_PASS_PERCENT}%.
+            {result.correct} of {result.total} correct in {formatDuration(Math.round((result.finishedAt - result.startedAt) / 1000))}. Pass mark {getCert(session.cert).passPercent}%.
             {xp > 0 && <span className="ml-1 font-semibold text-xp">+{xp} XP</span>}
           </CardDescription>
         </CardHeader>

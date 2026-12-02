@@ -180,16 +180,33 @@ export class Vfs {
     }
   }
 
-  /** Expands simple shell globs (`*`, `?`) against the filesystem. */
+  /** Expands simple shell globs (`*`, `?`) against the filesystem, in any path segment. */
   glob(pattern: string, cwd: string): string[] {
     if (!/[*?]/.test(pattern)) return [pattern];
     const abs = normalizePath(pattern, cwd);
-    const dir = dirname(abs);
-    const base = basename(abs);
-    const re = new RegExp("^" + base.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
-    const matches = this.list(dir)
-      .filter((name) => re.test(name) && !name.startsWith(".") === !base.startsWith("."))
-      .map((name) => (pattern.startsWith("/") ? normalizePath(`${dir}/${name}`) : relativize(normalizePath(`${dir}/${name}`), cwd, pattern)));
+    const segRe = (seg: string) => new RegExp("^" + seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+    let dirs = ["/"];
+    const segs = abs.split("/").filter(Boolean);
+    segs.forEach((seg, i) => {
+      const last = i === segs.length - 1;
+      const next: string[] = [];
+      for (const d of dirs) {
+        const join = (name: string) => (d === "/" ? `/${name}` : `${d}/${name}`);
+        if (!/[*?]/.test(seg)) {
+          const p = join(seg);
+          if (last ? this.exists(p) : this.isDir(p)) next.push(p);
+          continue;
+        }
+        const re = segRe(seg);
+        for (const name of this.list(d)) {
+          if (!re.test(name) || name.startsWith(".") !== seg.startsWith(".")) continue;
+          const p = join(name);
+          if (last || this.isDir(p)) next.push(p);
+        }
+      }
+      dirs = next;
+    });
+    const matches = dirs.map((m) => (pattern.startsWith("/") ? m : relativize(m, cwd, pattern)));
     return matches.length ? matches : [pattern];
   }
 }

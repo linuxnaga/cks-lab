@@ -1,7 +1,7 @@
 /** RBAC authorizer used by `kubectl auth can-i` and the verify engine. */
 import type { Cluster } from "./cluster";
 import type { K8sObject } from "./k8s";
-import { resolveKind } from "./k8s";
+import { matchesSelector, resolveKind, type LabelSelector } from "./k8s";
 
 type Spec = Record<string, unknown>;
 
@@ -54,7 +54,8 @@ function ruleMatches(rule: Spec, verb: string, apiGroup: string, resource: strin
 function rulesOf(cluster: Cluster, roleRef: Spec, ns?: string): Spec[] {
   const kind = String(roleRef.kind);
   const role = kind === "ClusterRole" ? cluster.get("ClusterRole", String(roleRef.name)) : cluster.get("Role", String(roleRef.name), ns);
-  return ((role as Spec | undefined)?.rules as Spec[]) ?? [];
+  const own = ((role as Spec | undefined)?.rules as Spec[]) ?? [];
+  return kind === "ClusterRole" && role ? [...own, ...aggregatedRules(cluster, role)] : own;
 }
 
 export interface CanResult {
@@ -108,4 +109,21 @@ export function authorizeChain(modes: string[], cluster: Cluster, subject: Subje
 
 export function bindingsFor(cluster: Cluster, subject: Subject): K8sObject[] {
   return [...cluster.list("ClusterRoleBinding"), ...cluster.list("RoleBinding", null)].filter((b) => subjectMatches((b as Spec).subjects as Spec[], subject, b.metadata.namespace));
+}
+
+/**
+ * Rules the ClusterRole aggregation controller adds: from ClusterRoles matching `aggregationRule`
+ * selectors, and for the built-in admin/edit/view roles from those labelled
+ * rbac.authorization.k8s.io/aggregate-to-<role>: "true".
+ */
+export function aggregatedRules(cluster: Cluster, role: K8sObject): Spec[] {
+  const selectors = ((((role as Spec).aggregationRule as Spec | undefined)?.clusterRoleSelectors as LabelSelector[] | undefined) ?? []).slice();
+  if (["admin", "edit", "view"].includes(role.metadata.name) && role.metadata.labels?.["kubernetes.io/bootstrapping"] === "rbac-defaults") {
+    selectors.push({ matchLabels: { [`rbac.authorization.k8s.io/aggregate-to-${role.metadata.name}`]: "true" } });
+  }
+  if (!selectors.length) return [];
+  return cluster
+    .list("ClusterRole")
+    .filter((r) => r !== role && selectors.some((sel) => matchesSelector(r.metadata.labels, sel)))
+    .flatMap((r) => ((r as Spec).rules as Spec[] | undefined) ?? []);
 }

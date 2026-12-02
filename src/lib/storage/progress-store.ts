@@ -4,6 +4,7 @@
  */
 import type { UserProgress } from "../types";
 import { createProgress } from "../gamification/engine";
+import { DEFAULT_CERT, isCertId } from "../certs";
 
 export const PROGRESS_KEY = "cks-lab:progress:v1";
 
@@ -38,6 +39,7 @@ export function migrateProgress(raw: unknown): UserProgress | null {
     exams: r.exams ?? [],
     badges: r.badges ?? {},
     xpLog: (r.xpLog ?? []).slice(-500),
+    activeCert: isCertId(r.activeCert) ? r.activeCert : DEFAULT_CERT,
   } as UserProgress;
 }
 
@@ -74,6 +76,6 @@ export function exportProgress(p: UserProgress): string {
 
 export function importProgress(json: string): UserProgress {
   const p = migrateProgress(JSON.parse(json));
-  if (!p) throw new Error("This file is not a CKS Lab progress export.");
+  if (!p) throw new Error("This file is not a Kubernetes Cert Lab progress export.");
   return p;
 }

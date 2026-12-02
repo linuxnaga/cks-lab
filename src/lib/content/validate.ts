@@ -1,5 +1,7 @@
 /** Runtime validation for authored JSON content so malformed batches fail loudly. */
 import type { Check, Flashcard, Lab, Question } from "../types";
+import { getCert, isCertId } from "../certs";
+import { domainsFor } from "../domains";
 
 const CHECK_TYPES: Check["type"][] = [
   "fileExists",
@@ -19,6 +21,7 @@ const CHECK_TYPES: Check["type"][] = [
   "serviceRestarted",
   "apiServerHealthy",
   "rbacCan",
+  "podCount",
 ];
 
 export class ContentError extends Error {}
@@ -29,9 +32,11 @@ function req(cond: unknown, msg: string): void {
 
 export function validateLab(l: Lab): Lab {
   const at = `lab ${l?.id ?? "?"}`;
-  req(/^lab-\d{3}$/.test(l.id), `${at}: id must look like lab-001`);
-  req(Number(l.id.slice(4)) === l.number, `${at}: number does not match id`);
-  req([1, 2, 3, 4, 5, 6].includes(l.domain), `${at}: invalid domain`);
+  req(isCertId(l.cert), `${at}: unknown certification ${l.cert}`);
+  const prefix = getCert(l.cert).labPrefix;
+  req(new RegExp(`^${prefix}\\d{3}$`).test(l.id), `${at}: id must look like ${prefix}001`);
+  req(Number(l.id.slice(prefix.length)) === l.number, `${at}: number does not match id`);
+  req(domainsFor(l.cert).some((d) => d.id === l.domain), `${at}: invalid domain`);
   req(["easy", "medium", "hard", "expert"].includes(l.difficulty), `${at}: invalid difficulty`);
   req(l.xp >= 100 && l.xp <= 500, `${at}: xp must be 100-500`);
   req(l.title && l.scenario && l.summary && l.explanation, `${at}: title, summary, scenario and explanation are required`);
@@ -46,14 +51,19 @@ export function validateLab(l: Lab): Lab {
 }
 
 export function validateFlashcard(c: Flashcard): Flashcard {
-  req(/^fc-\d{3}$/.test(c.id), `flashcard ${c.id}: id must look like fc-001`);
+  req(isCertId(c.cert), `flashcard ${c.id}: unknown certification ${c.cert}`);
+  const prefix = getCert(c.cert).flashcardPrefix;
+  req(new RegExp(`^${prefix}\\d{3}$`).test(c.id), `flashcard ${c.id}: id must look like ${prefix}001`);
   req(c.front && c.back, `flashcard ${c.id}: front and back are required`);
-  req([1, 2, 3, 4, 5, 6].includes(c.domain), `flashcard ${c.id}: invalid domain`);
+  req(domainsFor(c.cert).some((d) => d.id === c.domain), `flashcard ${c.id}: invalid domain`);
   return c;
 }
 
 export function validateQuestion(q: Question): Question {
-  req(/^q-\d{3}$/.test(q.id), `question ${q.id}: id must look like q-001`);
+  req(isCertId(q.cert), `question ${q.id}: unknown certification ${q.cert}`);
+  const prefix = getCert(q.cert).questionPrefix;
+  req(new RegExp(`^${prefix}\\d{3}$`).test(q.id), `question ${q.id}: id must look like ${prefix}001`);
+  req(domainsFor(q.cert).some((d) => d.id === q.domain), `question ${q.id}: invalid domain`);
   req(q.options.length >= 3, `question ${q.id}: needs at least 3 options`);
   req(q.options.some((o) => o.id === q.correct), `question ${q.id}: correct option ${q.correct} missing`);
   req(q.options.every((o) => o.explanation), `question ${q.id}: every option needs an explanation`);

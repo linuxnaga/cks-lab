@@ -4,7 +4,8 @@
  * and turns engine effects (XP, level-ups, badges) into UI notifications.
  */
 import * as React from "react";
-import type { ExamResult, Lab, ReviewGrade, UserProgress } from "../types";
+import type { CertId, ExamResult, Lab, ReviewGrade, UserProgress } from "../types";
+import { DEFAULT_CERT } from "../certs";
 import * as engine from "../gamification/engine";
 import type { Effects, Transition } from "../gamification/engine";
 import { LABS } from "../content";
@@ -30,6 +31,9 @@ export interface Celebration {
 
 interface ProgressContextValue {
   progress: UserProgress;
+  /** The certification track the learner is working on. */
+  cert: CertId;
+  setCert(cert: CertId): void;
   hydrated: boolean;
   toasts: Toast[];
   celebration: Celebration | null;
@@ -98,6 +102,13 @@ export function ProgressProvider({ children }: { children: React.ReactNode }) {
   const value = React.useMemo<ProgressContextValue>(
     () => ({
       progress,
+      cert: progress.activeCert ?? DEFAULT_CERT,
+      setCert: (cert) => {
+        if (ref.current.activeCert === cert) return;
+        const next = { ...ref.current, activeCert: cert };
+        ref.current = next;
+        setProgress(next);
+      },
       hydrated,
       toasts,
       celebration,

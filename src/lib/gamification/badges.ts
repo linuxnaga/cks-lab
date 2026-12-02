@@ -1,11 +1,17 @@
-import type { BadgeDefinition, BadgeContext, UserProgress } from "../types";
+import type { BadgeDefinition, BadgeContext, CertId, UserProgress } from "../types";
 import { levelForXp } from "./xp";
 import { isMastered } from "../srs/sm2";
 
 const completedLabs = (p: UserProgress) => Object.values(p.labs).filter((l) => l.status === "completed");
 
-function domainComplete(p: UserProgress, ctx: BadgeContext, domain: number): boolean {
-  const labs = ctx.labs.filter((l) => l.domain === domain);
+function completedIn(p: UserProgress, ctx: BadgeContext, cert: CertId): number {
+  return ctx.labs.filter((l) => l.cert === cert && p.labs[l.id]?.status === "completed").length;
+}
+
+const passedExam = (p: UserProgress, cert: CertId) => p.exams.some((e) => e.mode === "exam" && e.passed && (e.cert ?? "cks") === cert);
+
+function domainComplete(p: UserProgress, ctx: BadgeContext, cert: CertId, domain: number): boolean {
+  const labs = ctx.labs.filter((l) => l.cert === cert && l.domain === domain);
   return labs.length > 0 && labs.every((l) => p.labs[l.id]?.status === "completed");
 }
 
@@ -23,7 +29,15 @@ export const BADGES: BadgeDefinition[] = [
   { id: "speed-demon", name: "Speed Demon", description: "Finish a lab in under a third of its time limit.", icon: "Zap", tier: "silver", xpReward: 100,
     isUnlocked: (_p, ctx) => !!ctx.lastLab && ctx.lastLab.seconds <= (ctx.lastLab.lab.timeLimitMinutes * 60) / 3 },
   { id: "network-warden", name: "Network Warden", description: "Complete every Cluster Setup lab available.", icon: "Network", tier: "gold", xpReward: 500,
-    isUnlocked: (p, ctx) => domainComplete(p, ctx, 1) },
+    isUnlocked: (p, ctx) => domainComplete(p, ctx, "cks", 1) },
+  { id: "cluster-operator", name: "Cluster Operator", description: "Complete 10 CKA labs.", icon: "Server", tier: "silver", xpReward: 250,
+    isUnlocked: (p, ctx) => completedIn(p, ctx, "cka") >= 10 },
+  { id: "app-shipper", name: "App Shipper", description: "Complete 10 CKAD labs.", icon: "Rocket", tier: "silver", xpReward: 250,
+    isUnlocked: (p, ctx) => completedIn(p, ctx, "ckad") >= 10 },
+  { id: "triple-track", name: "Triple Track", description: "Complete a lab in each of the CKA, CKAD and CKS tracks.", icon: "Layers3", tier: "silver", xpReward: 200,
+    isUnlocked: (p, ctx) => (["cka", "ckad", "cks"] as CertId[]).every((c) => completedIn(p, ctx, c) >= 1) },
+  { id: "kubestronaut", name: "Kubestronaut Path", description: "Pass a timed exam simulation in all three tracks.", icon: "Orbit", tier: "platinum", xpReward: 1000,
+    isUnlocked: (p) => (["cka", "ckad", "cks"] as CertId[]).every((c) => passedExam(p, c)) },
   { id: "streak-3", name: "Warming Up", description: "Keep a 3 day streak.", icon: "Flame", tier: "bronze", xpReward: 50,
     isUnlocked: (p) => p.streak.longest >= 3 },
   { id: "streak-7", name: "On Fire", description: "Keep a 7 day streak.", icon: "Flame", tier: "silver", xpReward: 150,

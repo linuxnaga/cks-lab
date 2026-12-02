@@ -26,6 +26,10 @@ export interface KindInfo {
   short: string[];
   namespaced: boolean;
   apiVersion: string;
+  /** Other API versions the server still serves for this kind. */
+  altVersions?: string[];
+  /** API group of a kind registered by a CustomResourceDefinition. */
+  group?: string;
 }
 
 export const KINDS: KindInfo[] = [
@@ -55,15 +59,48 @@ export const KINDS: KindInfo[] = [
   { kind: "RuntimeClass", plural: "runtimeclasses", singular: "runtimeclass", short: [], namespaced: false, apiVersion: "node.k8s.io/v1" },
   { kind: "ValidatingWebhookConfiguration", plural: "validatingwebhookconfigurations", singular: "validatingwebhookconfiguration", short: [], namespaced: false, apiVersion: "admissionregistration.k8s.io/v1" },
   { kind: "CertificateSigningRequest", plural: "certificatesigningrequests", singular: "certificatesigningrequest", short: ["csr"], namespaced: false, apiVersion: "certificates.k8s.io/v1" },
+  { kind: "Job", plural: "jobs", singular: "job", short: [], namespaced: true, apiVersion: "batch/v1" },
+  { kind: "CronJob", plural: "cronjobs", singular: "cronjob", short: ["cj"], namespaced: true, apiVersion: "batch/v1" },
+  { kind: "PersistentVolume", plural: "persistentvolumes", singular: "persistentvolume", short: ["pv"], namespaced: false, apiVersion: "v1" },
+  { kind: "PersistentVolumeClaim", plural: "persistentvolumeclaims", singular: "persistentvolumeclaim", short: ["pvc"], namespaced: true, apiVersion: "v1" },
+  { kind: "StorageClass", plural: "storageclasses", singular: "storageclass", short: ["sc"], namespaced: false, apiVersion: "storage.k8s.io/v1" },
+  { kind: "HorizontalPodAutoscaler", plural: "horizontalpodautoscalers", singular: "horizontalpodautoscaler", short: ["hpa"], namespaced: true, apiVersion: "autoscaling/v2", altVersions: ["autoscaling/v1"] },
+  { kind: "Endpoints", plural: "endpoints", singular: "endpoints", short: ["ep"], namespaced: true, apiVersion: "v1" },
+  { kind: "EndpointSlice", plural: "endpointslices", singular: "endpointslice", short: [], namespaced: true, apiVersion: "discovery.k8s.io/v1" },
+  { kind: "PriorityClass", plural: "priorityclasses", singular: "priorityclass", short: ["pc"], namespaced: false, apiVersion: "scheduling.k8s.io/v1" },
+  { kind: "PodDisruptionBudget", plural: "poddisruptionbudgets", singular: "poddisruptionbudget", short: ["pdb"], namespaced: true, apiVersion: "policy/v1" },
+  { kind: "CustomResourceDefinition", plural: "customresourcedefinitions", singular: "customresourcedefinition", short: ["crd", "crds"], namespaced: false, apiVersion: "apiextensions.k8s.io/v1" },
+  { kind: "GatewayClass", plural: "gatewayclasses", singular: "gatewayclass", short: ["gc"], namespaced: false, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "Gateway", plural: "gateways", singular: "gateway", short: ["gtw"], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "HTTPRoute", plural: "httproutes", singular: "httproute", short: [], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1", altVersions: ["gateway.networking.k8s.io/v1beta1"] },
+  { kind: "ReferenceGrant", plural: "referencegrants", singular: "referencegrant", short: ["refgrant"], namespaced: true, apiVersion: "gateway.networking.k8s.io/v1beta1" },
 ];
 
+/** Kinds registered by the CustomResourceDefinitions of the cluster currently in use (see Cluster.syncCustomKinds). */
+let customKinds: KindInfo[] = [];
+
+export function setCustomKinds(kinds: KindInfo[]): void {
+  customKinds = kinds;
+}
+
+export function allKinds(): KindInfo[] {
+  return customKinds.length ? [...KINDS, ...customKinds] : KINDS;
+}
+
 export function resolveKind(token: string): KindInfo | undefined {
-  const t = token.toLowerCase().split(".")[0];
-  return KINDS.find((k) => k.plural === t || k.singular === t || k.short.includes(t) || k.kind.toLowerCase() === t);
+  const parts = token.toLowerCase().split(".");
+  const t = parts[0];
+  const group = parts.slice(1).join(".");
+  const match = (k: KindInfo) => k.plural === t || k.singular === t || k.short.includes(t) || k.kind.toLowerCase() === t;
+  if (group) {
+    const g = allKinds().find((k) => match(k) && (k.group ?? k.apiVersion.split("/")[0]) === group);
+    if (g) return g;
+  }
+  return KINDS.find(match) ?? customKinds.find(match);
 }
 
 export function kindInfo(kind: string): KindInfo | undefined {
-  return KINDS.find((k) => k.kind === kind);
+  return KINDS.find((k) => k.kind === kind) ?? customKinds.find((k) => k.kind === kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +187,11 @@ export function parseQuery(q: string): Seg[] {
       if (inner === "*") segs.push({ all: true });
       else if (/^-?\d+$/.test(inner)) segs.push({ index: Number(inner) });
       else if (/^["'].*["']$/.test(inner)) segs.push({ key: inner.slice(1, -1) });
-      else if (inner.includes("=")) {
+      else if (/^\?\(@\.[\w.-]+\s*==\s*(["'][^"']*["']|[\w.-]+)\s*\)$/.test(inner)) {
+        // JSONPath filter: [?(@.name=='x')]
+        const m = inner.match(/^\?\(@\.([\w.-]+)\s*==\s*["']?([^"')]*)["']?\s*\)$/)!;
+        segs.push({ where: [m[1], m[2]] });
+      } else if (inner.includes("=")) {
         const [k, ...v] = inner.split("=");
         segs.push({ where: [k.trim(), v.join("=").trim().replace(/^["']|["']$/g, "")] });
       } else segs.push({ key: inner });

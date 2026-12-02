@@ -10,7 +10,7 @@ export function generateStaticParams() {
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
   const { id } = await params;
   const lab = getLab(id);
-  return { title: lab ? `${String(lab.number).padStart(3, "0")} ${lab.title}` : "Lab not found" };
+  return { title: lab ? `${lab.cert.toUpperCase()} ${String(lab.number).padStart(3, "0")} ${lab.title}` : "Lab not found" };
 }
 
 export default async function LabPage({ params }: { params: Promise<{ id: string }> }) {

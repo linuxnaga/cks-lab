@@ -1,0 +1,692 @@
+[
+  {
+    "id": "cka-q-001",
+    "domain": 1,
+    "difficulty": "easy",
+    "tags": [
+      "rbac",
+      "serviceaccount"
+    ],
+    "scenario": "A CI bot running as ServiceAccount `deploy-bot` in namespace `ci` must update Deployments in `ci` only.",
+    "prompt": "Which binding achieves this with least privilege?",
+    "options": [
+      {
+        "id": "a",
+        "text": "A RoleBinding in `ci` to a Role allowing update/patch on deployments.apps",
+        "explanation": "Correct. Namespaced Role plus RoleBinding limits the grant to `ci` and to Deployments."
+      },
+      {
+        "id": "b",
+        "text": "Adding the bot to group `system:masters`",
+        "explanation": "`system:masters` bypasses RBAC entirely."
+      },
+      {
+        "id": "c",
+        "text": "A RoleBinding in `default` to ClusterRole `admin`",
+        "explanation": "Wrong namespace and far too broad."
+      },
+      {
+        "id": "d",
+        "text": "A ClusterRoleBinding to ClusterRole `edit`",
+        "explanation": "Grants edit rights in every namespace."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Grant the smallest set of verbs on the needed resources in the namespace where they are used."
+  },
+  {
+    "id": "cka-q-002",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "csr",
+      "kubeconfig"
+    ],
+    "scenario": "You approved a CSR for user `bob`, but `kubectl --kubeconfig bob.kubeconfig get pods` returns `Forbidden`.",
+    "prompt": "What is the most likely reason?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The certificate is invalid",
+        "explanation": "An invalid certificate gives `Unauthorized` (401), not `Forbidden`."
+      },
+      {
+        "id": "b",
+        "text": "No RoleBinding or ClusterRoleBinding grants `bob` access",
+        "explanation": "Correct. Authentication worked (403 is an authorization result); bob simply has no permissions yet."
+      },
+      {
+        "id": "c",
+        "text": "The CSR used the wrong signer",
+        "explanation": "A wrong signer would not issue a usable client certificate, leading to 401."
+      },
+      {
+        "id": "d",
+        "text": "bob's kubeconfig has no namespace",
+        "explanation": "Without a namespace kubectl uses `default`; that does not cause a 403 on its own."
+      }
+    ],
+    "correct": "b",
+    "explanation": "401 means the API server does not know who you are; 403 means it knows and RBAC said no."
+  },
+  {
+    "id": "cka-q-003",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "etcd",
+      "backup"
+    ],
+    "scenario": "`etcdctl snapshot save /opt/etcd.db --endpoints=https://127.0.0.1:2379` hangs and ends with `context deadline exceeded`.",
+    "prompt": "What is missing?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Stopping the API server first",
+        "explanation": "Snapshots are taken online; stopping the API server is unnecessary."
+      },
+      {
+        "id": "b",
+        "text": "`ETCDCTL_API=2`",
+        "explanation": "v3 is the default and required for snapshots."
+      },
+      {
+        "id": "c",
+        "text": "The `--cacert`, `--cert` and `--key` flags",
+        "explanation": "Correct. kubeadm's etcd requires client certificates; without them the TLS handshake fails and the client times out."
+      },
+      {
+        "id": "d",
+        "text": "Root permissions on `/opt`",
+        "explanation": "A permission problem gives an explicit error."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Copy the CA, cert and key paths from `/etc/kubernetes/manifests/etcd.yaml`."
+  },
+  {
+    "id": "cka-q-004",
+    "domain": 1,
+    "difficulty": "hard",
+    "tags": [
+      "kubeadm",
+      "upgrade"
+    ],
+    "scenario": "A cluster runs v1.29.6 and must reach v1.31.",
+    "prompt": "What is the supported path?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Upgrade kubelets to v1.31 first, then the control plane",
+        "explanation": "Kubelets must never be newer than the API server."
+      },
+      {
+        "id": "b",
+        "text": "Reinstall the cluster with kubeadm init",
+        "explanation": "Unnecessary and destroys the cluster's state."
+      },
+      {
+        "id": "c",
+        "text": "Upgrade directly to v1.31 with `kubeadm upgrade apply v1.31.0`",
+        "explanation": "kubeadm only supports one minor version at a time."
+      },
+      {
+        "id": "d",
+        "text": "Upgrade to v1.30.x first, then to v1.31.x, upgrading kubelets after each control-plane step",
+        "explanation": "Correct. One minor version per step; kubelets may lag the API server but never lead it."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Skipping minor versions is unsupported, and the version skew policy puts the control plane first."
+  },
+  {
+    "id": "cka-q-005",
+    "domain": 1,
+    "difficulty": "medium",
+    "tags": [
+      "kustomize"
+    ],
+    "scenario": "An overlay should run Deployment `web` with 3 replicas and image tag `1.27` without editing the base.",
+    "prompt": "Which kustomization fields do this?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`patchesJson6902:` only",
+        "explanation": "Possible, but much more verbose than the dedicated transformers."
+      },
+      {
+        "id": "b",
+        "text": "`commonLabels:` and `namePrefix:`",
+        "explanation": "These change labels and names, not replicas or images."
+      },
+      {
+        "id": "c",
+        "text": "`configMapGenerator:`",
+        "explanation": "Generates ConfigMaps; unrelated."
+      },
+      {
+        "id": "d",
+        "text": "`replicas:` and `images:`",
+        "explanation": "Correct. Both are built-in transformers keyed by name."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Kustomize has dedicated `replicas` and `images` transformers for exactly these overrides."
+  },
+  {
+    "id": "cka-q-006",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "deployment",
+      "rollout"
+    ],
+    "scenario": "A Deployment with 4 replicas uses the default RollingUpdate strategy.",
+    "prompt": "During an update, what is the minimum number of available pods?",
+    "options": [
+      {
+        "id": "a",
+        "text": "4",
+        "explanation": "Only with maxUnavailable: 0."
+      },
+      {
+        "id": "b",
+        "text": "3",
+        "explanation": "Correct. Default maxUnavailable is 25% of 4 = 1, so at least 3 stay available."
+      },
+      {
+        "id": "c",
+        "text": "2",
+        "explanation": "That would be maxUnavailable 50%."
+      },
+      {
+        "id": "d",
+        "text": "0",
+        "explanation": "That is the Recreate strategy."
+      }
+    ],
+    "correct": "b",
+    "explanation": "maxUnavailable defaults to 25% (rounded down) and maxSurge to 25% (rounded up)."
+  },
+  {
+    "id": "cka-q-007",
+    "domain": 2,
+    "difficulty": "medium",
+    "tags": [
+      "scheduling",
+      "taints"
+    ],
+    "scenario": "node01 has taint `dedicated=ml:NoSchedule`. A pod tolerates it but has no nodeSelector or affinity.",
+    "prompt": "Where can the pod run?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Only on nodes without taints",
+        "explanation": "It may also land on node01."
+      },
+      {
+        "id": "b",
+        "text": "Only on node01",
+        "explanation": "A toleration permits node01 but does not require it."
+      },
+      {
+        "id": "c",
+        "text": "On node01 or any other node it fits",
+        "explanation": "Correct. Tolerations allow scheduling onto tainted nodes; they do not attract the pod."
+      },
+      {
+        "id": "d",
+        "text": "Nowhere; tolerations require a nodeSelector",
+        "explanation": "Tolerations work on their own."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Combine a toleration with node affinity or a nodeSelector to pin pods to dedicated nodes."
+  },
+  {
+    "id": "cka-q-008",
+    "domain": 2,
+    "difficulty": "easy",
+    "tags": [
+      "resources",
+      "pending"
+    ],
+    "scenario": "A pod requesting `cpu: 3` stays Pending on a cluster whose workers have 2 CPUs each.",
+    "prompt": "What does `kubectl describe pod` show?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`CrashLoopBackOff`",
+        "explanation": "The pod never starts."
+      },
+      {
+        "id": "b",
+        "text": "`OOMKilled`",
+        "explanation": "OOMKilled happens at runtime with memory limits."
+      },
+      {
+        "id": "c",
+        "text": "`ImagePullBackOff`",
+        "explanation": "Unrelated to resources."
+      },
+      {
+        "id": "d",
+        "text": "`FailedScheduling ... Insufficient cpu`",
+        "explanation": "Correct. No node has enough allocatable CPU for the request."
+      }
+    ],
+    "correct": "d",
+    "explanation": "The scheduler compares requests with node allocatable capacity."
+  },
+  {
+    "id": "cka-q-009",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "networkpolicy"
+    ],
+    "scenario": "Policy `allow-web` in namespace `backend` selects `app=db` and allows ingress `from: [{namespaceSelector: {matchLabels: {team: frontend}}}, {podSelector: {matchLabels: {role: web}}}]`.",
+    "prompt": "Which client is allowed?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Any pod in `team=frontend` namespaces and `role=web` pods in `backend`",
+        "explanation": "Correct. Two list items are OR-ed; a bare podSelector refers to the policy's own namespace."
+      },
+      {
+        "id": "b",
+        "text": "Only pods in `backend`",
+        "explanation": "Too narrow."
+      },
+      {
+        "id": "c",
+        "text": "No pods; the rule is invalid",
+        "explanation": "The rule is valid."
+      },
+      {
+        "id": "d",
+        "text": "Only `role=web` pods in `team=frontend` namespaces",
+        "explanation": "That needs both selectors in one item."
+      }
+    ],
+    "correct": "a",
+    "explanation": "Selectors in the same `from` item are AND-ed; separate items are OR-ed."
+  },
+  {
+    "id": "cka-q-010",
+    "domain": 3,
+    "difficulty": "easy",
+    "tags": [
+      "service"
+    ],
+    "scenario": "Service `api` in namespace `shop` is accessed from namespace `web`.",
+    "prompt": "Which name always works?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`api`",
+        "explanation": "Resolves only within `shop` (via the search path)."
+      },
+      {
+        "id": "b",
+        "text": "`api.shop`",
+        "explanation": "Correct. `<svc>.<ns>` resolves through the `svc.cluster.local` search domain; the FQDN `api.shop.svc.cluster.local` also works."
+      },
+      {
+        "id": "c",
+        "text": "`shop.api`",
+        "explanation": "Wrong order."
+      },
+      {
+        "id": "d",
+        "text": "`api.web.svc`",
+        "explanation": "Wrong namespace."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Service DNS is `<service>.<namespace>.svc.cluster.local`."
+  },
+  {
+    "id": "cka-q-011",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "ingress"
+    ],
+    "scenario": "An Ingress has rule `host: shop.example.com`, path `/api` with `pathType: Prefix`.",
+    "prompt": "Which request matches?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`http://shop.example.com/`",
+        "explanation": "`/` is not under `/api`."
+      },
+      {
+        "id": "b",
+        "text": "`http://shop.example.com/apiv2`",
+        "explanation": "Prefix matching works per path element; `apiv2` is a different element."
+      },
+      {
+        "id": "c",
+        "text": "`http://shop.example.com/api/orders`",
+        "explanation": "Correct. `/api/orders` begins with the element `/api`."
+      },
+      {
+        "id": "d",
+        "text": "`http://other.example.com/api`",
+        "explanation": "Host does not match."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Prefix matches complete path elements, not string prefixes."
+  },
+  {
+    "id": "cka-q-012",
+    "domain": 3,
+    "difficulty": "medium",
+    "tags": [
+      "service"
+    ],
+    "scenario": "`kubectl get svc web` shows `TYPE NodePort, PORT(S) 80:31234/TCP`.",
+    "prompt": "How do external clients reach it?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`http://<pod-ip>:80` only",
+        "explanation": "Pod IPs are usually not routable from outside."
+      },
+      {
+        "id": "b",
+        "text": "`http://<node-ip>:80`",
+        "explanation": "Port 80 on the node is not opened by the Service."
+      },
+      {
+        "id": "c",
+        "text": "`http://<any-node-ip>:31234`",
+        "explanation": "Correct. kube-proxy opens the node port on every node."
+      },
+      {
+        "id": "d",
+        "text": "`http://<cluster-ip>:31234`",
+        "explanation": "The ClusterIP listens on 80, and only inside the cluster."
+      }
+    ],
+    "correct": "c",
+    "explanation": "The second number is the node port, the first the Service port."
+  },
+  {
+    "id": "cka-q-013",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "pv",
+      "pvc"
+    ],
+    "scenario": "A PVC requesting `5Gi` RWO with `storageClassName: manual` stays Pending. The only PV is `2Gi` RWO, class `manual`.",
+    "prompt": "Why?",
+    "options": [
+      {
+        "id": "a",
+        "text": "RWO volumes cannot be bound",
+        "explanation": "RWO is the most common mode."
+      },
+      {
+        "id": "b",
+        "text": "PVs must be in the same namespace",
+        "explanation": "PVs are cluster-scoped."
+      },
+      {
+        "id": "c",
+        "text": "The claim needs `volumeMode: Block`",
+        "explanation": "Filesystem mode is the default and fine."
+      },
+      {
+        "id": "d",
+        "text": "The PV is too small for the claim",
+        "explanation": "Correct. A PV must offer at least the requested capacity."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Binding requires class, access mode and capacity >= request."
+  },
+  {
+    "id": "cka-q-014",
+    "domain": 4,
+    "difficulty": "medium",
+    "tags": [
+      "storageclass"
+    ],
+    "scenario": "A StorageClass uses `volumeBindingMode: WaitForFirstConsumer`. You create a PVC but no pod.",
+    "prompt": "What state is the claim in?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Bound to a new PV",
+        "explanation": "Provisioning waits for a consumer."
+      },
+      {
+        "id": "b",
+        "text": "Pending until a pod using it is scheduled",
+        "explanation": "Correct. The claim waits so the volume can be created where the pod runs."
+      },
+      {
+        "id": "c",
+        "text": "Lost",
+        "explanation": "Lost means its PV disappeared."
+      },
+      {
+        "id": "d",
+        "text": "Failed",
+        "explanation": "Not a PVC phase."
+      }
+    ],
+    "correct": "b",
+    "explanation": "WaitForFirstConsumer delays binding and provisioning until scheduling."
+  },
+  {
+    "id": "cka-q-015",
+    "domain": 5,
+    "difficulty": "hard",
+    "tags": [
+      "control-plane",
+      "pending"
+    ],
+    "scenario": "All new pods stay Pending and have **no events**. Existing pods keep running.",
+    "prompt": "Which component is most likely broken?",
+    "options": [
+      {
+        "id": "a",
+        "text": "kube-controller-manager",
+        "explanation": "It creates pods from ReplicaSets, but would not leave created pods unscheduled."
+      },
+      {
+        "id": "b",
+        "text": "kube-proxy",
+        "explanation": "kube-proxy affects Service traffic, not scheduling."
+      },
+      {
+        "id": "c",
+        "text": "kube-scheduler",
+        "explanation": "Correct. Without a scheduler no pod gets a node, and nothing records a FailedScheduling event."
+      },
+      {
+        "id": "d",
+        "text": "CoreDNS",
+        "explanation": "DNS problems do not keep pods Pending."
+      }
+    ],
+    "correct": "c",
+    "explanation": "A pod the scheduler rejected has FailedScheduling events; a pod nobody looked at has none."
+  },
+  {
+    "id": "cka-q-016",
+    "domain": 5,
+    "difficulty": "medium",
+    "tags": [
+      "kubelet",
+      "node"
+    ],
+    "scenario": "`kubectl get nodes` shows node01 `NotReady`. SSH works.",
+    "prompt": "What do you check first on node01?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`/etc/kubernetes/manifests` on the control plane",
+        "explanation": "Wrong node."
+      },
+      {
+        "id": "b",
+        "text": "`kubectl describe pod coredns`",
+        "explanation": "Unrelated to node readiness."
+      },
+      {
+        "id": "c",
+        "text": "`kubectl logs -n kube-system kube-apiserver-node01`",
+        "explanation": "Worker nodes do not run the API server."
+      },
+      {
+        "id": "d",
+        "text": "`systemctl status kubelet` and `journalctl -u kubelet`",
+        "explanation": "Correct. NotReady means the kubelet is not reporting; its service status and logs say why."
+      }
+    ],
+    "correct": "d",
+    "explanation": "Node readiness is reported by the kubelet; start with its status and logs."
+  },
+  {
+    "id": "cka-q-017",
+    "domain": 5,
+    "difficulty": "easy",
+    "tags": [
+      "crashloop"
+    ],
+    "scenario": "A pod is in `CrashLoopBackOff` and `kubectl logs <pod>` prints nothing.",
+    "prompt": "What do you run next?",
+    "options": [
+      {
+        "id": "a",
+        "text": "`kubectl delete pod <pod>`",
+        "explanation": "Deleting loses evidence and the new pod will crash too."
+      },
+      {
+        "id": "b",
+        "text": "`kubectl top pod <pod>`",
+        "explanation": "Metrics do not explain crashes."
+      },
+      {
+        "id": "c",
+        "text": "`kubectl get events -A --watch`",
+        "explanation": "Events help but the error message is in the previous logs."
+      },
+      {
+        "id": "d",
+        "text": "`kubectl logs <pod> --previous`",
+        "explanation": "Correct. The crashed instance's output is kept as the previous log."
+      }
+    ],
+    "correct": "d",
+    "explanation": "During back-off the current container may not have started yet."
+  },
+  {
+    "id": "cka-q-018",
+    "domain": 5,
+    "difficulty": "medium",
+    "tags": [
+      "service-troubleshooting"
+    ],
+    "scenario": "Service `web` has endpoints `10.244.1.5:80`, but `curl web` returns `connection refused`. The container listens on 8080.",
+    "prompt": "What is wrong?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The selector",
+        "explanation": "Endpoints exist, so the selector matches."
+      },
+      {
+        "id": "b",
+        "text": "The `targetPort`",
+        "explanation": "Correct. Traffic is sent to port 80 on the pod, where nothing listens."
+      },
+      {
+        "id": "c",
+        "text": "The ClusterIP",
+        "explanation": "The ClusterIP works; the backend refuses."
+      },
+      {
+        "id": "d",
+        "text": "kube-proxy",
+        "explanation": "Endpoints and a refusal point at the port."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Set `targetPort: 8080` (or a named port)."
+  },
+  {
+    "id": "cka-q-019",
+    "domain": 5,
+    "difficulty": "medium",
+    "tags": [
+      "pending"
+    ],
+    "scenario": "A pod's event reads `0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }`.",
+    "prompt": "What fixes it without touching the control plane?",
+    "options": [
+      {
+        "id": "a",
+        "text": "Restart the scheduler",
+        "explanation": "The scheduler works; it explained its decision."
+      },
+      {
+        "id": "b",
+        "text": "Remove the pod's nodeSelector or label node01 to match it",
+        "explanation": "Correct. node01 is excluded only by the selector; satisfying it makes node01 feasible."
+      },
+      {
+        "id": "c",
+        "text": "Add a toleration for the control-plane taint",
+        "explanation": "That would schedule the workload on the control plane."
+      },
+      {
+        "id": "d",
+        "text": "Increase the pod's CPU request",
+        "explanation": "Resources are not the issue."
+      }
+    ],
+    "correct": "b",
+    "explanation": "Read the message node by node: each clause explains one excluded node."
+  },
+  {
+    "id": "cka-q-020",
+    "domain": 5,
+    "difficulty": "easy",
+    "tags": [
+      "metrics"
+    ],
+    "scenario": "`kubectl top pod` returns `error: Metrics API not available`.",
+    "prompt": "What is missing?",
+    "options": [
+      {
+        "id": "a",
+        "text": "The `--enable-metrics` API server flag",
+        "explanation": "No such flag."
+      },
+      {
+        "id": "b",
+        "text": "kube-state-metrics",
+        "explanation": "kube-state-metrics exposes object state, not the Metrics API."
+      },
+      {
+        "id": "c",
+        "text": "metrics-server",
+        "explanation": "Correct. `kubectl top` reads the `metrics.k8s.io` API served by metrics-server."
+      },
+      {
+        "id": "d",
+        "text": "Prometheus",
+        "explanation": "Prometheus does not serve the Metrics API by default."
+      }
+    ],
+    "correct": "c",
+    "explanation": "Install metrics-server to enable `kubectl top` and resource-based HPAs."
+  }
+]

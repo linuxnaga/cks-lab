@@ -2,7 +2,7 @@
   "name": "cks-lab",
   "version": "0.1.0",
   "private": true,
-  "description": "Gamified Certified Kubernetes Security Specialist (CKS) learning platform with hands-on labs, SM-2 flashcards and an exam simulator.",
+  "description": "Gamified CKA, CKAD and CKS learning platform with hands-on labs in a simulated cluster, SM-2 flashcards and exam simulators.",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

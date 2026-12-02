@@ -37,6 +37,7 @@ export function createProgress(now: number = Date.now()): UserProgress {
     badges: {},
     xpLog: [],
     createdAt: now,
+    activeCert: "cks",
   };
 }
 

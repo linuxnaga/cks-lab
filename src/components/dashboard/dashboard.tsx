@@ -3,8 +3,9 @@ import Link from "next/link";
 import { motion } from "framer-motion";
 import { ArrowRight, BookOpenCheck, Flame, FlaskConical, Lock, Timer, Trophy } from "lucide-react";
 import { useProgress } from "@/lib/store/progress-context";
-import { FLASHCARDS, LABS, QUESTIONS } from "@/lib/content";
-import { DOMAINS, TOTAL_PLANNED_LABS } from "@/lib/domains";
+import { flashcardsFor, labsFor, questionsFor } from "@/lib/content";
+import { domainsFor, plannedLabsFor } from "@/lib/domains";
+import { CERTS, getCert } from "@/lib/certs";
 import { BADGES, computeMastery } from "@/lib/gamification/engine";
 import { BADGE_TIER_COLOR } from "@/lib/gamification/badges";
 import { rankProgress, RANKS } from "@/lib/gamification/ranks";
@@ -17,21 +18,26 @@ import { XpBar } from "@/components/gamification/xp-bar";
 import { BadgeIcon } from "@/components/gamification/icons";
 
 export function Dashboard() {
-  const { progress, hydrated } = useProgress();
+  const { progress, hydrated, cert, setCert } = useProgress();
   const p = progress;
+  const track = getCert(cert);
+  const LABS = labsFor(cert);
+  const FLASHCARDS = flashcardsFor(cert);
+  const QUESTIONS = questionsFor(cert);
+  const DOMAINS = domainsFor(cert);
   const completed = LABS.filter((l) => p.labs[l.id]?.status === "completed").length;
   const inProgress = LABS.find((l) => p.labs[l.id]?.status === "in-progress");
   const next = inProgress ?? LABS.find((l) => p.labs[l.id]?.status !== "completed");
   const now = hydrated ? Date.now() : 0;
   const due = FLASHCARDS.filter((c) => isDue(p.srs[c.id], now)).length;
-  const bestExam = p.exams.filter((e) => e.mode === "exam").reduce((m, e) => Math.max(m, e.scorePercent), 0);
+  const bestExam = p.exams.filter((e) => e.mode === "exam" && (e.cert ?? "cks") === cert).reduce((m, e) => Math.max(m, e.scorePercent), 0);
   const rp = rankProgress(p.totalXp);
 
   const stats = [
-    { label: "Labs completed", value: `${completed}/${LABS.length}`, sub: `${TOTAL_PLANNED_LABS} planned`, icon: FlaskConical, color: "text-sky-400" },
+    { label: "Labs completed", value: `${completed}/${LABS.length}`, sub: `${plannedLabsFor(cert)} planned`, icon: FlaskConical, color: "text-sky-400" },
     { label: "Cards due", value: String(due), sub: `${p.flashcardReviews} reviews total`, icon: BookOpenCheck, color: "text-emerald-400" },
     { label: "Day streak", value: String(p.streak.current), sub: `best ${p.streak.longest}`, icon: Flame, color: "text-orange-400" },
-    { label: "Best exam", value: bestExam ? `${bestExam}%` : "–", sub: "67% to pass", icon: Timer, color: "text-violet-400" },
+    { label: "Best exam", value: bestExam ? `${bestExam}%` : "–", sub: `${track.passPercent}% to pass`, icon: Timer, color: "text-violet-400" },
   ];
 
   return (
@@ -72,7 +78,9 @@ export function Dashboard() {
               <>
                 <p className="text-sm text-muted-foreground">{next.summary}</p>
                 <div className="flex flex-wrap gap-2">
-                  <Badge variant="outline">Lab {String(next.number).padStart(3, "0")}</Badge>
+                  <Badge variant="outline">
+                    {track.code} Lab {String(next.number).padStart(3, "0")}
+                  </Badge>
                   <Badge variant="secondary" className="capitalize">
                     {next.difficulty}
                   </Badge>
@@ -90,6 +98,35 @@ export function Dashboard() {
           </CardContent>
         </Card>
       </motion.div>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        {CERTS.map((c) => {
+          const labs = labsFor(c.id);
+          const done = labs.filter((l) => p.labs[l.id]?.status === "completed").length;
+          const active = hydrated && c.id === cert;
+          return (
+            <button
+              key={c.id}
+              onClick={() => setCert(c.id)}
+              aria-pressed={active}
+              className={`rounded-xl border p-4 text-left transition-colors ${active ? "bg-muted/60" : "bg-card/40 hover:bg-muted/30"}`}
+              style={active ? { borderColor: c.color } : undefined}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-lg font-bold" style={{ color: c.color }}>
+                  {c.code}
+                </span>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {done}/{labs.length} labs
+                </span>
+              </div>
+              <div className="text-sm font-medium">{c.name}</div>
+              <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{c.description}</p>
+              <Progress className="mt-3" value={labs.length ? (done / plannedLabsFor(c.id)) * 100 : 0} indicatorStyle={{ background: c.color }} />
+            </button>
+          );
+        })}
+      </div>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {stats.map((s, i) => (
@@ -113,7 +150,7 @@ export function Dashboard() {
         <Card className="lg:col-span-3">
           <CardHeader>
             <CardTitle>Domain mastery</CardTitle>
-            <CardDescription>Labs 60%, flashcards 20% and exam questions 20%, weighted by the official CKS curriculum.</CardDescription>
+            <CardDescription>Labs 60%, flashcards 20% and exam questions 20%, weighted by the official {track.code} curriculum.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             {DOMAINS.map((d) => {
@@ -152,7 +189,7 @@ export function Dashboard() {
               {Object.keys(p.badges).length} of {BADGES.length} unlocked
             </CardDescription>
           </CardHeader>
-          <CardContent className="grid grid-cols-5 gap-2">
+          <CardContent className="grid grid-cols-6 gap-2">
             {BADGES.map((b) => {
               const unlocked = !!p.badges[b.id];
               return (
@@ -176,7 +213,7 @@ export function Dashboard() {
         </CardHeader>
         <CardContent>
           {p.xpLog.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No activity yet. Start with Lab 001 or review a few flashcards to earn your first XP.</p>
+            <p className="text-sm text-muted-foreground">No activity yet. Start with {track.code} Lab 001 or review a few flashcards to earn your first XP.</p>
           ) : (
             <ul className="divide-y">
               {p.xpLog

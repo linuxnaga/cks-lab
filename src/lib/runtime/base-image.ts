@@ -414,6 +414,8 @@ spec:
     spec:
       hostNetwork: true
       priorityClassName: system-node-critical
+      tolerations:
+      - operator: Exists
       containers:
       - name: kube-proxy
         image: registry.k8s.io/kube-proxy:${K8S_VERSION}
