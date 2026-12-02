@@ -1,0 +1,2442 @@
+[
+  {
+    "id": "lab-141",
+    "number": 141,
+    "title": "Sign and Verify an Image with Cosign",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "image-signing"
+    ],
+    "summary": "Create a password-protected cosign key pair, sign an image by digest and verify the signature.",
+    "scenario": "Your team is starting to sign the images it ships. Work in `/root/cosign`.\n\n1. Generate a cosign key pair `cosign.key` / `cosign.pub` in `/root/cosign`. The private key must be encrypted with the password `CKS-sign-2026` (cosign reads it from `COSIGN_PASSWORD`).\n2. Sign `registry.corp.example.com/shop/api:3.2.1` **by digest**, not by tag. You have push access to `registry.corp.example.com`.\n3. Verify the signature with the public key and save cosign's JSON output (stdout) to `/root/cosign/verify.json`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/cosign/README",
+          "content": "Signing workspace. Keep cosign.key private (mode 600) and publish cosign.pub.\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A password-protected key pair exists",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/root/cosign/cosign.key"
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/cosign/cosign.pub"
+          },
+          {
+            "type": "fileMode",
+            "path": "/root/cosign/cosign.key",
+            "mode": "600",
+            "atMost": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "COSIGN_PASSWORD=CKS-sign-2026 cosign public-key --key /root/cosign/cosign.key >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "COSIGN_PASSWORD= cosign public-key --key /root/cosign/cosign.key >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9][0-9]*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The image is signed by digest",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cosign verify --key /root/cosign/cosign.pub registry.corp.example.com/shop/api:3.2.1 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "cosign sign .*@sha256:"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The verification output was saved",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/cosign/verify.json",
+            "pattern": "sha256:7a9c1e3b5d7f9a2c4e6b8d0f2a4c6e8b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a26"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/cosign/verify.json",
+            "pattern": "cosign container image signature"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cd /root/cosign && COSIGN_PASSWORD=CKS-sign-2026 cosign generate-key-pair` writes both files into the current directory.",
+        "cost": 5
+      },
+      {
+        "text": "Get the digest with `trivy image -q -f json <image> | jq -r '.Metadata.RepoDigests[0]'` or from a pod's `imageID`, then sign `repo@sha256:...`.",
+        "cost": 10
+      },
+      {
+        "text": "`cosign sign --key cosign.key -y <ref>` accepts the transparency log terms non-interactively; `cosign verify --key cosign.pub <ref> > verify.json` keeps only stdout.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cd /root/cosign",
+      "export COSIGN_PASSWORD=CKS-sign-2026",
+      "cosign generate-key-pair",
+      "trivy image -q -f json registry.corp.example.com/shop/api:3.2.1 | jq -r '.Metadata.RepoDigests[0]'",
+      "cosign sign --key cosign.key -y registry.corp.example.com/shop/api@sha256:7a9c1e3b5d7f9a2c4e6b8d0f2a4c6e8b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a26",
+      "cosign verify --key cosign.pub registry.corp.example.com/shop/api:3.2.1 > /root/cosign/verify.json",
+      "cat /root/cosign/verify.json"
+    ],
+    "explanation": "A signature binds an identity (here: whoever holds `cosign.key`) to an image **digest**. cosign stores it in the registry next to the image as an OCI artifact tagged `sha256-<digest>.sig`, so any consumer that can pull the image can also fetch and check the signature.\n\nAlways sign by digest. If you sign a tag, cosign resolves it at signing time, but someone could have re-pointed the tag between your build and your signature, and you would vouch for the wrong content. Verification then works with either reference, because cosign resolves the tag to a digest before looking up signatures.\n\nProtect the private key: encrypt it with a strong password, keep it out of source control and prefer a KMS (`--key awskms://...`, `gcpkms://...`, `hashivault://...`) or keyless signing in CI so no long-lived key exists at all.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/signing/signing_with_containers/",
+      "https://docs.sigstore.dev/cosign/verifying/verify/"
+    ]
+  },
+  {
+    "id": "lab-142",
+    "number": 142,
+    "title": "Find the Image Not Signed by the Release Key",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "image-signing",
+      "deployments"
+    ],
+    "summary": "Audit running images against the release signing key and roll back the one that fails.",
+    "scenario": "Every image that runs in namespace `shop` must be signed with the release key `/root/keys/release.pub`.\n\n1. Check the images of all Deployments in `shop` against that key. Write each image reference that does **not** verify to `/root/unsigned.txt`, one per line, exactly as it appears in the Deployment.\n2. Roll the offending Deployment back to the last release-signed version, `registry.corp.example.com/shop/worker:1.9.3`, and make sure it is ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: shop\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: shop\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: registry.corp.example.com/shop/frontend:1.4.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:2.0.0\n        command: [\"/usr/local/bin/worker\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n"
+      ],
+      "files": [
+        {
+          "path": "/root/keys/release.pub",
+          "content": "-----BEGIN PUBLIC KEY-----\neyJraW5kIjoiY29zaWduLXB1YiIsImtleUlkIjoiY29ycC1yZWxlYXNlLTIwMjYi\nfQ==\n-----END PUBLIC KEY-----\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The unsigned image is recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/unsigned.txt",
+            "pattern": "^registry\\.corp\\.example\\.com/shop/worker:2\\.0\\.0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "grep -c . /root/unsigned.txt",
+            "matches": "^1$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "worker runs the release-signed version",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "shop",
+            "matches": "^registry\\.corp\\.example\\.com/shop/worker(:1\\.9\\.3)?(@sha256:220b0e90ec28a23718e5874527da7c21e7cdb852745ad37c7f62edac1bf95e87)?$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "shop",
+            "notContains": "2.0.0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "cosign verify --key /root/keys/release.pub registry.corp.example.com/shop/worker:1.9.3 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "List images: `kubectl get deploy -n shop -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{\"\\n\"}{end}'`.",
+        "cost": 5
+      },
+      {
+        "text": "Loop over them: `for i in $(...); do cosign verify --key /root/keys/release.pub $i >/dev/null 2>&1 || echo $i; done`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl set image deploy/worker -n shop worker=registry.corp.example.com/shop/worker:1.9.3`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get deploy -n shop -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{\"\\n\"}{end}' > /root/images.txt",
+      "for i in $(cat /root/images.txt); do cosign verify --key /root/keys/release.pub $i >/dev/null 2>&1 || echo $i; done > /root/unsigned.txt",
+      "cat /root/unsigned.txt",
+      "cosign verify --key /root/keys/release.pub registry.corp.example.com/shop/worker:1.9.3 >/dev/null",
+      "kubectl set image deploy/worker -n shop worker=registry.corp.example.com/shop/worker:1.9.3",
+      "kubectl get deploy -n shop"
+    ],
+    "explanation": "`worker:2.0.0` carries a signature, but from a key on a build box rather than the release key, so `cosign verify` reports `no matching signatures`. A signature is only meaningful relative to a trust root: the question is never \"is it signed?\" but \"is it signed by someone I trust for this?\".\n\nAuditing running workloads is the detective half of the control. The preventive half is an admission controller that verifies signatures before pods start, such as Sigstore policy-controller, Kyverno `verifyImages` or Connaisseur, configured with the release public key or the expected keyless identity.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/verifying/verify/",
+      "https://docs.sigstore.dev/policy-controller/overview/"
+    ]
+  },
+  {
+    "id": "lab-143",
+    "number": 143,
+    "title": "Verify Kubernetes Release Binaries",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "keyless",
+      "binaries"
+    ],
+    "summary": "Check downloaded Kubernetes binaries against their keyless Sigstore signatures and discard the ones that fail.",
+    "scenario": "Someone downloaded Kubernetes binaries into `/root/release`, each with a signature (`.sig`) and a Fulcio certificate (`.cert`). Kubernetes release artifacts are signed keyless by the identity `krel-staging@k8s-releng-prod.iam.gserviceaccount.com`, issued by `https://accounts.google.com`.\n\n1. Verify every binary in `/root/release` against that identity and issuer.\n2. Write the names of the binaries that fail verification (for any reason) to `/root/release/failed.txt`, one per line, sorted alphabetically.\n3. Delete the failing binaries (keep their `.sig` and `.cert` files for the incident report). Binaries that verify must stay.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/release/kube-apiserver",
+          "content": "kube-apiserver v1.31.2 linux/amd64\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/release/kube-apiserver.sig",
+          "content": "eyJraW5kIjoiY29zaWduLXNpZyIsImRpZ2VzdCI6Ijc3MDQxMTk1YTg0YzllZjVmMDQ3OWQyMWZkOGNlNjU2MTRmYzIxOTU5MDQwOTg1YWU4MDYxZWE4NzNmMjk3YzQiLCJrZXlJZCI6ImZ1bGNpby0zZGRkMTgwMDdkYTAifQ==\n"
+        },
+        {
+          "path": "/root/release/kube-apiserver.cert",
+          "content": "-----BEGIN CERTIFICATE-----\neyJraW5kIjoiY2VydCIsInN1YmplY3QiOiIiLCJpc3N1ZXIiOiIvTz1zaWdzdG9y\nZS5kZXYvQ049c2lnc3RvcmUtaW50ZXJtZWRpYXRlIiwibm90QmVmb3JlIjoiRGVj\nIDEwIDE0OjAyOjExIDIwMjUgR01UIiwibm90QWZ0ZXIiOiJEZWMgMTAgMTQ6MTI6\nMTEgMjAyNSBHTVQiLCJzZXJpYWwiOiJmODExMzE5MGUyODYyODRiIiwia2V5SWQi\nOiJmdWxjaW8tM2RkZDE4MDA3ZGEwIiwic2FucyI6WyJlbWFpbDprcmVsLXN0YWdp\nbmdAazhzLXJlbGVuZy1wcm9kLmlhbS5nc2VydmljZWFjY291bnQuY29tIl0sIm9p\nZGNJc3N1ZXIiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ==\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "path": "/root/release/kubectl",
+          "content": "kubectl v1.31.2 linux/amd64\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/release/kubectl.sig",
+          "content": "eyJraW5kIjoiY29zaWduLXNpZyIsImRpZ2VzdCI6ImIxZWRjYjcwZjk3Nzc1ZGJhMDc3ZGM0NzgyNDllNDRhMjhiN2U1MjM5MzA4YzJmODc3NDU5ZTEyNzllZjE1MTgiLCJrZXlJZCI6ImZ1bGNpby03YTdmMDlkZTA4ZTMifQ==\n"
+        },
+        {
+          "path": "/root/release/kubectl.cert",
+          "content": "-----BEGIN CERTIFICATE-----\neyJraW5kIjoiY2VydCIsInN1YmplY3QiOiIiLCJpc3N1ZXIiOiIvTz1zaWdzdG9y\nZS5kZXYvQ049c2lnc3RvcmUtaW50ZXJtZWRpYXRlIiwibm90QmVmb3JlIjoiRGVj\nIDEwIDE0OjAyOjExIDIwMjUgR01UIiwibm90QWZ0ZXIiOiJEZWMgMTAgMTQ6MTI6\nMTEgMjAyNSBHTVQiLCJzZXJpYWwiOiIxYzM4ODA1MDRiYThlMzhhIiwia2V5SWQi\nOiJmdWxjaW8tN2E3ZjA5ZGUwOGUzIiwic2FucyI6WyJlbWFpbDprcmVsLXN0YWdp\nbmdAazhzLXJlbGVuZy1wcm9kLmlhbS5nc2VydmljZWFjY291bnQuY29tIl0sIm9p\nZGNJc3N1ZXIiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ==\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "path": "/root/release/kubelet",
+          "content": "kubelet v1.31.2 linux/amd64 (patched: +backdoor)\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/release/kubelet.sig",
+          "content": "eyJraW5kIjoiY29zaWduLXNpZyIsImRpZ2VzdCI6IjFhOWEwNjg5MGZjMDYwNThjZDJkN2E1NjE3YWRiMzc2ZGY5OGU3NmE5NjRjYzA4NDIxMGU2ODNmNGMyMTVlNTkiLCJrZXlJZCI6ImZ1bGNpby0xY2E0YmM3ZWI5YjMifQ==\n"
+        },
+        {
+          "path": "/root/release/kubelet.cert",
+          "content": "-----BEGIN CERTIFICATE-----\neyJraW5kIjoiY2VydCIsInN1YmplY3QiOiIiLCJpc3N1ZXIiOiIvTz1zaWdzdG9y\nZS5kZXYvQ049c2lnc3RvcmUtaW50ZXJtZWRpYXRlIiwibm90QmVmb3JlIjoiRGVj\nIDEwIDE0OjAyOjExIDIwMjUgR01UIiwibm90QWZ0ZXIiOiJEZWMgMTAgMTQ6MTI6\nMTEgMjAyNSBHTVQiLCJzZXJpYWwiOiIwM2ZjMTA3ZGFjOWU2MTE5Iiwia2V5SWQi\nOiJmdWxjaW8tMWNhNGJjN2ViOWIzIiwic2FucyI6WyJlbWFpbDprcmVsLXN0YWdp\nbmdAazhzLXJlbGVuZy1wcm9kLmlhbS5nc2VydmljZWFjY291bnQuY29tIl0sIm9p\nZGNJc3N1ZXIiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ==\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "path": "/root/release/kube-proxy",
+          "content": "kube-proxy v1.31.2 linux/amd64\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/release/kube-proxy.sig",
+          "content": "eyJraW5kIjoiY29zaWduLXNpZyIsImRpZ2VzdCI6IjgyZTE3OGYyMzJhZWNiMWRiMzJlZWFmNmRlM2MyOTk5NGViYTI4YzQzZTQxYmNhNjFiNTVjZDQ5ZDQ0ZDI3MWQiLCJrZXlJZCI6ImZ1bGNpby03ZDdkNGVlZDg5YjcifQ==\n"
+        },
+        {
+          "path": "/root/release/kube-proxy.cert",
+          "content": "-----BEGIN CERTIFICATE-----\neyJraW5kIjoiY2VydCIsInN1YmplY3QiOiIiLCJpc3N1ZXIiOiIvTz1zaWdzdG9y\nZS5kZXYvQ049c2lnc3RvcmUtaW50ZXJtZWRpYXRlIiwibm90QmVmb3JlIjoiRGVj\nIDEwIDE0OjAyOjExIDIwMjUgR01UIiwibm90QWZ0ZXIiOiJEZWMgMTAgMTQ6MTI6\nMTEgMjAyNSBHTVQiLCJzZXJpYWwiOiI5ZTBjYTQ5ODU3ZTM0YmI1Iiwia2V5SWQi\nOiJmdWxjaW8tN2Q3ZDRlZWQ4OWI3Iiwic2FucyI6WyJlbWFpbDpyZWxlYXNlLWJv\ndEB1c2Vycy5ub3JlcGx5LmV4YW1wbGUubmV0Il0sIm9pZGNJc3N1ZXIiOiJodHRw\nczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ==\n-----END CERTIFICATE-----\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Failed binaries are recorded",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/release/failed.txt",
+            "matches": "^kube-proxy\\nkubelet\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Failed binaries are removed, good ones kept",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/root/release/kubelet",
+            "negate": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/release/kube-proxy",
+            "negate": true
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/release/kubelet.sig"
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/release/kube-proxy.cert"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cd /root/release && cosign verify-blob kube-apiserver --signature kube-apiserver.sig --certificate kube-apiserver.cert --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cd /root/release && cosign verify-blob kubectl --signature kubectl.sig --certificate kubectl.cert --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cosign verify-blob <file> --signature <file>.sig --certificate <file>.cert --certificate-identity ... --certificate-oidc-issuer ...` prints `Verified OK` on success.",
+        "cost": 10
+      },
+      {
+        "text": "One binary was modified after signing; another was signed by a different identity. Both must fail.",
+        "cost": 5
+      },
+      {
+        "text": "`openssl x509 -in kube-proxy.cert -noout -text` shows the identity a certificate was issued to.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cd /root/release",
+      "for b in kube-apiserver kube-proxy kubectl kubelet; do cosign verify-blob $b --signature $b.sig --certificate $b.cert --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com >/dev/null 2>&1 || echo $b; done | sort > failed.txt",
+      "cat failed.txt",
+      "rm -f kubelet kube-proxy",
+      "ls /root/release"
+    ],
+    "explanation": "Kubernetes signs its release binaries, container images and SBOMs **keyless** with Sigstore: the release pipeline obtains a short-lived certificate from Fulcio for its Google service account identity, signs, and records the signature in the Rekor transparency log. There is no long-lived key to steal or distribute; consumers instead pin the expected **identity and issuer**.\n\nChecking only that a signature is cryptographically valid is not enough. `kube-proxy` here has a perfectly valid signature, but from an unrelated identity: anyone can get a Fulcio certificate for their own email. Always pass `--certificate-identity` (or a tight `--certificate-identity-regexp`) and `--certificate-oidc-issuer`. Verifying hashes against the published `.sha256` files is the minimum; signature verification additionally proves who produced the file.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/",
+      "https://docs.sigstore.dev/cosign/verifying/verify/#keyless-verification-using-openid-connect"
+    ]
+  },
+  {
+    "id": "lab-144",
+    "number": 144,
+    "title": "Attest an SBOM to an Image",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "sbom",
+      "attestation"
+    ],
+    "summary": "Generate a CycloneDX SBOM, attach it to an image as a signed attestation and verify it.",
+    "scenario": "Auditors want a verifiable SBOM for every production image. The CI attestation key pair is in `/root/keys` (`ci.key`, `ci.pub`); its password is in `/root/keys/password.txt`.\n\n1. Generate a **CycloneDX** SBOM for `registry.corp.example.com/shop/frontend:1.4.0` and save it as `/root/sbom/frontend.cdx.json`.\n2. Attach it to the image as a signed in-toto attestation of type `cyclonedx`, using the CI key.\n3. Verify the attestation with `ci.pub` and save the decoded in-toto statement (the JSON inside the attestation's `payload`) to `/root/sbom/statement.json`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/keys/ci.key",
+          "content": "-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\neyJraW5kIjoiY29zaWduLWtleSIsImtleUlkIjoiY2ktYXR0ZXN0LTAxIiwia2Rm\nIjoic2NyeXB0IiwiY2lwaGVyIjoibmFjbC9zZWNyZXRib3giLCJwYXNzd29yZCI6\nIjg1MzdjODZkNTQ2NGU5YWMyOGYxMTE3NmU5OWExMjIyOWZkZGE2YjNjYTYyMDZi\nMWJlZDdhZTkzNThjMmRkYzMifQ==\n-----END ENCRYPTED SIGSTORE PRIVATE KEY-----\n",
+          "mode": "600"
+        },
+        {
+          "path": "/root/keys/ci.pub",
+          "content": "-----BEGIN PUBLIC KEY-----\neyJraW5kIjoiY29zaWduLXB1YiIsImtleUlkIjoiY2ktYXR0ZXN0LTAxIn0=\n-----END PUBLIC KEY-----\n"
+        },
+        {
+          "path": "/root/keys/password.txt",
+          "content": "att3st-me\n",
+          "mode": "600"
+        },
+        {
+          "path": "/root/sbom/.keep",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The SBOM is CycloneDX for the right image",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/frontend.cdx.json",
+            "query": "bomFormat",
+            "equals": "CycloneDX"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/frontend.cdx.json",
+            "query": "metadata.component.name",
+            "equals": "registry.corp.example.com/shop/frontend:1.4.0"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "A verifiable CycloneDX attestation exists",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cosign verify-attestation --key /root/keys/ci.pub --type cyclonedx registry.corp.example.com/shop/frontend:1.4.0 2>/dev/null | jq -r .payload | base64 -d | jq -r .predicate.bomFormat",
+            "matches": "^CycloneDX$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The decoded statement was saved",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/statement.json",
+            "query": "predicateType",
+            "equals": "https://cyclonedx.org/bom"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/statement.json",
+            "query": "subject[0].digest.sha256",
+            "equals": "5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy image --format cyclonedx -o /root/sbom/frontend.cdx.json <image>`.",
+        "cost": 5
+      },
+      {
+        "text": "`COSIGN_PASSWORD=$(cat /root/keys/password.txt) cosign attest --key /root/keys/ci.key --type cyclonedx --predicate <sbom> -y <image>`.",
+        "cost": 10
+      },
+      {
+        "text": "`cosign verify-attestation ... | jq -r .payload | base64 -d` decodes the statement.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "trivy image -q --format cyclonedx -o /root/sbom/frontend.cdx.json registry.corp.example.com/shop/frontend:1.4.0",
+      "export COSIGN_PASSWORD=$(cat /root/keys/password.txt)",
+      "cosign attest --key /root/keys/ci.key --type cyclonedx --predicate /root/sbom/frontend.cdx.json -y registry.corp.example.com/shop/frontend@sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35",
+      "cosign verify-attestation --key /root/keys/ci.pub --type cyclonedx registry.corp.example.com/shop/frontend:1.4.0 | jq -r .payload | base64 -d > /root/sbom/statement.json",
+      "jq -r .predicateType /root/sbom/statement.json"
+    ],
+    "explanation": "An attestation is a signed statement *about* an artifact: an in-toto `Statement` with a `subject` (the image digest), a `predicateType` (what kind of claim: SBOM, SLSA provenance, vulnerability scan) and the `predicate` itself. cosign wraps it in a DSSE envelope, signs it and stores it next to the image (`sha256-<digest>.att`).\n\nCompared with publishing an SBOM file somewhere, an attestation is cryptographically bound to the exact image digest and to the signer, so a consumer (or an admission policy) can require \"a CycloneDX SBOM signed by CI\" before an image runs. Always pass `--type` when verifying, otherwise any attestation by that key is accepted.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/verifying/attestation/",
+      "https://github.com/in-toto/attestation/blob/main/spec/README.md"
+    ]
+  },
+  {
+    "id": "lab-145",
+    "number": 145,
+    "title": "Require Digest-Pinned Images in Production",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "admission",
+      "validatingadmissionpolicy",
+      "image-digest"
+    ],
+    "summary": "Write a CEL policy that only admits digest-pinned images and migrate a Deployment to comply.",
+    "scenario": "In namespace `prod`, tags are no longer accepted.\n\n1. Create a `ValidatingAdmissionPolicy` `require-image-digest` that denies pods unless every container **and init container** image contains `@sha256:`. Message: `images must be pinned by digest`.\n2. Bind it (binding `require-image-digest`, action `Deny`) to namespace `prod` only.\n3. Deployment `checkout` in `prod` runs `nginx:1.27-alpine`. Pin it to that image's digest so its new pods are admitted, and make sure it is ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: staging\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\n  namespace: prod\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: checkout\n  template:\n    metadata:\n      labels:\n        app: checkout\n    spec:\n      containers:\n      - name: checkout\n        image: nginx:1.27-alpine\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy and binding exist",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "require-image-digest"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "require-image-digest",
+            "query": "spec.validationActions",
+            "equals": [
+              "Deny"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Tagged images are denied in prod",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run tag-test -n prod --image=nginx:1.27",
+            "contains": "images must be pinned by digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run init-test -n prod --image=nginx@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250 --overrides='{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox:1.36\"}]}}'",
+            "contains": "images must be pinned by digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod digest-test -n prod --ignore-not-found >/dev/null; kubectl run digest-test -n prod --image=nginx@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250",
+            "contains": "pod/digest-test created"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "checkout is pinned and ready",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "checkout",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "prod",
+            "matches": "@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "checkout",
+            "query": "status.readyReplicas",
+            "namespace": "prod",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Other namespaces are unaffected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod tag-test -n staging --ignore-not-found >/dev/null; kubectl run tag-test -n staging --image=nginx:1.27",
+            "contains": "pod/tag-test created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Collect images from containers and init containers in a `variables` entry, then `variables.images.all(i, i.contains('@sha256:'))`.",
+        "cost": 10
+      },
+      {
+        "text": "Select the namespace with the automatic label `kubernetes.io/metadata.name: prod`.",
+        "cost": 5
+      },
+      {
+        "text": "The running pod's `status.containerStatuses[0].imageID` holds the digest; `kubectl set image` the Deployment to `nginx:1.27-alpine@sha256:...`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/require-digest.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: require-image-digest\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: images\n    expression: \"object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])\"\n  validations:\n  - expression: \"variables.images.all(i, i.contains('@sha256:'))\"\n    message: \"images must be pinned by digest\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: require-image-digest\nspec:\n  policyName: require-image-digest\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        kubernetes.io/metadata.name: prod\nEOF",
+      "kubectl apply -f /root/require-digest.yaml",
+      "kubectl get pod -n prod -l app=checkout -o jsonpath='{.items[0].status.containerStatuses[0].imageID}'",
+      "kubectl set image deploy/checkout -n prod checkout=nginx:1.27-alpine@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250",
+      "kubectl get deploy checkout -n prod",
+      "kubectl run tag-test -n prod --image=nginx:1.27"
+    ],
+    "explanation": "Digest pinning only protects you if it is enforced; otherwise one rushed hotfix with `:latest` undoes it. A `ValidatingAdmissionPolicy` enforces it in the API server itself, without a webhook to operate.\n\nThe policy only evaluates objects when they are created or updated. Running pods with tags are not evicted, which is why you migrate the Deployment: its next rollout creates pods that must pass the policy. Policies on Pods also cover Deployments indirectly; if a template violates the policy, the ReplicaSet controller records a `FailedCreate` event and the rollout stalls, so check `kubectl describe rs` when a Deployment does not progress.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/",
+      "https://kubernetes.io/docs/concepts/containers/images/#image-names"
+    ]
+  },
+  {
+    "id": "lab-146",
+    "number": 146,
+    "title": "Block Latest and Untagged Images",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "supply-chain",
+      "admission",
+      "validatingadmissionpolicy",
+      "cel"
+    ],
+    "summary": "Fix a CEL policy that lets untagged images and registry ports slip through.",
+    "scenario": "Policy `no-latest` (bound cluster-wide by `no-latest`) is supposed to reject images that use `latest` explicitly **or implicitly**, but it only checks for a `:latest` suffix. Pods with `nginx` (no tag) or `localhost:5000/tools/report` (a registry port, no tag) are admitted.\n\nFix the policy so that a pod is admitted only if every container and init container image either contains `@sha256:` or has an explicit tag other than `latest` **in its last path segment**. Keep the name and message.\n\nMust be denied: `nginx`, `nginx:latest`, `localhost:5000/tools/report`, `localhost:5000/tools/report:latest`.\nMust be admitted: `nginx:1.27`, `localhost:5000/tools/report:1.0.0`, `nginx@sha256:...`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: no-latest\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: \"object.spec.containers.all(c, !c.image.endsWith(':latest'))\"\n    message: \"images must use an explicit tag other than latest, or a digest\"\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: no-latest\nspec:\n  policyName: no-latest\n  validationActions: [\"Deny\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Implicit and explicit latest are denied",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t1 -n dev --image=nginx",
+            "contains": "images must use an explicit tag other than latest, or a digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t2 -n dev --image=nginx:latest",
+            "contains": "images must use an explicit tag other than latest, or a digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t3 -n dev --image=localhost:5000/tools/report",
+            "contains": "images must use an explicit tag other than latest, or a digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t4 -n dev --image=nginx:1.27 --overrides='{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox\"}]}}'",
+            "contains": "images must use an explicit tag other than latest, or a digest"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pinned images are admitted",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod ok1 -n dev --ignore-not-found >/dev/null; kubectl run ok1 -n dev --image=nginx:1.27",
+            "contains": "pod/ok1 created"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod ok2 -n dev --ignore-not-found >/dev/null; kubectl run ok2 -n dev --image=localhost:5000/tools/report:1.0.0",
+            "contains": "pod/ok2 created"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod ok3 -n dev --ignore-not-found >/dev/null; kubectl run ok3 -n dev --image=nginx@sha256:04ba374043ccd2fc5c593885c0eacddebabd5ca375f9323666f28dfd5a9710e3",
+            "contains": "pod/ok3 created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`localhost:5000/tools/report` contains a `:` but has no tag. Only the part after the last `/` can carry a tag.",
+        "cost": 10
+      },
+      {
+        "text": "In CEL: `i.split('/')[size(i.split('/')) - 1]` is the last path segment.",
+        "cost": 10
+      },
+      {
+        "text": "Cover init containers too, for example with a `variables` entry that concatenates both image lists.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/no-latest.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: no-latest\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: images\n    expression: \"object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])\"\n  validations:\n  - expression: >-\n      variables.images.all(i, i.contains('@sha256:') ||\n      (i.split('/')[size(i.split('/')) - 1].contains(':') && !i.endsWith(':latest')))\n    message: \"images must use an explicit tag other than latest, or a digest\"\nEOF",
+      "kubectl apply -f /root/no-latest.yaml",
+      "kubectl run t3 -n dev --image=localhost:5000/tools/report",
+      "kubectl run ok2 -n dev --image=localhost:5000/tools/report:1.0.0"
+    ],
+    "explanation": "An image reference is `[registry[:port]/]path[:tag][@digest]`. Without a tag, the runtime pulls `latest`, so `nginx` and `nginx:latest` are the same mutable reference. Naive string checks fail on registries with ports: `localhost:5000/tools/report` contains a colon, so `contains(':')` wrongly treats it as tagged. Only the last path segment can carry the tag.\n\nPolicies over strings are easy to get subtly wrong, so test them with a table of known-good and known-bad references, including init containers, ports, digests and tag-plus-digest (`nginx:1.27@sha256:...`).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/images/#image-names",
+      "https://kubernetes.io/docs/reference/using-api/cel/"
+    ]
+  },
+  {
+    "id": "lab-147",
+    "number": 147,
+    "title": "Stop Tenants Reusing Cached Private Images",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "admission",
+      "alwayspullimages",
+      "apiserver",
+      "multi-tenancy"
+    ],
+    "summary": "Enable AlwaysPullImages so that pods cannot run private images they have no credentials for.",
+    "scenario": "The `payments` team pulls `registry.corp.example.com/payments/ledger:2.4.1` with its own pull secret. A user in namespace `sandbox` has no credentials, yet pod `ledger-copy` there runs the same private image: the kubelet found it in the node's image cache and never asked the registry.\n\n1. Enable the `AlwaysPullImages` admission plugin on the API server, keeping `NodeRestriction`.\n2. Delete pod `ledger-copy` and save its manifest as `/root/ledger-copy.yaml` first. Re-creating it from that file must now fail to pull.\n3. The `payments` workload must keep running and the API server must be healthy.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sandbox\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: payments\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ledger\n  namespace: payments\n  labels:\n    app: ledger\nspec:\n  imagePullSecrets:\n  - name: corp-pull\n  containers:\n  - name: ledger\n    image: registry.corp.example.com/payments/ledger:2.4.1\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ledger-copy\n  namespace: sandbox\nspec:\n  containers:\n  - name: ledger\n    image: registry.corp.example.com/payments/ledger:2.4.1\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "AlwaysPullImages is enabled",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "AlwaysPullImages"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "NodeRestriction"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "New pods always pull, so sandbox cannot use the cached image",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/ledger-copy.yaml",
+            "pattern": "payments/ledger:2.4.1"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod ledger-copy -n sandbox --ignore-not-found >/dev/null; kubectl apply -f /root/ledger-copy.yaml >/dev/null; kubectl get pod ledger-copy -n sandbox -o jsonpath='{.spec.containers[0].imagePullPolicy} {.status.containerStatuses[0].state.waiting.reason}'",
+            "matches": "^Always ImagePullBackOff$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "payments keeps running",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "ledger",
+            "query": "status.phase",
+            "namespace": "payments",
+            "equals": "Running"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "With `imagePullPolicy: IfNotPresent`, a cached image is used without checking the pod's credentials.",
+        "cost": 5
+      },
+      {
+        "text": "Add `AlwaysPullImages` to `--enable-admission-plugins` in `/etc/kubernetes/manifests/kube-apiserver.yaml`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl get pod ledger-copy -n sandbox -o yaml > /root/ledger-copy.yaml` before deleting it.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pod ledger-copy -n sandbox -o yaml > /root/ledger-copy.yaml",
+      "kubectl delete pod ledger-copy -n sandbox",
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i 's/--enable-admission-plugins=NodeRestriction/--enable-admission-plugins=NodeRestriction,AlwaysPullImages/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes",
+      "kubectl apply -f /root/ledger-copy.yaml",
+      "kubectl get pod ledger-copy -n sandbox"
+    ],
+    "explanation": "Registry credentials are checked when an image is **pulled**, not when a container starts. With the default `IfNotPresent` policy for tagged images, any pod scheduled to a node that already has the image starts it, whatever credentials it has. In a multi-tenant cluster that leaks private images (and the secrets baked into them) across tenants.\n\n`AlwaysPullImages` mutates every new pod to `imagePullPolicy: Always`, so the kubelet contacts the registry each time and the pull fails without valid credentials. The trade-offs are more registry traffic and pods that cannot start while the registry is down. Existing pods keep running: admission only affects new objects.\n\nNewer kubelets can also enforce this themselves with the `KubeletEnsureSecretPulledImages` feature gate (alpha since v1.33, `imagePullCredentialsVerificationPolicy`), which re-checks credentials for cached images without forcing a pull every time.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#alwayspullimages",
+      "https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy"
+    ]
+  },
+  {
+    "id": "lab-148",
+    "number": 148,
+    "title": "Lint a Dockerfile with Hadolint",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "dockerfile",
+      "hadolint",
+      "static-analysis"
+    ],
+    "summary": "Use hadolint to find Dockerfile problems, fix them, and record an accepted exception in the project's config.",
+    "scenario": "`/root/app/Dockerfile` is built by CI, which runs `hadolint Dockerfile` from `/root/app` and fails on findings of level **warning** or higher.\n\n1. Create `/root/app/.hadolint.yaml` that sets `failure-threshold: warning` and ignores exactly one rule: `DL3008` (the team accepts unpinned apt packages; Debian security updates replace old versions). No other rule may be ignored.\n2. Fix the Dockerfile so `hadolint Dockerfile` in `/root/app` exits 0. Use base image `python:3.12-slim`, run as UID `10001`, and keep installing `curl` and the requirements.\n3. Do not use inline `# hadolint ignore` comments.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/app/Dockerfile",
+          "content": "FROM python:latest\nRUN apt-get update && apt-get install -y curl\nADD requirements.txt /app/\nRUN pip install -r /app/requirements.txt\nADD app.py /app/\nWORKDIR app\nUSER root\nCMD python /app/app.py\n"
+        },
+        {
+          "path": "/root/app/requirements.txt",
+          "content": "flask==3.0.3\ngunicorn==23.0.0\n"
+        },
+        {
+          "path": "/root/app/app.py",
+          "content": "from flask import Flask\napp = Flask(__name__)\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The hadolint config accepts only DL3008",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/app/.hadolint.yaml",
+            "query": "ignored",
+            "equals": [
+              "DL3008"
+            ]
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/app/.hadolint.yaml",
+            "query": "['failure-threshold']",
+            "equals": "warning"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Dockerfile passes the CI lint",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cd /root/app && hadolint Dockerfile; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/app/Dockerfile",
+            "pattern": "hadolint ignore",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The image still does its job",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/app/Dockerfile",
+            "pattern": "^FROM python:3\\.12-slim\\b"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/app/Dockerfile",
+            "pattern": "^USER 10001\\b"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/app/Dockerfile",
+            "pattern": "install .*curl"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/app/Dockerfile",
+            "pattern": "requirements\\.txt"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Run `hadolint Dockerfile` and read each rule ID: DL3007 latest tag, DL3020 ADD, DL3000 relative WORKDIR, DL3002 root user, DL3025 shell-form CMD, DL3042 pip cache.",
+        "cost": 10
+      },
+      {
+        "text": "The config file is YAML: `failure-threshold: warning` and `ignored:` with a list of rule IDs.",
+        "cost": 5
+      },
+      {
+        "text": "Info-level findings (DL3009, DL3015) do not fail the build at threshold `warning`, but fixing them shrinks the image.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cd /root/app",
+      "hadolint Dockerfile",
+      "cat <<'EOF' > /root/app/.hadolint.yaml\nfailure-threshold: warning\nignored:\n  - DL3008\nEOF",
+      "cat <<'EOF' > /root/app/Dockerfile\nFROM python:3.12-slim\nRUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*\nCOPY requirements.txt /app/\nRUN pip install --no-cache-dir -r /app/requirements.txt\nCOPY app.py /app/\nWORKDIR /app\nUSER 10001\nCMD [\"python\", \"/app/app.py\"]\nEOF",
+      "hadolint Dockerfile; echo exit=$?"
+    ],
+    "explanation": "hadolint parses a Dockerfile and checks it against best-practice rules (`DLxxxx`) and, through ShellCheck, the shell in `RUN` lines (`SCxxxx`). Several rules are security relevant: `DL3002` (root user), `DL3007`/`DL3006` (mutable or missing base tag), `DL3020` (`ADD` can fetch URLs and unpack archives unexpectedly) and `DL3004` (`sudo`).\n\nExceptions belong in a reviewed config file (`.hadolint.yaml` with `ignored` and `failure-threshold`), not scattered inline, so the team can see and revisit what was accepted. Pair linting with an image scanner: hadolint finds build mistakes, trivy finds vulnerable packages in the result.",
+    "references": [
+      "https://github.com/hadolint/hadolint",
+      "https://docs.docker.com/build/building/best-practices/"
+    ]
+  },
+  {
+    "id": "lab-149",
+    "number": 149,
+    "title": "Gate Images on Fixable Vulnerabilities",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "ci",
+      "vulnerability-management"
+    ],
+    "summary": "Turn a trivy scan into a CI gate with an expiring risk acceptance.",
+    "scenario": "`/root/ci/scan.sh IMAGE` should be the CI gate, but it never fails a build.\n\n1. Fix `scan.sh` so that it exits with code `1` when the image has **HIGH or CRITICAL** vulnerabilities that **have a fix available**, and `0` otherwise. It must use `/root/ci/.trivyignore`.\n2. Security accepted `CVE-2024-2961` (glibc iconv, ticket SEC-1107) until **2026-02-28**. Add it to `/root/ci/.trivyignore` with that expiry date.\n3. Leave the expired entry in place; it must no longer suppress anything.\n\nExpected results: `nginx:1.27` passes, `nginx:1.25` fails (its other glibc bug's acceptance has expired), `nginx:1.27-alpine` passes.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/ci/scan.sh",
+          "content": "#!/bin/bash\n# CI gate: fail the build when an image has fixable HIGH or CRITICAL vulnerabilities.\ntrivy image -q --severity CRITICAL \"$1\"\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/ci/.trivyignore",
+          "content": "# Accepted risks. Every entry needs a ticket and an expiry date.\n# SEC-1042: glibc netgroup cache, nscd not used\nCVE-2024-33599 exp:2025-12-31\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The new acceptance expires on 2026-02-28",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/ci/.trivyignore",
+            "pattern": "^CVE-2024-2961\\s+exp:2026-02-28\\s*$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/ci/.trivyignore",
+            "pattern": "^CVE-2024-33599\\s+exp:2025-12-31"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The gate fails on fixable HIGH/CRITICAL findings only",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/scan.sh nginx:1.27 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/scan.sh nginx:1.25 >/dev/null 2>&1; echo $?",
+            "matches": "^1$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/scan.sh nginx:1.27-alpine >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/scan.sh nginx:1.19 >/dev/null 2>&1; echo $?",
+            "matches": "^1$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The gate uses the ignore file",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/ci/scan.sh",
+            "pattern": "/root/ci/\\.trivyignore"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`--exit-code 1` makes trivy fail when it reports anything; `--severity` and `--ignore-unfixed` decide what is reported.",
+        "cost": 10
+      },
+      {
+        "text": "`--ignorefile /root/ci/.trivyignore` makes the script independent of the directory it is run from.",
+        "cost": 5
+      },
+      {
+        "text": "An ignore entry with `exp:YYYY-MM-DD` stops applying after that date.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy image -q --severity HIGH,CRITICAL nginx:1.27",
+      "echo '# SEC-1107: glibc iconv, ISO-2022-CN-EXT charset not used' >> /root/ci/.trivyignore",
+      "echo 'CVE-2024-2961 exp:2026-02-28' >> /root/ci/.trivyignore",
+      "cat <<'EOF' > /root/ci/scan.sh\n#!/bin/bash\n# CI gate: fail the build when an image has fixable HIGH or CRITICAL vulnerabilities.\ntrivy image -q --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /root/ci/.trivyignore --exit-code 1 \"$1\"\nEOF",
+      "/root/ci/scan.sh nginx:1.27; echo exit=$?",
+      "/root/ci/scan.sh nginx:1.25; echo exit=$?"
+    ],
+    "explanation": "A scanner only improves security when its result changes what happens: in CI that means a non-zero exit code that stops the pipeline. Gating on *fixable* HIGH/CRITICAL findings keeps the gate actionable: the team can always resolve a failure by updating the base image, while unfixed CVEs are tracked separately instead of blocking every build.\n\nRisk acceptances should be explicit, reviewed and temporary. `.trivyignore` supports `exp:` dates so an exception lapses automatically and the finding reappears. Keep the ticket reference in a comment next to each entry. For richer rules (by package, path or purl) trivy also reads `.trivyignore.yaml`, and VEX documents can state that a CVE is not exploitable in your product.",
+    "references": [
+      "https://trivy.dev/latest/docs/configuration/filtering/",
+      "https://trivy.dev/latest/docs/configuration/others/#exit-code"
+    ]
+  },
+  {
+    "id": "lab-150",
+    "number": 150,
+    "title": "Find Workloads Affected by a CVE",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "vulnerability-management",
+      "incident-response"
+    ],
+    "summary": "Search every workload in the cluster for one CVE, list the affected Deployments and patch them.",
+    "scenario": "A security advisory for **CVE-2024-2961** (glibc iconv) was just published. Find out which Deployments in the cluster run an affected image.\n\n1. Write the affected Deployments to `/root/cve-2024-2961.txt` as `namespace/name`, one per line, sorted.\n2. Move every affected Deployment to `nginx:1.27-alpine` (Alpine uses musl, not glibc). All Deployments must stay ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: api\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: batch\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: nginx:1.27-alpine\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: legacy\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: legacy\n  template:\n    metadata:\n      labels:\n        app: legacy\n    spec:\n      containers:\n      - name: legacy\n        image: nginx:1.25\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: gateway\n  namespace: api\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: gateway\n  template:\n    metadata:\n      labels:\n        app: gateway\n    spec:\n      containers:\n      - name: gateway\n        image: nginx:1.27\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: reports\n  namespace: batch\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: reports\n  template:\n    metadata:\n      labels:\n        app: reports\n    spec:\n      containers:\n      - name: reports\n        image: python:3.12-slim\n        command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cache\n  namespace: batch\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cache\n  template:\n    metadata:\n      labels:\n        app: cache\n    spec:\n      containers:\n      - name: cache\n        image: redis:7.4-alpine\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The affected Deployments are listed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/cve-2024-2961.txt",
+            "matches": "^api/gateway\\nweb/legacy\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No Deployment is affected any more",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "gateway",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "api",
+            "equals": "nginx:1.27-alpine"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "legacy",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "web",
+            "equals": "nginx:1.27-alpine"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "gateway",
+            "query": "status.readyReplicas",
+            "namespace": "api",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "legacy",
+            "query": "status.readyReplicas",
+            "namespace": "web",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "trivy k8s --include-kinds Deployment --format json -q | jq -r '.Resources[].Results[].Vulnerabilities[]?.VulnerabilityID' | grep -c CVE-2024-2961",
+            "matches": "^0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy k8s --format json` scans every workload's images; its `Resources[]` carry `Namespace`, `Kind`, `Name` and `Results[].Vulnerabilities[]`.",
+        "cost": 10
+      },
+      {
+        "text": "`jq -r '.Resources[] | select(.Results[].Vulnerabilities[]?.VulnerabilityID == \"CVE-2024-2961\") | .Namespace + \"/\" + .Name' | sort -u`.",
+        "cost": 10
+      },
+      {
+        "text": "Without trivy k8s: list images with `kubectl get deploy -A` and run `trivy image` on each one.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy k8s --report summary -q",
+      "trivy k8s --include-kinds Deployment --format json -q | jq -r '.Resources[] | select(.Results[].Vulnerabilities[]?.VulnerabilityID == \"CVE-2024-2961\") | .Namespace + \"/\" + .Name' | sort -u > /root/cve-2024-2961.txt",
+      "cat /root/cve-2024-2961.txt",
+      "kubectl set image deploy/gateway -n api gateway=nginx:1.27-alpine",
+      "kubectl set image deploy/legacy -n web legacy=nginx:1.27-alpine",
+      "kubectl get deploy -A"
+    ],
+    "explanation": "When an advisory lands, the first question is \"where do we run this?\". Answering it needs an inventory of images per workload and a way to map images to vulnerabilities. `trivy k8s` does both from the live cluster; in larger estates the same data comes from SBOMs stored per image (and queried with `trivy sbom` or a dependency-tracking service), so you do not have to rescan everything under pressure.\n\nFix by moving to an image where the vulnerable package is patched or absent, roll it out, and then rescan to prove the exposure is gone, as the last check here does.",
+    "references": [
+      "https://trivy.dev/latest/docs/target/kubernetes/",
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-2961"
+    ]
+  },
+  {
+    "id": "lab-151",
+    "number": 151,
+    "title": "Triage a Namespace with trivy k8s",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "vulnerability-management",
+      "misconfiguration"
+    ],
+    "summary": "Use the trivy k8s summary report to find the riskiest workloads in a namespace and act on them.",
+    "scenario": "Namespace `legacy` was inherited from another team. Scan it with `trivy k8s`.\n\n1. Find the workload with the **most CRITICAL vulnerabilities**. Write its name (just the name) to `/root/worst.txt` and scale it to `0` replicas until it is rebuilt.\n2. One workload runs a **privileged** container (misconfiguration `KSV017`). Remove the privileged setting; it does not need it. It must stay ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: legacy\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: intranet\n  namespace: legacy\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: intranet\n  template:\n    metadata:\n      labels:\n        app: intranet\n    spec:\n      containers:\n      - name: intranet\n        image: httpd:2.4.39\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: legacy\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: node:16\n        command: [\"node\", \"server.js\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cache\n  namespace: legacy\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cache\n  template:\n    metadata:\n      labels:\n        app: cache\n    spec:\n      containers:\n      - name: cache\n        image: redis:6.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: jobs\n  namespace: legacy\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: jobs\n  template:\n    metadata:\n      labels:\n        app: jobs\n    spec:\n      containers:\n      - name: jobs\n        image: python:3.9\n        command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: metrics\n  namespace: legacy\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: metrics\n  template:\n    metadata:\n      labels:\n        app: metrics\n    spec:\n      containers:\n      - name: metrics\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          privileged: true\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The worst workload is recorded and stopped",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/worst.txt",
+            "matches": "^intranet\\n?$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "intranet",
+            "query": "spec.replicas",
+            "namespace": "legacy",
+            "equals": 0
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "metrics is no longer privileged",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "trivy k8s --include-namespaces legacy --scanners misconfig -q --format json | jq -r '.Resources[] | select(.Name == \"metrics\") | .Results[].Misconfigurations[]?.ID'",
+            "notContains": "KSV017"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "metrics",
+            "query": "status.readyReplicas",
+            "namespace": "legacy",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The other workloads are untouched",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.replicas",
+            "namespace": "legacy",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cache",
+            "query": "spec.replicas",
+            "namespace": "legacy",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy k8s --include-namespaces legacy --report summary` prints one row per workload with counts per severity (C, H, M, L, U).",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl scale deploy/<name> -n legacy --replicas=0`.",
+        "cost": 5
+      },
+      {
+        "text": "Edit the metrics Deployment and delete `privileged: true` (or set it to `false`).",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy k8s --include-namespaces legacy --report summary -q",
+      "echo intranet > /root/worst.txt",
+      "kubectl scale deploy/intranet -n legacy --replicas=0",
+      "kubectl patch deploy metrics -n legacy --type=json -p='[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/securityContext/privileged\"}]'",
+      "trivy k8s --include-namespaces legacy --scanners misconfig --report summary -q"
+    ],
+    "explanation": "`trivy k8s` combines image vulnerability scanning with misconfiguration checks of the workload specs, which is the quickest way to get a risk picture of an unfamiliar namespace. The summary report is for triage; `--report all` or `--format json` gives the details for each finding.\n\nPrioritise by exploitability and exposure, not just counts: an Internet-facing web server with critical CVEs comes before an internal batch job, and a privileged container is a cluster-level risk regardless of its image. Scaling a workload to zero is a reversible containment step while the owners rebuild it.",
+    "references": [
+      "https://trivy.dev/latest/docs/target/kubernetes/",
+      "https://avd.aquasec.com/misconfig/ksv017"
+    ]
+  },
+  {
+    "id": "lab-152",
+    "number": 152,
+    "title": "Move a Leaked Secret out of a ConfigMap",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "secrets",
+      "configmaps"
+    ],
+    "summary": "Detect a credential in a ConfigMap with trivy's secret scanner and move it into a Secret.",
+    "scenario": "ConfigMaps in namespace `billing` are exported to the team's Git repository for review. Before the next export:\n\n1. Export ConfigMap `billing-config` to `/root/export/billing-config.yaml` and scan it with trivy's **secret** scanner. Save the scan output to `/root/export/secret-scan.txt`.\n2. Move the leaked credential into a Secret `billing-secrets` (same key name) and remove it from the ConfigMap.\n3. Deployment `billing` must still get all three variables in its environment. It must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: billing\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: billing-config\n  namespace: billing\ndata:\n  APP_MODE: production\n  CURRENCY: EUR\n  GITHUB_TOKEN: ghp_9xR2mK7vQ4tB8nW1cL5yH3jD6fS0aP2gE7uZ\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing\n  namespace: billing\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: billing\n  template:\n    metadata:\n      labels:\n        app: billing\n    spec:\n      containers:\n      - name: billing\n        image: nginx:1.27-alpine\n        envFrom:\n        - configMapRef:\n            name: billing-config\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The leak was found with trivy",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/export/secret-scan.txt",
+            "pattern": "GitHub Personal Access Token"
+          },
+          {
+            "type": "fileExists",
+            "path": "/root/export/billing-config.yaml"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The credential lives in a Secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "billing-secrets",
+            "query": "data.GITHUB_TOKEN",
+            "namespace": "billing",
+            "equals": "Z2hwXzl4UjJtSzd2UTR0QjhuVzFjTDV5SDNqRDZmUzBhUDJnRTd1Wg=="
+          },
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "billing-config",
+            "query": "data.GITHUB_TOKEN",
+            "namespace": "billing",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "billing-config",
+            "query": "data.APP_MODE",
+            "namespace": "billing",
+            "equals": "production"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "billing still receives its configuration",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "spec.template.spec.containers[0].envFrom[*].secretRef.name",
+            "namespace": "billing",
+            "includes": "billing-secrets"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n billing deploy/billing -- printenv GITHUB_TOKEN CURRENCY",
+            "matches": "^ghp_9xR2mK7vQ4tB8nW1cL5yH3jD6fS0aP2gE7uZ\\nEUR\\n?$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing",
+            "query": "status.readyReplicas",
+            "namespace": "billing",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get cm billing-config -n billing -o yaml > /root/export/billing-config.yaml`, then `trivy fs --scanners secret /root/export`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret generic billing-secrets -n billing --from-literal=GITHUB_TOKEN=...`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch cm billing-config -n billing --type=json -p='[{\"op\":\"remove\",\"path\":\"/data/GITHUB_TOKEN\"}]'`, and add a `secretRef` entry under `envFrom`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "mkdir -p /root/export",
+      "kubectl get cm billing-config -n billing -o yaml > /root/export/billing-config.yaml",
+      "trivy fs -q --scanners secret /root/export > /root/export/secret-scan.txt",
+      "cat /root/export/secret-scan.txt",
+      "kubectl create secret generic billing-secrets -n billing --from-literal=GITHUB_TOKEN=ghp_9xR2mK7vQ4tB8nW1cL5yH3jD6fS0aP2gE7uZ",
+      "kubectl patch cm billing-config -n billing --type=json -p='[{\"op\":\"remove\",\"path\":\"/data/GITHUB_TOKEN\"}]'",
+      "kubectl patch deploy billing -n billing --type=json -p='[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/envFrom/-\",\"value\":{\"secretRef\":{\"name\":\"billing-secrets\"}}}]'",
+      "kubectl exec -n billing deploy/billing -- printenv GITHUB_TOKEN"
+    ],
+    "explanation": "ConfigMaps are not designed for confidential data: they are readable by anyone with `get configmaps`, are never encrypted at rest and routinely end up in Git, Helm values and support bundles. Secrets get separate RBAC, can be encrypted at rest and are handled more carefully by tooling.\n\ntrivy's secret scanner looks for known credential formats (cloud keys, tokens, private keys) in files and images. Run it on manifests and Helm output in CI and on container images. Once a secret has leaked, moving it is not enough: rotate it with the provider, because the old value must be assumed compromised.",
+    "references": [
+      "https://trivy.dev/latest/docs/scanner/secret/",
+      "https://kubernetes.io/docs/concepts/configuration/secret/"
+    ]
+  },
+  {
+    "id": "lab-153",
+    "number": 153,
+    "title": "Ship a Distroless Image",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "distroless",
+      "dockerfile",
+      "multi-stage"
+    ],
+    "summary": "Rewrite a single-stage build as a multi-stage distroless image and run it with a hardened security context.",
+    "scenario": "The `report` service is built from `/root/report/Dockerfile`, which ships the whole Go toolchain and a shell.\n\n1. Rewrite the Dockerfile as a **multi-stage** build: compile in `golang:1.23` (stage name `build`), and make the final stage `gcr.io/distroless/static-debian12:nonroot` with only the binary copied in as `/report`, running as `65532:65532`, started with an exec-form `ENTRYPOINT`. `hadolint` must report nothing.\n2. CI already pushed the result as `registry.corp.example.com/tools/report:1.0.0`. Deploy it as Deployment `report` in namespace `tools` with `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false` and all capabilities dropped. It must be ready.\n3. Show that the container has no shell: save the error from `kubectl exec ... -- sh` to `/root/report/exec-error.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tools\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: tools\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: tools\nimagePullSecrets:\n- name: corp-pull\n"
+      ],
+      "files": [
+        {
+          "path": "/root/report/Dockerfile",
+          "content": "FROM golang:1.23\nWORKDIR /src\nCOPY . .\nRUN go build -o /out/report ./cmd/report\nCMD /out/report\n"
+        },
+        {
+          "path": "/root/report/cmd/report/main.go",
+          "content": "package main\n\nfunc main() {}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Dockerfile is a clean multi-stage distroless build",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/report/Dockerfile",
+            "pattern": "^FROM golang:1\\.23 [Aa][Ss] build$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/report/Dockerfile",
+            "pattern": "^FROM gcr\\.io/distroless/static-debian12:nonroot$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/report/Dockerfile",
+            "pattern": "^COPY --from=build \\S+ /report$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/report/Dockerfile",
+            "pattern": "^USER 65532:65532$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/report/Dockerfile",
+            "pattern": "^ENTRYPOINT \\[\"/report\"\\]$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "hadolint /root/report/Dockerfile; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "report runs hardened",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "tools",
+            "equals": "registry.corp.example.com/tools/report:1.0.0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].securityContext.runAsNonRoot",
+            "namespace": "tools",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            "namespace": "tools",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+            "namespace": "tools",
+            "equals": false
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].securityContext.capabilities.drop",
+            "namespace": "tools",
+            "includes": "ALL"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "status.readyReplicas",
+            "namespace": "tools",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The image has no shell",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/report/exec-error.txt",
+            "pattern": "executable file not found"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Name the first stage with `FROM golang:1.23 AS build` and copy from it with `COPY --from=build`.",
+        "cost": 5
+      },
+      {
+        "text": "Build with `CGO_ENABLED=0` so the binary is static and runs on `distroless/static`.",
+        "cost": 5
+      },
+      {
+        "text": "Redirect stderr: `kubectl exec -n tools deploy/report -- sh 2> /root/report/exec-error.txt`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/report/Dockerfile\nFROM golang:1.23 AS build\nWORKDIR /src\nCOPY . .\nRUN CGO_ENABLED=0 go build -o /out/report ./cmd/report\n\nFROM gcr.io/distroless/static-debian12:nonroot\nCOPY --from=build /out/report /report\nUSER 65532:65532\nENTRYPOINT [\"/report\"]\nEOF",
+      "hadolint /root/report/Dockerfile",
+      "cat <<'EOF' > /root/report/deploy.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: report\n  namespace: tools\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: report\n  template:\n    metadata:\n      labels:\n        app: report\n    spec:\n      containers:\n      - name: report\n        image: registry.corp.example.com/tools/report:1.0.0\n        securityContext:\n          runAsNonRoot: true\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\nEOF",
+      "kubectl apply -f /root/report/deploy.yaml",
+      "kubectl get deploy report -n tools",
+      "kubectl exec -n tools deploy/report -- sh 2> /root/report/exec-error.txt",
+      "cat /root/report/exec-error.txt"
+    ],
+    "explanation": "A single-stage build ships the compiler, package manager, shell and every build dependency, all of which add CVEs and give an attacker tools after a compromise. A multi-stage build compiles in a full image and copies only the artifact into a minimal runtime image.\n\nDistroless images contain the application's runtime dependencies and nothing else: no shell, no package manager, no coreutils. The `:nonroot` variants run as UID 65532 by default. The result is a smaller attack surface and far fewer scanner findings. Debugging changes too: instead of `kubectl exec ... sh`, use `kubectl debug` with an ephemeral container that brings its own tools.",
+    "references": [
+      "https://github.com/GoogleContainerTools/distroless",
+      "https://docs.docker.com/build/building/multi-stage/"
+    ]
+  },
+  {
+    "id": "lab-154",
+    "number": 154,
+    "title": "Repair a Broken ImagePolicyWebhook Setup",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "supply-chain",
+      "imagepolicywebhook",
+      "troubleshooting",
+      "apiserver"
+    ],
+    "summary": "Bring the API server back after a half-finished ImagePolicyWebhook change and make the policy fail closed.",
+    "scenario": "A colleague enabled `ImagePolicyWebhook` with configuration in `/etc/kubernetes/admission/` and left for the day. The API server no longer starts.\n\n1. Find out why from the API server container's logs and fix the configuration files in `/etc/kubernetes/admission/` so it starts again. Do **not** disable the plugin, and keep all files in that directory (it is the only one mounted for this).\n2. The policy must **fail closed**.\n3. A pod using `nginx:latest` must be rejected by the image policy service and a pod with `nginx:1.27` admitted.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --admission-control-config-file=/etc/kubernetes/admission/admission.yaml\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction,ImagePolicyWebhook\n    - --enable-bootstrap-token-auth=true\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /etc/kubernetes/admission\n      name: admission\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /etc/kubernetes/admission\n      type: DirectoryOrCreate\n    name: admission\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/admission/admission.yaml",
+          "content": "apiVersion: apiserver.config.k8s.io/v1\nkind: AdmissionConfiguration\nplugins:\n- name: ImagePolicyWebhook\n  configuration:\n    imagePolicy:\n      kubeConfigFile: /etc/kubernetes/imagepolicy/kubeconfig.yaml\n      allowTTL: 50\n      denyTTL: 50\n      retryBackoff: 500\n      defaultAllow: true\n"
+        },
+        {
+          "path": "/etc/kubernetes/admission/kubeconfig.yaml",
+          "content": "apiVersion: v1\nkind: Config\nclusters:\n- name: image-checker\n  cluster:\n    certificate-authority: /etc/kubernetes/admission/ca.crt\n    server: https://image-bouncer-webhook:30080/image_policy\ncontexts:\n- name: image-checker\n  context:\n    cluster: image-checker\n    user: api-server\ncurrent-context: image-checker\nusers:\n- name: api-server\n  user:\n    client-certificate: /etc/kubernetes/pki/apiserver.crt\n    client-key: /etc/kubernetes/pki/apiserver.key\n"
+        },
+        {
+          "path": "/etc/kubernetes/admission/webhook-ca.crt",
+          "content": "-----BEGIN CERTIFICATE-----\nMIIDDzCCAfegAwIBAgIUQm1pZ2UtYm91bmNlci1jYTAeFw0yNjAxMDEwMDAwMDBa\nFw0zNjAxMDEwMDAwMDBaMBcxFTATBgNVBAMMDGltYWdlLWJvdW5jZXIwggEiMA0G\nCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7x3n9aHk1yH0bcwZ2u5c3VYk2m8Qd\nJt1hQb6m0Xq4YQ9mE8vH2e3t0eYc1kG4yV1b7WcV5sM2F1o9t8YQv6p2Lw3nK0Zr\nAgMBAAGjUzBRMB0GA1UdDgQWBBQ2bm91bmNlci1jYS1rZXktaWQwHwYDVR0jBBgw\nFoAUNm5vdW5jZXItY2Eta2V5LWlkMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcN\nAQELBQADggEBAGltYWdlLWJvdW5jZXItc2lnbmF0dXJl\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "path": "/etc/hosts",
+          "content": "127.0.0.1 localhost\n172.30.1.2 controlplane\n172.30.2.2 node01\n172.30.1.2 image-bouncer-webhook\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The API server runs with ImagePolicyWebhook",
+        "checks": [
+          {
+            "type": "apiServerHealthy"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "ImagePolicyWebhook"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "admission-control-config-file",
+            "value": "/etc/kubernetes/admission/admission.yaml"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The configuration is consistent and fails closed",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/admission/admission.yaml",
+            "query": "plugins[0].configuration.imagePolicy.kubeConfigFile",
+            "equals": "/etc/kubernetes/admission/kubeconfig.yaml"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/admission/admission.yaml",
+            "query": "plugins[0].configuration.imagePolicy.defaultAllow",
+            "equals": false
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/admission/kubeconfig.yaml",
+            "query": "clusters[0].cluster['certificate-authority']",
+            "equals": "/etc/kubernetes/admission/webhook-ca.crt"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Images are checked",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run latest-test --image=nginx:latest",
+            "contains": "Images using latest tag are not allowed"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod tagged-test --ignore-not-found >/dev/null; kubectl run tagged-test --image=nginx:1.27",
+            "contains": "pod/tagged-test created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`crictl ps -a | grep kube-apiserver` then `crictl logs <id>` shows the admission plugin's error.",
+        "cost": 5
+      },
+      {
+        "text": "Paths in the AdmissionConfiguration are paths **inside** the API server container; only `/etc/kubernetes/admission` is mounted.",
+        "cost": 10
+      },
+      {
+        "text": "Fix the errors one at a time: after each fix, the next log message tells you what is still wrong.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "crictl ps -a | grep kube-apiserver",
+      "crictl logs $(crictl ps -a --name kube-apiserver -q | head -1) 2>&1 | tail -3",
+      "sed -i 's#kubeConfigFile: .*#kubeConfigFile: /etc/kubernetes/admission/kubeconfig.yaml#' /etc/kubernetes/admission/admission.yaml",
+      "sed -i 's/defaultAllow: true/defaultAllow: false/' /etc/kubernetes/admission/admission.yaml",
+      "sed -i 's#certificate-authority: .*#certificate-authority: /etc/kubernetes/admission/webhook-ca.crt#' /etc/kubernetes/admission/kubeconfig.yaml",
+      "kubectl get nodes",
+      "kubectl run latest-test --image=nginx:latest",
+      "kubectl run tagged-test --image=nginx:1.27"
+    ],
+    "explanation": "When an admission plugin cannot initialise, the API server exits at startup and the static pod restarts in a loop. `kubectl` is useless at that point; the container runtime still has the logs (`crictl logs`, or the files under `/var/log/pods/kube-system_kube-apiserver-*`).\n\nThe classic ImagePolicyWebhook mistakes are all about paths: the `AdmissionConfiguration`, the kubeconfig it references and the CA and client certificates in that kubeconfig are all read by the API server process, so they must exist at those paths inside its container. Keep everything for the plugin in one directory, mount that directory, and reference it with absolute paths. Then set `defaultAllow: false`, or an outage of the policy service silently turns the control off.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#imagepolicywebhook",
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/"
+    ]
+  },
+  {
+    "id": "lab-155",
+    "number": 155,
+    "title": "Give a Tenant Its Own Registry Credentials",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "registry",
+      "imagepullsecrets",
+      "serviceaccounts"
+    ],
+    "summary": "Create a namespace-scoped pull secret and attach it to a ServiceAccount instead of copying credentials around.",
+    "scenario": "Deployment `builder` in namespace `team-b` cannot pull `registry.corp.example.com/shop/worker:1.9.3`. The registry robot account for team-b is in `/root/registry/team-b-robot.txt`.\n\n1. Create a `kubernetes.io/dockerconfigjson` Secret `corp-pull` in `team-b` from those credentials.\n2. Attach it to the ServiceAccount the Deployment uses (do not put it in the pod template), so every pod of that account can pull.\n3. `builder` must be ready. Do not create pull secrets in any other namespace.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-b\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-c\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: builder\n  namespace: team-b\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: builder\n  namespace: team-b\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: builder\n  template:\n    metadata:\n      labels:\n        app: builder\n    spec:\n      serviceAccountName: builder\n      containers:\n      - name: builder\n        image: registry.corp.example.com/shop/worker:1.9.3\n        command: [\"/usr/local/bin/worker\"]\n"
+      ],
+      "files": [
+        {
+          "path": "/root/registry/team-b-robot.txt",
+          "content": "server: registry.corp.example.com\nusername: robot-k8s-pull\npassword: Zq8u4Kp2vW7tR1xe\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pull secret exists in team-b",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "corp-pull",
+            "query": "type",
+            "namespace": "team-b",
+            "equals": "kubernetes.io/dockerconfigjson"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The ServiceAccount carries it",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "builder",
+            "query": "imagePullSecrets[*].name",
+            "namespace": "team-b",
+            "includes": "corp-pull"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "builder",
+            "query": "spec.template.spec.imagePullSecrets",
+            "namespace": "team-b",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "builder runs",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "builder",
+            "query": "status.readyReplicas",
+            "namespace": "team-b",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secrets -n team-c -o jsonpath='{.items[*].type}'",
+            "notContains": "dockerconfigjson"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod -n team-b` shows `no basic auth credentials`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret docker-registry corp-pull -n team-b --docker-server=... --docker-username=... --docker-password=...`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch sa builder -n team-b -p '{\"imagePullSecrets\":[{\"name\":\"corp-pull\"}]}'`, then restart the Deployment so new pods get it.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl describe pod -n team-b -l app=builder | tail -3",
+      "kubectl create secret docker-registry corp-pull -n team-b --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=Zq8u4Kp2vW7tR1xe",
+      "kubectl patch sa builder -n team-b -p '{\"imagePullSecrets\":[{\"name\":\"corp-pull\"}]}'",
+      "kubectl rollout restart deploy/builder -n team-b",
+      "kubectl get deploy builder -n team-b"
+    ],
+    "explanation": "Pull secrets are namespaced: a pod can only reference Secrets in its own namespace. Attaching the secret to a ServiceAccount (`imagePullSecrets` on the SA) makes the admission controller add it to every pod that uses the account, so manifests do not have to carry registry details.\n\nGive each tenant its own robot account with read access to just its repositories, so a leaked credential exposes one team's images and can be revoked without breaking everyone. Avoid copying one cluster-wide credential into every namespace, and pair per-tenant credentials with `AlwaysPullImages` so cached images cannot bypass them.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/",
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#add-imagepullsecrets-to-a-service-account"
+    ]
+  },
+  {
+    "id": "lab-156",
+    "number": 156,
+    "title": "Verify and Pin the API Server Image",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "keyless",
+      "apiserver",
+      "image-digest"
+    ],
+    "summary": "Check control plane images against the Kubernetes release signing identity and pin the API server by digest.",
+    "scenario": "During an upgrade someone pointed the API server at an internal mirror: `registry.corp.example.com/mirror/kube-apiserver:v1.31.2`. Kubernetes images are signed keyless by `krel-trust@k8s-releng-prod.iam.gserviceaccount.com` (issuer `https://accounts.google.com`).\n\n1. Verify the mirrored image and the upstream `registry.k8s.io/kube-apiserver:v1.31.2` against that identity. Save the result of the upstream verification (cosign's JSON on stdout) to `/root/kube-apiserver-verify.json`.\n2. Switch the API server back to the upstream image, pinned by **tag and digest** (`registry.k8s.io/kube-apiserver:v1.31.2@sha256:...`).\n3. The API server must be healthy.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.corp.example.com/mirror/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The upstream image was verified",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/kube-apiserver-verify.json",
+            "pattern": "sha256:0302796be34933c25954db76bee1f3f0409fd2bd261de7c37ead12d478a92893"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/kube-apiserver-verify.json",
+            "pattern": "krel-trust@k8s-releng-prod.iam.gserviceaccount.com"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server is pinned to the signed upstream digest",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.containers[0].image",
+            "equals": "registry.k8s.io/kube-apiserver:v1.31.2@sha256:0302796be34933c25954db76bee1f3f0409fd2bd261de7c37ead12d478a92893"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cosign verify <image> --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com`.",
+        "cost": 10
+      },
+      {
+        "text": "The digest is in cosign's JSON output under `critical.image.docker-manifest-digest`.",
+        "cost": 5
+      },
+      {
+        "text": "Edit `image:` in `/etc/kubernetes/manifests/kube-apiserver.yaml`; the kubelet restarts the static pod.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cosign verify registry.corp.example.com/mirror/kube-apiserver:v1.31.2 --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com",
+      "cosign verify registry.k8s.io/kube-apiserver:v1.31.2 --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com --certificate-oidc-issuer https://accounts.google.com > /root/kube-apiserver-verify.json",
+      "jq -r '.[0].critical.image[\"docker-manifest-digest\"]' /root/kube-apiserver-verify.json",
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i 's#image: .*kube-apiserver.*#image: registry.k8s.io/kube-apiserver:v1.31.2@sha256:0302796be34933c25954db76bee1f3f0409fd2bd261de7c37ead12d478a92893#' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes"
+    ],
+    "explanation": "Control plane images run with the highest privileges in the cluster, so they deserve the strictest supply-chain checks. The Kubernetes project signs every release image keyless; the mirrored copy has no signature, so there is no evidence it contains what upstream built.\n\nPinning `tag@digest` keeps the version readable while making the reference immutable: the runtime ignores the tag when a digest is present. If you must use a mirror (air-gapped clusters), copy images with a tool that preserves digests and signatures (`cosign copy`, `crane copy`, `oras`), then verify the mirrored digest against the upstream signature before use.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/#verifying-image-signatures",
+      "https://docs.sigstore.dev/cosign/verifying/verify/"
+    ]
+  },
+  {
+    "id": "lab-157",
+    "number": 157,
+    "title": "Score Rendered Manifests with Kubesec",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "kubesec",
+      "static-analysis",
+      "jq"
+    ],
+    "summary": "Scan a multi-document render with kubesec, summarise the scores with jq and fix the failing workload before deploying.",
+    "scenario": "`/root/manifests/rendered.yaml` is the output of `helm template` for the storefront chart.\n\n1. Scan it with kubesec and write a summary to `/root/kubesec/scores.txt`: one line per object, `<object> <score>` (for example `Deployment/web.storefront 7`), in the order kubesec reports them.\n2. Fix the object that **fails** (has critical findings) by removing the dangerous settings; it only tails its own logs and needs no host access. kubesec must report no critical findings for the file.\n3. Apply the fixed file. All three Deployments must be ready in namespace `storefront`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: storefront\n"
+      ],
+      "files": [
+        {
+          "path": "/root/manifests/rendered.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27-alpine\n        securityContext:\n          runAsNonRoot: true\n          runAsUser: 101\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: log-agent\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: log-agent\n  template:\n    metadata:\n      labels:\n        app: log-agent\n    spec:\n      hostPID: true\n      containers:\n      - name: log-agent\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          privileged: true\n        volumeMounts:\n        - name: docker\n          mountPath: /var/run/docker.sock\n      volumes:\n      - name: docker\n        hostPath:\n          path: /var/run/docker.sock\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: search\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: search\n  template:\n    metadata:\n      labels:\n        app: search\n    spec:\n      containers:\n      - name: search\n        image: redis:7.4-alpine\n"
+        },
+        {
+          "path": "/root/kubesec/.keep",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The summary was written before fixing",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/kubesec/scores.txt",
+            "matches": "^Deployment/web\\.storefront \\d+\\nDeployment/log-agent\\.storefront -\\d+\\nDeployment/search\\.storefront \\d+\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No critical findings remain",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubesec scan /root/manifests/rendered.yaml | jq '[.[] | select(.scoring.critical)] | length'",
+            "matches": "^0$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The workloads are deployed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "status.readyReplicas",
+            "namespace": "storefront",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "log-agent",
+            "query": "status.readyReplicas",
+            "namespace": "storefront",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "search",
+            "query": "status.readyReplicas",
+            "namespace": "storefront",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "log-agent",
+            "query": "spec.template.spec.hostPID",
+            "namespace": "storefront",
+            "absent": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubesec scan file.yaml` returns a JSON array with one entry per document, each with `object` and `score`.",
+        "cost": 5
+      },
+      {
+        "text": "`jq -r '.[] | .object + \" \" + (.score | tostring)'`.",
+        "cost": 10
+      },
+      {
+        "text": "log-agent sets `hostPID`, `privileged` and mounts the Docker socket. Remove all three (volume and mount included).",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubesec scan /root/manifests/rendered.yaml | jq -r '.[] | .object + \" \" + (.score | tostring)' > /root/kubesec/scores.txt",
+      "cat /root/kubesec/scores.txt",
+      "cat <<'EOF' > /root/manifests/rendered.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27-alpine\n        securityContext:\n          runAsNonRoot: true\n          runAsUser: 101\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: log-agent\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: log-agent\n  template:\n    metadata:\n      labels:\n        app: log-agent\n    spec:\n      containers:\n      - name: log-agent\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: search\n  namespace: storefront\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: search\n  template:\n    metadata:\n      labels:\n        app: search\n    spec:\n      containers:\n      - name: search\n        image: redis:7.4-alpine\nEOF",
+      "kubesec scan /root/manifests/rendered.yaml | jq -r '.[] | .object + \" \" + .message'",
+      "kubectl apply -f /root/manifests/rendered.yaml",
+      "kubectl get deploy -n storefront"
+    ],
+    "explanation": "kubesec scores each workload: critical findings (privileged, `hostPID`, `hostNetwork`, the container runtime socket, `CAP_SYS_ADMIN`) make the score negative and the object fails; hardening settings such as `runAsNonRoot`, `readOnlyRootFilesystem` and resource limits add points.\n\nScanning the **rendered** output is what matters: Helm values and overlays can switch settings on that are invisible in the chart templates. Run kubesec (or trivy config, Checkov, kube-linter) on `helm template` output in CI and fail the build on critical findings, so dangerous settings never reach the API server. Mounting `/var/run/docker.sock` or the containerd socket is equivalent to root on the node.",
+    "references": [
+      "https://kubesec.io/",
+      "https://github.com/controlplaneio/kubesec"
+    ]
+  },
+  {
+    "id": "lab-158",
+    "number": 158,
+    "title": "Detect Unapproved Image Digests",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "image-digest",
+      "inventory",
+      "jsonpath"
+    ],
+    "summary": "Compare the digests that are actually running against an approved list and fix the drift.",
+    "scenario": "Release management keeps the approved image digests for namespace `prod` in `/root/approved-digests.txt`. Someone deployed a hotfix by tag, so one Deployment now runs a digest that was never approved.\n\n1. Using what the cluster reports as **running** (`imageID` of the pods), find the Deployment whose image digest is not on the list. Write its name to `/root/unapproved.txt`.\n2. Pin that Deployment to the approved digest for its repository and make sure it is ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: prod\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: prod\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: prod\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: registry.corp.example.com/shop/frontend:1.4.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: prod\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:2.0.0\n        command: [\"/usr/local/bin/worker\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: prod\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n"
+      ],
+      "files": [
+        {
+          "path": "/root/approved-digests.txt",
+          "content": "registry.corp.example.com/shop/frontend@sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35\nregistry.corp.example.com/shop/worker@sha256:220b0e90ec28a23718e5874527da7c21e7cdb852745ad37c7f62edac1bf95e87\nregistry.corp.example.com/payments/ledger@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The drifted Deployment is recorded",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/unapproved.txt",
+            "matches": "^worker\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "worker runs an approved digest",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "prod",
+            "matches": "@sha256:220b0e90ec28a23718e5874527da7c21e7cdb852745ad37c7f62edac1bf95e87$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "status.readyReplicas",
+            "namespace": "prod",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n prod -o jsonpath='{range .items[*]}{.status.containerStatuses[0].imageID}{\"\\n\"}{end}' | grep -vxFf /root/approved-digests.txt | grep -c .",
+            "matches": "^0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pods -n prod -o jsonpath='{range .items[*]}{.metadata.labels.app}{\" \"}{.status.containerStatuses[0].imageID}{\"\\n\"}{end}'`.",
+        "cost": 10
+      },
+      {
+        "text": "`grep -vFf /root/approved-digests.txt` keeps only lines that contain none of the approved references.",
+        "cost": 5
+      },
+      {
+        "text": "Pin with `kubectl set image deploy/worker -n prod worker=registry.corp.example.com/shop/worker@sha256:...`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n prod -o jsonpath='{range .items[*]}{.metadata.labels.app}{\" \"}{.status.containerStatuses[0].imageID}{\"\\n\"}{end}' > /root/running.txt",
+      "grep -vFf /root/approved-digests.txt /root/running.txt",
+      "grep -vFf /root/approved-digests.txt /root/running.txt | cut -d' ' -f1 > /root/unapproved.txt",
+      "grep worker /root/approved-digests.txt",
+      "kubectl set image deploy/worker -n prod worker=registry.corp.example.com/shop/worker@sha256:220b0e90ec28a23718e5874527da7c21e7cdb852745ad37c7f62edac1bf95e87",
+      "kubectl get deploy -n prod"
+    ],
+    "explanation": "The image field in a manifest says what was *requested*; the pod's `status.containerStatuses[].imageID` says what was actually *pulled*. With tags these can differ over time, and only the latter matters for an audit. Comparing running digests with an approved list catches tags that were re-pushed, hotfixes deployed outside the release process and images pulled from the wrong registry.\n\nRun such a drift check continuously (it is a few lines of script or a policy engine report), and make it unnecessary by enforcing digests and signatures at admission.",
+    "references": [
+      "https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#PodStatus",
+      "https://kubernetes.io/docs/concepts/containers/images/#image-names"
+    ]
+  },
+  {
+    "id": "lab-159",
+    "number": 159,
+    "title": "Allow Only Images Built from Main",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "keyless",
+      "identity"
+    ],
+    "summary": "Verify keyless CI signatures by identity pattern and stop a workload built from a feature branch.",
+    "scenario": "Corporate CI signs images keyless. The certificate identity is the pipeline URL, `https://ci.corp.example.com/pipelines/<repo>@<git ref>`, issued by `https://ci.corp.example.com`. Production may only run images built from `refs/heads/main`.\n\n1. Write `/root/verify-main.sh IMAGE` (executable) that exits 0 only if the image has a signature from **any** corp pipeline on `refs/heads/main`, and non-zero otherwise. Anchor your identity pattern at both ends.\n2. Check the Deployments in namespace `shop`. Write the name of each Deployment whose image fails your script to `/root/ci-violations.txt` and scale those Deployments to `0`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: shop\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: shop\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: registry.corp.example.com/shop/frontend:1.4.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: registry.corp.example.com/shop/api:3.2.1\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:1.9.3\n        command: [\"/usr/local/bin/worker\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The verification script checks the identity and issuer",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "test -x /root/verify-main.sh && echo yes",
+            "matches": "^yes$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/verify-main.sh registry.corp.example.com/shop/frontend:1.4.0 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/verify-main.sh registry.corp.example.com/shop/worker:1.9.3 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/verify-main.sh registry.corp.example.com/shop/api:3.2.1 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9]\\d*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/verify-main.sh registry.corp.example.com/shop/worker:2.0.0 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9]\\d*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/verify-main.sh nginx:1.27 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9]\\d*$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/verify-main.sh",
+            "pattern": "certificate-oidc-issuer"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Violations are recorded and stopped",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/ci-violations.txt",
+            "matches": "^api\\n?$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.replicas",
+            "namespace": "shop",
+            "equals": 0
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "spec.replicas",
+            "namespace": "shop",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.replicas",
+            "namespace": "shop",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`--certificate-identity-regexp` takes a regular expression; `--certificate-oidc-issuer` must still be given.",
+        "cost": 5
+      },
+      {
+        "text": "Anchor the pattern: `'^https://ci\\.corp\\.example\\.com/pipelines/[a-z0-9-]+@refs/heads/main$'`. Without `$`, `refs/heads/main-experiment` would match.",
+        "cost": 10
+      },
+      {
+        "text": "A failed verification lists the subjects it found, which shows which branch an image came from.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/verify-main.sh\n#!/bin/bash\n# Usage: verify-main.sh IMAGE\n# Succeeds only if IMAGE was signed by a corp CI pipeline running on the main branch.\ncosign verify \"$1\" \\\n  --certificate-identity-regexp '^https://ci\\.corp\\.example\\.com/pipelines/[a-z0-9-]+@refs/heads/main$' \\\n  --certificate-oidc-issuer https://ci.corp.example.com\nEOF",
+      "chmod +x /root/verify-main.sh",
+      "/root/verify-main.sh registry.corp.example.com/shop/api:3.2.1",
+      "for d in api frontend worker; do i=$(kubectl get deploy $d -n shop -o jsonpath='{.spec.template.spec.containers[0].image}'); /root/verify-main.sh $i >/dev/null 2>&1 || echo $d; done > /root/ci-violations.txt",
+      "cat /root/ci-violations.txt",
+      "kubectl scale deploy/api -n shop --replicas=0"
+    ],
+    "explanation": "With keyless signing there is no key to trust; you trust an **identity** asserted by an OIDC issuer and recorded in a short-lived Fulcio certificate. For CI systems the identity encodes the workflow and the git ref, which lets a policy express \"built by our pipeline from the protected main branch\", something a shared signing key cannot.\n\nIdentity patterns must be precise: escape dots, anchor with `^` and `$`, and always pin the issuer, otherwise a feature branch, a fork or another tenant of the same CI service could produce an acceptable signature. The same identity rules go into admission policies (policy-controller `ClusterImagePolicy`, Kyverno `verifyImages` with `subject`/`issuer`) to enforce this before pods start.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/verifying/verify/#keyless-verification-using-openid-connect",
+      "https://docs.sigstore.dev/certificate_authority/oidc-in-fulcio/"
+    ]
+  },
+  {
+    "id": "lab-160",
+    "number": 160,
+    "title": "Supply Chain Capstone: Signed, Scanned, Pinned",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 40,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "sbom",
+      "admission",
+      "trivy",
+      "capstone"
+    ],
+    "summary": "Take an image from scan to signature to a digest-only namespace in one release.",
+    "scenario": "Prepare the first release of `registry.corp.example.com/payments/ledger:2.4.1` into namespace `release`.\n\n1. **Scan**: it must have no HIGH or CRITICAL vulnerabilities. Save `trivy image --severity HIGH,CRITICAL --exit-code 1` output to `/root/release/scan.txt` (it must exit 0).\n2. **Sign**: create a key pair with prefix `release` in `/root/release` (password `rel-2026`), sign the image **by digest** and attach an **SPDX JSON** SBOM (`/root/release/ledger.spdx.json`) as an `spdxjson` attestation with the same key.\n3. **Enforce**: create a `ValidatingAdmissionPolicy` `release-digests` with binding `release-digests` (`Deny`) that only admits digest-pinned images (containers and init containers) in namespace `release`.\n4. **Deploy**: Deployment `ledger` in `release`, image pinned by digest, pulling with a `corp-pull` secret from `/root/release/robot.txt` attached to the namespace's `default` ServiceAccount. It must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: release\n"
+      ],
+      "files": [
+        {
+          "path": "/root/release/robot.txt",
+          "content": "server: registry.corp.example.com\nusername: robot-k8s-pull\npassword: Zq8u4Kp2vW7tR1xe\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The image was scanned clean",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/release/scan.txt",
+            "pattern": "Total: 0 \\(HIGH: 0, CRITICAL: 0\\)"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The image is signed and carries a verified SBOM",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cosign verify --key /root/release/release.pub registry.corp.example.com/payments/ledger:2.4.1 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "cosign sign .*@sha256:"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/release/ledger.spdx.json",
+            "query": "spdxVersion",
+            "equals": "SPDX-2.3"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cosign verify-attestation --key /root/release/release.pub --type spdxjson registry.corp.example.com/payments/ledger:2.4.1 2>/dev/null | jq -r .payload | base64 -d | jq -r .predicate.spdxVersion",
+            "matches": "^SPDX-2\\.3$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "COSIGN_PASSWORD=rel-2026 cosign public-key --key /root/release/release.key >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Only digests are admitted in release",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "release-digests",
+            "query": "spec.validationActions",
+            "equals": [
+              "Deny"
+            ]
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run tag-test -n release --image=registry.corp.example.com/payments/ledger:2.4.1",
+            "contains": "images must be pinned by digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run init-test -n release --image=registry.corp.example.com/payments/ledger@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13 --overrides='{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox:1.36\"}]}}'",
+            "contains": "images must be pinned by digest"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod tag-test -n default --ignore-not-found >/dev/null; kubectl run tag-test -n default --image=nginx:1.27",
+            "contains": "pod/tag-test created"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "ledger runs pinned with namespace credentials",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "release",
+            "matches": "@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "default",
+            "query": "imagePullSecrets[*].name",
+            "namespace": "release",
+            "includes": "corp-pull"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "status.readyReplicas",
+            "namespace": "release",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy image -q --severity HIGH,CRITICAL --exit-code 1 <image> > /root/release/scan.txt; echo $?`.",
+        "cost": 5
+      },
+      {
+        "text": "`cosign generate-key-pair --output-key-prefix release`, then `cosign sign --key release.key -y repo@sha256:...` and `cosign attest --key release.key --type spdxjson --predicate ledger.spdx.json -y repo@sha256:...`.",
+        "cost": 15
+      },
+      {
+        "text": "The digest policy from the earlier lab works with a different name and namespace selector.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl create secret docker-registry corp-pull -n release ...` and `kubectl patch sa default -n release -p '{\"imagePullSecrets\":[{\"name\":\"corp-pull\"}]}'`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cd /root/release",
+      "trivy image -q --severity HIGH,CRITICAL --exit-code 1 registry.corp.example.com/payments/ledger:2.4.1 > /root/release/scan.txt; echo exit=$?",
+      "export COSIGN_PASSWORD=rel-2026",
+      "cosign generate-key-pair --output-key-prefix release",
+      "cosign sign --key release.key -y registry.corp.example.com/payments/ledger@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13",
+      "trivy image -q --format spdx-json -o /root/release/ledger.spdx.json registry.corp.example.com/payments/ledger:2.4.1",
+      "cosign attest --key release.key --type spdxjson --predicate ledger.spdx.json -y registry.corp.example.com/payments/ledger@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13",
+      "cat <<'EOF' > /root/release/policy.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: release-digests\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: images\n    expression: \"object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])\"\n  validations:\n  - expression: \"variables.images.all(i, i.contains('@sha256:'))\"\n    message: \"images must be pinned by digest\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: release-digests\nspec:\n  policyName: release-digests\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        kubernetes.io/metadata.name: release\nEOF",
+      "kubectl apply -f /root/release/policy.yaml",
+      "kubectl create secret docker-registry corp-pull -n release --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=Zq8u4Kp2vW7tR1xe",
+      "kubectl patch sa default -n release -p '{\"imagePullSecrets\":[{\"name\":\"corp-pull\"}]}'",
+      "cat <<'EOF' > /root/release/ledger.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: release\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger@sha256:3f9a1c7e5b2d8f4a6c0e9b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f13\nEOF",
+      "kubectl apply -f /root/release/ledger.yaml",
+      "kubectl get deploy ledger -n release"
+    ],
+    "explanation": "A release pipeline turns individual supply-chain controls into a chain where each link protects the next:\n\n- **Scan** gates what may be released at all.\n- **Sign** and **attest** bind the release decision and the SBOM to the exact digest, so consumers can check both later without trusting the registry.\n- **Enforce** at admission makes sure only immutable references reach the namespace, which is what makes the signatures meaningful at run time.\n- **Credentials** scoped to the namespace limit what a compromised workload or user can pull.\n\nIn production you would add an admission check that verifies the signature and the SBOM attestation as well (policy-controller or Kyverno), and sign keyless from CI instead of with a key on a workstation.",
+    "references": [
+      "https://slsa.dev/spec/v1.0/",
+      "https://docs.sigstore.dev/cosign/verifying/attestation/",
+      "https://kubernetes.io/docs/concepts/security/supply-chain-security/"
+    ]
+  }
+]

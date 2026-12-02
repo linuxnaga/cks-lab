@@ -1,0 +1,2485 @@
+[
+  {
+    "id": "lab-121",
+    "number": 121,
+    "title": "Block Privileged Containers with a ValidatingAdmissionPolicy",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "admission",
+      "validatingadmissionpolicy",
+      "cel",
+      "multi-tenancy"
+    ],
+    "summary": "Write an in-process CEL admission policy that rejects privileged containers in tenant namespaces, without running any webhook.",
+    "scenario": "The tenant namespaces `team-a` and `team-b` carry the label `tenant=true`. Platform namespaces such as `ops` do not. Tenants must never run privileged containers, including init containers.\n\n1. Create a `ValidatingAdmissionPolicy` named `deny-privileged` that checks Pod creates and updates and fails when any container or init container sets `securityContext.privileged: true`. The rejection message must be `privileged containers are not allowed`.\n2. Bind it with a `ValidatingAdmissionPolicyBinding` named `deny-privileged-tenants` that **denies** requests in namespaces labelled `tenant=true` only.\n\nTest pods: `/root/priv-test.yaml` and `/root/init-test.yaml` (no namespace set, use `-n`).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n  labels:\n    tenant: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-b\n  labels:\n    tenant: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ops\n"
+      ],
+      "files": [
+        {
+          "path": "/root/priv-test.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv-test\nspec:\n  containers:\n  - name: shell\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    securityContext:\n      privileged: true\n"
+        },
+        {
+          "path": "/root/init-test.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: init-test\nspec:\n  initContainers:\n  - name: setup\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"sysctl -w net.core.somaxconn=4096\"]\n    securityContext:\n      privileged: true\n  containers:\n  - name: app\n    image: nginx:1.27\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy and binding exist",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "deny-privileged"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-privileged-tenants",
+            "query": "spec.policyName",
+            "equals": "deny-privileged"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-privileged-tenants",
+            "query": "spec.validationActions",
+            "includes": "Deny"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-privileged-tenants",
+            "query": "spec.matchResources.namespaceSelector.matchLabels.tenant",
+            "equals": "true"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Privileged containers are rejected in tenant namespaces",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n team-a -f /root/priv-test.yaml",
+            "contains": "privileged containers are not allowed"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n team-b -f /root/init-test.yaml",
+            "contains": "privileged containers are not allowed"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other pods and other namespaces are unaffected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod priv-test -n ops --ignore-not-found >/dev/null; kubectl apply -n ops -f /root/priv-test.yaml",
+            "contains": "pod/priv-test created"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod web-check -n team-a --ignore-not-found >/dev/null; kubectl run web-check -n team-a --image=nginx:1.27",
+            "contains": "pod/web-check created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A policy has `matchConstraints.resourceRules` (which requests) and `validations` (CEL expressions that must be true). A binding decides where it applies and what happens on failure.",
+        "cost": 5
+      },
+      {
+        "text": "Field access on a missing field is an error in CEL. Guard optional fields with `has()`: `!has(c.securityContext) || ...`.",
+        "cost": 10
+      },
+      {
+        "text": "`initContainers` may be absent entirely: `(!has(object.spec.initContainers) || object.spec.initContainers.all(c, ...))`.",
+        "cost": 10
+      },
+      {
+        "text": "The binding's `matchResources.namespaceSelector.matchLabels` limits it to `tenant: \"true\"`, and `validationActions: [\"Deny\"]` rejects.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/deny-privileged.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: deny-privileged\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: >-\n      object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)\n      && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false))\n    message: \"privileged containers are not allowed\"\nEOF",
+      "kubectl apply -f /root/deny-privileged.yaml",
+      "cat <<'EOF' > /root/deny-privileged-binding.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: deny-privileged-tenants\nspec:\n  policyName: deny-privileged\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        tenant: \"true\"\nEOF",
+      "kubectl apply -f /root/deny-privileged-binding.yaml",
+      "kubectl apply -n team-a -f /root/priv-test.yaml",
+      "kubectl apply -n team-b -f /root/init-test.yaml",
+      "kubectl apply -n ops -f /root/priv-test.yaml"
+    ],
+    "explanation": "`ValidatingAdmissionPolicy` (GA since v1.30) moves simple admission rules into the API server itself: no webhook deployment, no TLS certificates, no network hop and no availability risk. The rule is a CEL expression evaluated against `object` (the incoming resource), `oldObject`, `request`, `namespaceObject` and optional `params`.\n\nThe policy says *what* to check, the binding says *where* and *how*: `matchResources` narrows by namespace or object labels, and `validationActions` chooses `Deny`, `Warn` (a client-side warning) and/or `Audit` (an audit-log annotation). A policy without a binding does nothing, which makes staged roll-outs easy.\n\nCEL is strict about missing fields: `c.securityContext.privileged` fails with `no such key` when a container has no `securityContext`, and with `failurePolicy: Fail` that error rejects the request. Always guard optional fields with `has()`, and remember that `initContainers` and `ephemeralContainers` can carry the same privileges as regular containers.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/",
+      "https://kubernetes.io/docs/reference/using-api/cel/"
+    ]
+  },
+  {
+    "id": "lab-122",
+    "number": 122,
+    "title": "Fix a Policy That Rejects Compliant Pods",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "admission",
+      "validatingadmissionpolicy",
+      "cel",
+      "troubleshooting"
+    ],
+    "summary": "A CEL admission policy fails with 'no such key' for pods that set runAsNonRoot at pod level. Make it evaluate correctly.",
+    "scenario": "The policy `require-non-root` is bound with `Deny` to namespaces labelled `policy=strict` (`payments` is one). Since it was rolled out, the payments team cannot deploy `/root/api.yaml`, even though that pod sets `runAsNonRoot: true` in its pod-level `securityContext`.\n\nFix the **policy** (keep its name and the binding) so that:\n\n1. A container passes when its own `securityContext.runAsNonRoot` is `true`, or when it does not set the field and the pod-level `securityContext.runAsNonRoot` is `true`.\n2. Every other pod is rejected with the message `runAsNonRoot must be true`, including a container that overrides the pod setting with `false` (`/root/override.yaml`).\n3. The policy never fails with an evaluation error for pods that simply omit a `securityContext` (`/root/root-shell.yaml` must be rejected with the message, not an error).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n  labels:\n    policy: \"strict\"\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: require-non-root\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: \"object.spec.containers.all(c, c.securityContext.runAsNonRoot == true)\"\n    message: \"runAsNonRoot must be true\"\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: require-non-root-strict\nspec:\n  policyName: require-non-root\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        policy: strict\n"
+      ],
+      "files": [
+        {
+          "path": "/root/api.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\nspec:\n  securityContext:\n    runAsNonRoot: true\n  containers:\n  - name: api\n    image: nginxinc/nginx-unprivileged:1.27\n"
+        },
+        {
+          "path": "/root/root-shell.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: root-shell\nspec:\n  containers:\n  - name: shell\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        },
+        {
+          "path": "/root/override.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: override\nspec:\n  securityContext:\n    runAsNonRoot: true\n  containers:\n  - name: app\n    image: nginxinc/nginx-unprivileged:1.27\n    securityContext:\n      runAsNonRoot: false\n"
+        },
+        {
+          "path": "/root/require-non-root.yaml",
+          "content": "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: require-non-root\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: \"object.spec.containers.all(c, c.securityContext.runAsNonRoot == true)\"\n    message: \"runAsNonRoot must be true\"\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Pods that inherit runAsNonRoot from the pod are admitted",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod api -n payments --ignore-not-found >/dev/null; kubectl apply -n payments -f /root/api.yaml",
+            "contains": "pod/api created"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Non-compliant pods are rejected with the policy message",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n payments -f /root/root-shell.yaml",
+            "contains": "denied request: runAsNonRoot must be true"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n payments -f /root/root-shell.yaml",
+            "notContains": "resulted in error"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n payments -f /root/override.yaml",
+            "contains": "denied request: runAsNonRoot must be true"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The policy and its binding keep their names",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "require-non-root"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "require-non-root-strict",
+            "query": "spec.policyName",
+            "equals": "require-non-root"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "require-non-root-strict",
+            "query": "spec.validationActions",
+            "includes": "Deny"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl apply -n payments -f /root/api.yaml` shows the error: `no such key: securityContext`.",
+        "cost": 5
+      },
+      {
+        "text": "In CEL, `has(x.field)` tests presence without failing. A ternary `cond ? a : b` lets a container value override the pod value.",
+        "cost": 10
+      },
+      {
+        "text": "Policy `variables` keep long expressions readable: `variables.podNonRoot` can hold the pod-level check.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl apply -n payments -f /root/api.yaml",
+      "cat <<'EOF' > /root/require-non-root.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: require-non-root\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: podNonRoot\n    expression: \"has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true\"\n  validations:\n  - expression: >-\n      object.spec.containers.all(c,\n        has(c.securityContext) && has(c.securityContext.runAsNonRoot)\n          ? c.securityContext.runAsNonRoot == true\n          : variables.podNonRoot)\n    message: \"runAsNonRoot must be true\"\nEOF",
+      "kubectl apply -f /root/require-non-root.yaml",
+      "kubectl apply -n payments -f /root/api.yaml",
+      "kubectl apply -n payments -f /root/root-shell.yaml",
+      "kubectl apply -n payments -f /root/override.yaml"
+    ],
+    "explanation": "CEL evaluates against the object exactly as stored, without defaults for absent fields. Selecting `c.securityContext.runAsNonRoot` on a container that has no `securityContext` is a runtime error, and with `failurePolicy: Fail` the API server rejects the request with `expression '...' resulted in error: no such key: securityContext`. That looks like a policy decision to users but is really a bug.\n\nKubernetes resolves `runAsNonRoot` like this: a container-level value wins, otherwise the pod-level value applies. A correct policy mirrors that with `has()` checks and a ternary. `variables` (evaluated once per request) avoid repeating the pod-level part.\n\nTest policies against the edge cases before binding them with `Deny`: absent blocks, empty lists, init containers and values that are set but `false`. A `Warn` binding is a safe way to watch a new expression on real traffic first.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#variable-composition",
+      "https://kubernetes.io/docs/reference/using-api/cel/#language-overview"
+    ]
+  },
+  {
+    "id": "lab-123",
+    "number": 123,
+    "title": "Roll Out a Policy in Warn Mode First",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "admission",
+      "validatingadmissionpolicy",
+      "cel",
+      "rollout"
+    ],
+    "summary": "Introduce a label requirement without breaking existing workloads: watch it in Warn and Audit mode, fix the violators, then enforce.",
+    "scenario": "Every Deployment in production namespaces (label `env=prod`) must carry a `team` label so that incidents reach the right people. Turning on enforcement directly would block updates to existing Deployments that lack the label.\n\n1. Create a `ValidatingAdmissionPolicy` named `require-team-label` for Deployment creates and updates. The message must be produced by a `messageExpression` and read `Deployment <name> has no team label`.\n2. Bind it as `require-team-label-prod` to namespaces with `env=prod`, first with `validationActions: [Warn, Audit]`, and use a server-side dry run of a label change to find which existing Deployments violate it.\n3. Give every violating Deployment in `shop` the label `team=checkout`.\n4. Switch the binding to `Deny` only. New Deployments without the label (`/root/probe.yaml`) must be rejected.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n  labels:\n    env: \"prod\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sandbox\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: legacy-api\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: legacy-api\n  template:\n    metadata:\n      labels:\n        app: legacy-api\n    spec:\n      containers:\n      - name: legacy-api\n        image: nginx:1.27\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cart\n  namespace: shop\n  labels:\n    team: checkout\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cart\n  template:\n    metadata:\n      labels:\n        app: cart\n    spec:\n      containers:\n      - name: cart\n        image: nginx:1.27\n"
+      ],
+      "files": [
+        {
+          "path": "/root/probe.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: probe\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: probe\n  template:\n    metadata:\n      labels:\n        app: probe\n    spec:\n      containers:\n      - name: probe\n        image: nginx:1.27\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy builds its message with messageExpression",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "require-team-label",
+            "query": "spec.validations[0].messageExpression",
+            "exists": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "require-team-label",
+            "query": "spec.matchConstraints.resourceRules[0].resources",
+            "includes": "deployments"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Existing Deployments are labelled",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "legacy-api",
+            "query": "metadata.labels.team",
+            "namespace": "shop",
+            "equals": "checkout"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cart",
+            "query": "metadata.labels.team",
+            "namespace": "shop",
+            "equals": "checkout"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The binding now denies",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "require-team-label-prod",
+            "query": "spec.validationActions",
+            "equals": [
+              "Deny"
+            ]
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "require-team-label-prod",
+            "query": "spec.matchResources.namespaceSelector.matchLabels.env",
+            "equals": "prod"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -f /root/probe.yaml",
+            "contains": "denied request: Deployment probe has no team label"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete deploy probe -n sandbox --ignore-not-found >/dev/null; sed 's/namespace: shop/namespace: sandbox/' /root/probe.yaml | kubectl apply -f -",
+            "contains": "deployment.apps/probe created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`messageExpression` is CEL that returns a string, for example `'Deployment ' + object.metadata.name + ' has no team label'`.",
+        "cost": 5
+      },
+      {
+        "text": "With `[Warn, Audit]`, `kubectl label deploy legacy-api -n shop owner=me --dry-run=server` prints the policy warning without changing anything.",
+        "cost": 10
+      },
+      {
+        "text": "`Deny` and `Warn` cannot be combined in one binding. The final binding is `validationActions: [\"Deny\"]`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/require-team-label.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: require-team-label\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"apps\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"deployments\"]\n  validations:\n  - expression: \"has(object.metadata.labels) && 'team' in object.metadata.labels\"\n    messageExpression: \"'Deployment ' + object.metadata.name + ' has no team label'\"\nEOF",
+      "kubectl apply -f /root/require-team-label.yaml",
+      "cat <<'EOF' > /root/require-team-label-binding.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: require-team-label-prod\nspec:\n  policyName: require-team-label\n  validationActions: [\"Warn\", \"Audit\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        env: prod\nEOF",
+      "kubectl apply -f /root/require-team-label-binding.yaml",
+      "kubectl annotate deploy legacy-api cart -n shop reviewed=true --dry-run=server",
+      "kubectl label deploy legacy-api -n shop team=checkout",
+      "cat <<'EOF' > /root/require-team-label-binding.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: require-team-label-prod\nspec:\n  policyName: require-team-label\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        env: prod\nEOF",
+      "kubectl apply -f /root/require-team-label-binding.yaml",
+      "kubectl apply -f /root/probe.yaml"
+    ],
+    "explanation": "Admission policies apply to updates as well as creates. Enforcing a new rule straight away therefore blocks the next rollout, scale or label change of every existing object that violates it, often in the middle of an incident. The safe sequence is: bind with `Warn` (clients see a warning) and `Audit` (the audit log records `validation.policy.admission.k8s.io/validation_failure`), find and fix the violators, then switch to `Deny`.\n\nA server-side dry run (`--dry-run=server`) runs the full admission chain, including policies, without persisting anything: ideal for testing a policy against existing objects.\n\n`messageExpression` makes rejections actionable by naming the object or the offending value. If it fails or returns an empty string, the static `message` (or a generic text) is used.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#validation-actions",
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#message-expression"
+    ]
+  },
+  {
+    "id": "lab-124",
+    "number": 124,
+    "title": "Cap a Tenant with a Quota and Default Limits",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "multi-tenancy",
+      "resourcequota",
+      "limitrange"
+    ],
+    "summary": "Stop one tenant from starving the cluster: a ResourceQuota for the namespace and a LimitRange that gives every container sane defaults.",
+    "scenario": "Tenant namespace `tenant-blue` has no limits: one runaway Deployment could take every CPU on the node.\n\n1. Create a `ResourceQuota` named `compute` in `tenant-blue`: at most `10` pods, `2` CPUs and `4Gi` memory of requests, `4` CPUs and `8Gi` memory of limits.\n2. Create a `LimitRange` named `defaults`: containers without values get a request of `100m` CPU and `128Mi` memory and a limit of `500m` CPU and `512Mi` memory. No container may have a limit above `1` CPU or `1Gi` memory.\n3. Restart the Deployment `web` so its pods pick up the defaults.\n\n`/root/big.yaml` must be rejected.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenant-blue\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: tenant-blue\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27\n"
+      ],
+      "files": [
+        {
+          "path": "/root/big.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: big\n  namespace: tenant-blue\nspec:\n  containers:\n  - name: big\n    image: nginx:1.27\n    resources:\n      limits:\n        cpu: \"2\"\n        memory: 512Mi\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The quota caps the namespace",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "compute",
+            "query": "spec.hard.pods",
+            "namespace": "tenant-blue",
+            "equals": "10"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "compute",
+            "query": "spec.hard['requests.cpu']",
+            "namespace": "tenant-blue",
+            "equals": "2"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "compute",
+            "query": "spec.hard['requests.memory']",
+            "namespace": "tenant-blue",
+            "equals": "4Gi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "compute",
+            "query": "spec.hard['limits.cpu']",
+            "namespace": "tenant-blue",
+            "equals": "4"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "compute",
+            "query": "spec.hard['limits.memory']",
+            "namespace": "tenant-blue",
+            "equals": "8Gi"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Containers get defaults and a maximum",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "defaults",
+            "query": "spec.limits[0].defaultRequest.cpu",
+            "namespace": "tenant-blue",
+            "equals": "100m"
+          },
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "defaults",
+            "query": "spec.limits[0].default.memory",
+            "namespace": "tenant-blue",
+            "equals": "512Mi"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -f /root/big.yaml",
+            "contains": "maximum cpu usage per Container is 1, but limit is 2"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The web pods run with the defaults",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n tenant-blue -l app=web -o jsonpath='{.items[*].spec.containers[0].resources.limits.memory}'",
+            "equals": "512Mi 512Mi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "status.readyReplicas",
+            "namespace": "tenant-blue",
+            "equals": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Quota keys for compute are `requests.cpu`, `requests.memory`, `limits.cpu` and `limits.memory`, plus object counts such as `pods`.",
+        "cost": 5
+      },
+      {
+        "text": "A LimitRange item of `type: Container` has `default` (limits), `defaultRequest`, `max` and `min`.",
+        "cost": 10
+      },
+      {
+        "text": "Defaults only apply when a pod is created: `kubectl rollout restart deploy web -n tenant-blue`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/quota.yaml\napiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: compute\n  namespace: tenant-blue\nspec:\n  hard:\n    pods: \"10\"\n    requests.cpu: \"2\"\n    requests.memory: 4Gi\n    limits.cpu: \"4\"\n    limits.memory: 8Gi\nEOF",
+      "kubectl apply -f /root/quota.yaml",
+      "cat <<'EOF' > /root/limits.yaml\napiVersion: v1\nkind: LimitRange\nmetadata:\n  name: defaults\n  namespace: tenant-blue\nspec:\n  limits:\n  - type: Container\n    default:\n      cpu: 500m\n      memory: 512Mi\n    defaultRequest:\n      cpu: 100m\n      memory: 128Mi\n    max:\n      cpu: \"1\"\n      memory: 1Gi\nEOF",
+      "kubectl apply -f /root/limits.yaml",
+      "kubectl rollout restart deploy web -n tenant-blue",
+      "kubectl apply -f /root/big.yaml",
+      "kubectl get quota -n tenant-blue"
+    ],
+    "explanation": "In a shared cluster, resource exhaustion is a security problem: a compromised or buggy tenant that consumes all CPU, memory or pod slots denies service to everyone else. A `ResourceQuota` caps the namespace total, and once it limits CPU or memory, every new pod **must** declare those values or it is rejected (`failed quota: must specify ...`).\n\nA `LimitRange` fills that gap at admission time: it injects default requests and limits into containers that have none and rejects containers above `max` or below `min`. Both only act on new pods, so restart existing workloads after introducing them.\n\nTogether with Pod Security Admission, NetworkPolicies and RBAC scoped to the namespace, quotas and limit ranges are the baseline for soft multi-tenancy.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/policy/resource-quotas/",
+      "https://kubernetes.io/docs/concepts/policy/limit-range/",
+      "https://kubernetes.io/docs/concepts/security/multi-tenancy/"
+    ]
+  },
+  {
+    "id": "lab-125",
+    "number": 125,
+    "title": "Default-Deny Inside the Mesh",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "istio",
+      "service-mesh",
+      "authorizationpolicy",
+      "zero-trust"
+    ],
+    "summary": "Use Istio AuthorizationPolicies to deny every request in a namespace by default, then allow only read requests from inside it.",
+    "scenario": "Namespace `orders` is part of the Istio mesh (sidecars are injected). Any meshed workload in the cluster can currently call the `api` service with any HTTP method.\n\n1. Create an `AuthorizationPolicy` named `allow-nothing` in `orders` that denies all requests to every workload in the namespace by default.\n2. Create an `AuthorizationPolicy` named `api-from-orders` that allows only `GET` requests on port `80` to pods labelled `app=api`, and only from workloads in the `orders` namespace.\n\nClients: `orders/shell` (allowed to read) and `tools/probe` (meshed, must be refused).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: orders\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tools\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: orders\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: orders\nspec:\n  clusterIP: 10.96.125.10\n  selector:\n    app: api\n  ports:\n  - port: 80\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: shell\n  namespace: orders\n  labels:\n    app: shell\nspec:\n  containers:\n  - name: shell\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: probe\n  namespace: tools\n  labels:\n    app: probe\nspec:\n  containers:\n  - name: probe\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A namespace-wide allow-nothing policy exists",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "AuthorizationPolicy",
+            "name": "allow-nothing",
+            "namespace": "orders"
+          },
+          {
+            "type": "resourceField",
+            "kind": "AuthorizationPolicy",
+            "name": "allow-nothing",
+            "query": "spec.rules",
+            "namespace": "orders",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "AuthorizationPolicy",
+            "name": "allow-nothing",
+            "query": "spec.selector",
+            "namespace": "orders",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "GET from the orders namespace is allowed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n orders shell -- curl -s -o /dev/null -w '%{http_code}' http://api.orders",
+            "equals": "200"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Everything else gets 403",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n orders shell -- curl -s -o /dev/null -w '%{http_code}' -X POST http://api.orders",
+            "equals": "403"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n tools probe -- curl -s -o /dev/null -w '%{http_code}' http://api.orders",
+            "equals": "403"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "An `AuthorizationPolicy` with `spec: {}` (action `ALLOW`, no rules) matches nothing, so every request to the selected workloads is denied.",
+        "cost": 10
+      },
+      {
+        "text": "ALLOW policies add up: a request passes when any ALLOW policy for the workload matches it.",
+        "cost": 5
+      },
+      {
+        "text": "`source.namespaces` relies on the mTLS identity of the caller, which every meshed pod has.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/allow-nothing.yaml\napiVersion: security.istio.io/v1\nkind: AuthorizationPolicy\nmetadata:\n  name: allow-nothing\n  namespace: orders\nspec: {}\nEOF",
+      "kubectl apply -f /root/allow-nothing.yaml",
+      "kubectl exec -n orders shell -- curl -s -o /dev/null -w '%{http_code}' http://api.orders",
+      "cat <<'EOF' > /root/api-from-orders.yaml\napiVersion: security.istio.io/v1\nkind: AuthorizationPolicy\nmetadata:\n  name: api-from-orders\n  namespace: orders\nspec:\n  selector:\n    matchLabels:\n      app: api\n  action: ALLOW\n  rules:\n  - from:\n    - source:\n        namespaces: [\"orders\"]\n    to:\n    - operation:\n        methods: [\"GET\"]\n        ports: [\"80\"]\nEOF",
+      "kubectl apply -f /root/api-from-orders.yaml",
+      "kubectl exec -n orders shell -- curl -s -o /dev/null -w '%{http_code}' http://api.orders",
+      "kubectl exec -n tools probe -- curl -s -o /dev/null -w '%{http_code}' http://api.orders"
+    ],
+    "explanation": "Istio sidecars enforce `AuthorizationPolicy` on every inbound request, using the caller's mTLS identity (its namespace and ServiceAccount) and HTTP attributes such as method, path and port. Evaluation order is: `CUSTOM`, then `DENY` (any match rejects), then `ALLOW`. If a workload has at least one `ALLOW` policy, requests that match none of them are refused with `403 RBAC: access denied`.\n\nThe empty policy `spec: {}` in a namespace is the mesh equivalent of a default-deny NetworkPolicy: it selects every workload and allows nothing. Each service then gets explicit, minimal allow rules. Unlike NetworkPolicies, these rules can distinguish HTTP methods and paths and are based on cryptographic identity rather than IP addresses.\n\nPut a policy in the root namespace (`istio-system`) to make it mesh-wide.",
+    "references": [
+      "https://istio.io/latest/docs/reference/config/security/authorization-policy/",
+      "https://istio.io/latest/docs/ops/best-practices/security/#use-default-deny-patterns"
+    ]
+  },
+  {
+    "id": "lab-126",
+    "number": 126,
+    "title": "Authorize Calls by Service Account Identity",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "istio",
+      "service-mesh",
+      "authorizationpolicy",
+      "serviceaccount",
+      "least-privilege"
+    ],
+    "summary": "Grant API access in the mesh per ServiceAccount, HTTP method and path instead of per IP address.",
+    "scenario": "The `ledger` service in namespace `bank` must only be reachable as follows:\n\n- Pods running as ServiceAccount `teller` may send `GET` and `POST` requests to paths under `/api/`.\n- Pods running as ServiceAccount `reporting` may send `GET` requests to paths under `/reports/`.\n- Nothing else may reach `ledger`, including other pods in `bank`.\n\nCreate a single `AuthorizationPolicy` named `ledger-access` for the pods labelled `app=ledger`. Clients: `teller-ui` (SA `teller`), `report-job` (SA `reporting`) and `intruder` (SA `default`).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: bank\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: teller\n  namespace: bank\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: reporting\n  namespace: bank\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ledger\n  namespace: bank\n  labels:\n    app: ledger\nspec:\n  containers:\n  - name: ledger\n    image: nginx:1.27\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: ledger\n  namespace: bank\nspec:\n  clusterIP: 10.96.126.10\n  selector:\n    app: ledger\n  ports:\n  - port: 80\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: teller-ui\n  namespace: bank\n  labels:\n    app: teller-ui\nspec:\n  serviceAccountName: teller\n  containers:\n  - name: teller-ui\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: report-job\n  namespace: bank\n  labels:\n    app: report-job\nspec:\n  serviceAccountName: reporting\n  containers:\n  - name: report-job\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: intruder\n  namespace: bank\n  labels:\n    app: intruder\nspec:\n  containers:\n  - name: intruder\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The teller can read and write the API",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank teller-ui -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank teller-ui -- curl -s -o /dev/null -w '%{http_code}' -X POST http://ledger/api/transfers",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank teller-ui -- curl -s -o /dev/null -w '%{http_code}' -X DELETE http://ledger/api/accounts/42",
+            "equals": "403"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank teller-ui -- curl -s -o /dev/null -w '%{http_code}' http://ledger/reports/daily",
+            "equals": "403"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Reporting can only read reports",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank report-job -- curl -s -o /dev/null -w '%{http_code}' http://ledger/reports/daily",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank report-job -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts",
+            "equals": "403"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other workloads are refused",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n bank intruder -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts",
+            "equals": "403"
+          },
+          {
+            "type": "resourceField",
+            "kind": "AuthorizationPolicy",
+            "name": "ledger-access",
+            "query": "spec.selector.matchLabels.app",
+            "namespace": "bank",
+            "equals": "ledger"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A sidecar's identity is `cluster.local/ns/<namespace>/sa/<serviceaccount>`; use it in `source.principals` (without `spiffe://`).",
+        "cost": 10
+      },
+      {
+        "text": "Each entry under `rules` is OR-ed. Inside a rule, `from` and `to` must both match.",
+        "cost": 5
+      },
+      {
+        "text": "`paths: [\"/api/*\"]` is a prefix match. Methods are upper case.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/ledger-access.yaml\napiVersion: security.istio.io/v1\nkind: AuthorizationPolicy\nmetadata:\n  name: ledger-access\n  namespace: bank\nspec:\n  selector:\n    matchLabels:\n      app: ledger\n  action: ALLOW\n  rules:\n  - from:\n    - source:\n        principals: [\"cluster.local/ns/bank/sa/teller\"]\n    to:\n    - operation:\n        methods: [\"GET\", \"POST\"]\n        paths: [\"/api/*\"]\n  - from:\n    - source:\n        principals: [\"cluster.local/ns/bank/sa/reporting\"]\n    to:\n    - operation:\n        methods: [\"GET\"]\n        paths: [\"/reports/*\"]\nEOF",
+      "kubectl apply -f /root/ledger-access.yaml",
+      "kubectl exec -n bank teller-ui -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts",
+      "kubectl exec -n bank report-job -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts",
+      "kubectl exec -n bank intruder -- curl -s -o /dev/null -w '%{http_code}' http://ledger/api/accounts"
+    ],
+    "explanation": "With mutual TLS every sidecar presents a SPIFFE certificate for its ServiceAccount, so the destination knows *which workload* is calling, not just which IP. `source.principals` matches that identity (`cluster.local/ns/bank/sa/teller`), which survives pod restarts, rescheduling and IP reuse, and cannot be spoofed from outside the mesh.\n\nCombining identity with `to.operation` (methods, paths, ports) gives application-level least privilege: the reporting job can read reports but not touch accounts, even though both are served by the same pods on the same port. Because an `ALLOW` policy selects the workload, everything not matched is denied, including other pods in the same namespace.\n\nGive each workload its own ServiceAccount: policies keyed on `default` would grant access to every pod that forgot to set one.",
+    "references": [
+      "https://istio.io/latest/docs/reference/config/security/authorization-policy/",
+      "https://istio.io/latest/docs/concepts/security/#authorization"
+    ]
+  },
+  {
+    "id": "lab-127",
+    "number": 127,
+    "title": "Hide an Admin Path from Other Namespaces",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "istio",
+      "service-mesh",
+      "authorizationpolicy",
+      "deny"
+    ],
+    "summary": "Use a DENY AuthorizationPolicy to block the CMS admin interface for callers outside its namespace while the public pages stay open.",
+    "scenario": "The CMS in namespace `cms` serves public pages on `/` and an admin interface on `/admin`. Only workloads in `cms` itself may use the admin interface.\n\nCreate an `AuthorizationPolicy` named `deny-admin-outside` for pods labelled `app=cms` that **denies** requests to `/admin` and everything below it from any source outside the `cms` namespace, including clients without a sidecar. Do not add any ALLOW policy: other paths stay reachable for everyone.\n\nClients: `cms/editor` (meshed), `public/visitor` (meshed) and `legacy/crawler` (no sidecar).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: cms\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: public\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: legacy\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: cms\n  namespace: cms\n  labels:\n    app: cms\nspec:\n  containers:\n  - name: cms\n    image: nginx:1.27\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: cms\n  namespace: cms\nspec:\n  clusterIP: 10.96.127.10\n  selector:\n    app: cms\n  ports:\n  - port: 80\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: editor\n  namespace: cms\n  labels:\n    app: editor\nspec:\n  containers:\n  - name: editor\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: visitor\n  namespace: public\n  labels:\n    app: visitor\nspec:\n  containers:\n  - name: visitor\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: crawler\n  namespace: legacy\n  labels:\n    app: crawler\nspec:\n  containers:\n  - name: crawler\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The admin path is blocked from outside",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n public visitor -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/admin",
+            "equals": "403"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n public visitor -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/admin/users",
+            "equals": "403"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n legacy crawler -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/admin",
+            "equals": "403"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Public pages stay open and editors keep admin access",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n public visitor -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n legacy crawler -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/articles/1",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n cms editor -- curl -s -o /dev/null -w '%{http_code}' http://cms/admin/settings",
+            "equals": "200"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The policy is a DENY policy",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "AuthorizationPolicy",
+            "name": "deny-admin-outside",
+            "query": "spec.action",
+            "namespace": "cms",
+            "equals": "DENY"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get authorizationpolicy -n cms -o jsonpath='{.items[*].spec.action}'",
+            "equals": "DENY"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`action: DENY` policies are evaluated before ALLOW policies and win whenever a rule matches.",
+        "cost": 5
+      },
+      {
+        "text": "`notNamespaces: [\"cms\"]` matches every caller whose namespace is not `cms`, including plaintext callers with no identity at all.",
+        "cost": 10
+      },
+      {
+        "text": "`/admin/*` does not match `/admin` itself: list both paths.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/deny-admin-outside.yaml\napiVersion: security.istio.io/v1\nkind: AuthorizationPolicy\nmetadata:\n  name: deny-admin-outside\n  namespace: cms\nspec:\n  selector:\n    matchLabels:\n      app: cms\n  action: DENY\n  rules:\n  - from:\n    - source:\n        notNamespaces: [\"cms\"]\n    to:\n    - operation:\n        paths: [\"/admin\", \"/admin/*\"]\nEOF",
+      "kubectl apply -f /root/deny-admin-outside.yaml",
+      "kubectl exec -n public visitor -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/admin",
+      "kubectl exec -n public visitor -- curl -s -o /dev/null -w '%{http_code}' http://cms.cms/",
+      "kubectl exec -n cms editor -- curl -s -o /dev/null -w '%{http_code}' http://cms/admin/settings"
+    ],
+    "explanation": "DENY policies express \"never this\" rules without turning the workload into default-deny: a request is rejected when any DENY rule matches, and everything else continues to the ALLOW stage (which allows all when there are no ALLOW policies).\n\nWrite DENY rules with negative matches on identity (`notNamespaces`, `notPrincipals`) so they also catch callers that present no identity. A rule with `namespaces: [\"public\"]` would miss plaintext clients from outside the mesh, because they have no namespace attribute to match. With `notNamespaces: [\"cms\"]`, an absent namespace is \"not cms\" and the request is denied.\n\nPath matching is exact, prefix (`/admin/*`) or suffix (`*.php`). Normalize paths in the mesh config (`pathNormalization`) so that `/admin/../admin` or `//admin` cannot bypass the rule.",
+    "references": [
+      "https://istio.io/latest/docs/reference/config/security/authorization-policy/#Source",
+      "https://istio.io/latest/docs/ops/best-practices/security/#safer-authorization-policy-patterns"
+    ]
+  },
+  {
+    "id": "lab-128",
+    "number": 128,
+    "title": "Onboard a Tenant with Guardrails",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 30,
+    "tags": [
+      "multi-tenancy",
+      "pss",
+      "networkpolicy",
+      "resourcequota",
+      "rbac"
+    ],
+    "summary": "Create a tenant namespace with the full set of soft multi-tenancy controls: Pod Security, network isolation, quotas, defaults and scoped RBAC.",
+    "scenario": "Onboard the new tenant **green**:\n\n1. Create namespace `tenant-green` with the label `tenant=green` and Pod Security `restricted` in **enforce** mode (version `latest`).\n2. Isolate it with a NetworkPolicy `default-deny` that blocks all ingress and egress for every pod, except DNS (UDP and TCP 53) to the `kube-dns` pods in `kube-system`.\n3. Add a ResourceQuota `tenant-quota` (`20` pods, requests `4` CPU / `8Gi`, limits `8` CPU / `16Gi`) and a LimitRange `tenant-defaults` (default limits `500m` / `256Mi`, default requests `100m` / `128Mi`).\n4. Bind the group `tenant-green-devs` to the existing ClusterRole `edit` in `tenant-green` only (RoleBinding `tenant-green-devs`).\n5. Deploy the tenant's first app from `/root/hello.yaml`; it must become ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: edit\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"services\", \"configmaps\", \"secrets\", \"persistentvolumeclaims\"]\n  verbs: [\"create\", \"delete\", \"get\", \"list\", \"patch\", \"update\", \"watch\"]\n- apiGroups: [\"apps\"]\n  resources: [\"deployments\", \"statefulsets\", \"daemonsets\", \"replicasets\"]\n  verbs: [\"create\", \"delete\", \"get\", \"list\", \"patch\", \"update\", \"watch\"]\n"
+      ],
+      "files": [
+        {
+          "path": "/root/hello.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: hello\n  namespace: tenant-green\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: hello\n  template:\n    metadata:\n      labels:\n        app: hello\n    spec:\n      securityContext:\n        runAsNonRoot: true\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: hello\n        image: nginxinc/nginx-unprivileged:1.27\n        securityContext:\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The namespace enforces restricted",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "tenant-green",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "restricted"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "tenant-green",
+            "query": "metadata.labels.tenant",
+            "equals": "green"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Network traffic is denied by default except DNS",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny",
+            "query": "spec.policyTypes",
+            "namespace": "tenant-green",
+            "includes": "Egress"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny",
+            "query": "spec.policyTypes",
+            "namespace": "tenant-green",
+            "includes": "Ingress"
+          },
+          {
+            "type": "resourceField",
+            "kind": "NetworkPolicy",
+            "name": "default-deny",
+            "query": "spec.egress[0].ports[*].port",
+            "namespace": "tenant-green",
+            "includes": 53
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Quota and defaults are in place",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "tenant-quota",
+            "query": "spec.hard.pods",
+            "namespace": "tenant-green",
+            "equals": "20"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "tenant-quota",
+            "query": "spec.hard['limits.memory']",
+            "namespace": "tenant-green",
+            "equals": "16Gi"
+          },
+          {
+            "type": "resourceField",
+            "kind": "LimitRange",
+            "name": "tenant-defaults",
+            "query": "spec.limits[0].default.cpu",
+            "namespace": "tenant-green",
+            "equals": "500m"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Developers can manage only their namespace",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "alice",
+            "verb": "create",
+            "resource": "deployments",
+            "expect": true,
+            "groups": [
+              "tenant-green-devs"
+            ],
+            "namespace": "tenant-green"
+          },
+          {
+            "type": "rbacCan",
+            "as": "alice",
+            "verb": "create",
+            "resource": "deployments",
+            "expect": false,
+            "groups": [
+              "tenant-green-devs"
+            ],
+            "namespace": "default"
+          },
+          {
+            "type": "rbacCan",
+            "as": "alice",
+            "verb": "create",
+            "resource": "rolebindings",
+            "expect": false,
+            "groups": [
+              "tenant-green-devs"
+            ],
+            "namespace": "tenant-green"
+          }
+        ]
+      },
+      {
+        "id": "o5",
+        "text": "The first app runs within the guardrails",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "hello",
+            "query": "status.readyReplicas",
+            "namespace": "tenant-green",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n tenant-green -l app=hello -o jsonpath='{.items[0].spec.containers[0].resources.requests.cpu}'",
+            "equals": "100m"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl create ns tenant-green` then `kubectl label ns tenant-green tenant=green pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest`.",
+        "cost": 5
+      },
+      {
+        "text": "A NetworkPolicy with `podSelector: {}`, both policy types and only a DNS egress rule isolates the namespace.",
+        "cost": 10
+      },
+      {
+        "text": "Create the quota and LimitRange **before** the app, or its pods are rejected for missing resource values.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl create rolebinding tenant-green-devs -n tenant-green --clusterrole=edit --group=tenant-green-devs`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl create ns tenant-green",
+      "kubectl label ns tenant-green tenant=green pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest",
+      "cat <<'EOF' > /root/green-netpol.yaml\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: tenant-green\nspec:\n  podSelector: {}\n  policyTypes: [\"Ingress\", \"Egress\"]\n  egress:\n  - to:\n    - namespaceSelector:\n        matchLabels:\n          kubernetes.io/metadata.name: kube-system\n      podSelector:\n        matchLabels:\n          k8s-app: kube-dns\n    ports:\n    - protocol: UDP\n      port: 53\n    - protocol: TCP\n      port: 53\nEOF",
+      "kubectl apply -f /root/green-netpol.yaml",
+      "cat <<'EOF' > /root/green-quota.yaml\napiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: tenant-quota\n  namespace: tenant-green\nspec:\n  hard:\n    pods: \"20\"\n    requests.cpu: \"4\"\n    requests.memory: 8Gi\n    limits.cpu: \"8\"\n    limits.memory: 16Gi\n---\napiVersion: v1\nkind: LimitRange\nmetadata:\n  name: tenant-defaults\n  namespace: tenant-green\nspec:\n  limits:\n  - type: Container\n    default:\n      cpu: 500m\n      memory: 256Mi\n    defaultRequest:\n      cpu: 100m\n      memory: 128Mi\nEOF",
+      "kubectl apply -f /root/green-quota.yaml",
+      "cat <<'EOF' > /root/green-rb.yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: tenant-green-devs\n  namespace: tenant-green\nsubjects:\n- kind: Group\n  name: tenant-green-devs\n  apiGroup: rbac.authorization.k8s.io\nroleRef:\n  kind: ClusterRole\n  name: edit\n  apiGroup: rbac.authorization.k8s.io\nEOF",
+      "kubectl apply -f /root/green-rb.yaml",
+      "kubectl apply -f /root/hello.yaml",
+      "kubectl get deploy hello -n tenant-green"
+    ],
+    "explanation": "Soft multi-tenancy in Kubernetes is a namespace per tenant plus a set of controls that stop tenants from affecting each other:\n\n- **Pod Security `restricted`** keeps tenant pods from escaping to the node (no privileged, host namespaces, hostPath or root).\n- **Default-deny NetworkPolicies** stop lateral movement between tenants; allow DNS explicitly or nothing resolves.\n- **ResourceQuota and LimitRange** prevent noisy-neighbour and denial-of-service through resource exhaustion.\n- **RBAC with RoleBindings** (not ClusterRoleBindings) gives the tenant's group the aggregated `edit` role inside its namespace only. `edit` deliberately excludes RBAC objects, so tenants cannot grant themselves more.\n\nAutomate this as a template (for example with a controller or GitOps), so every tenant namespace is created with the same guardrails. For stronger isolation between hostile tenants, add sandboxed runtimes, dedicated nodes or separate clusters.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/multi-tenancy/",
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles"
+    ]
+  },
+  {
+    "id": "lab-129",
+    "number": 129,
+    "title": "Exempt System Namespaces from a Cluster-Wide Policy",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "admission",
+      "validatingadmissionpolicy",
+      "troubleshooting",
+      "daemonsets"
+    ],
+    "summary": "A cluster-wide hostPath ban broke the node exporter. Scope the policy binding so system namespaces are exempt while tenants stay protected.",
+    "scenario": "The policy `deny-host-path` bans hostPath volumes and is bound with `Deny` to the **whole cluster**. Right after it was rolled out, the `node-exporter` DaemonSet in `monitoring` lost its pod and cannot create a new one.\n\n1. Find out why `node-exporter` has no pods.\n2. Change the binding `deny-host-path` (keep name, policy and `Deny`) so it does not apply in the namespaces `kube-system` and `monitoring`, using the automatic `kubernetes.io/metadata.name` namespace label.\n3. `node-exporter` must be running again, and `/root/hostpath-test.yaml` must still be rejected in `default`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: deny-host-path\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: \"!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))\"\n    message: \"hostPath volumes are not allowed\"\n",
+        "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: deny-host-path\nspec:\n  policyName: deny-host-path\n  validationActions: [\"Deny\"]\n",
+        "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: node-exporter\n  namespace: monitoring\nspec:\n  selector:\n    matchLabels:\n      app: node-exporter\n  template:\n    metadata:\n      labels:\n        app: node-exporter\n    spec:\n      containers:\n      - name: node-exporter\n        image: quay.io/prometheus/node-exporter:v1.8.2\n        args: [\"--path.rootfs=/host\"]\n        volumeMounts:\n        - name: root\n          mountPath: /host\n          readOnly: true\n      volumes:\n      - name: root\n        hostPath:\n          path: /\n"
+      ],
+      "files": [
+        {
+          "path": "/root/hostpath-test.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: hostpath-test\nspec:\n  containers:\n  - name: shell\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    volumeMounts:\n    - name: etc\n      mountPath: /host-etc\n  volumes:\n  - name: etc\n    hostPath:\n      path: /etc\n"
+        },
+        {
+          "path": "/root/deny-host-path-binding.yaml",
+          "content": "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: deny-host-path\nspec:\n  policyName: deny-host-path\n  validationActions: [\"Deny\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The binding excludes the system namespaces",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-host-path",
+            "query": "spec.matchResources.namespaceSelector.matchExpressions[0].key",
+            "equals": "kubernetes.io/metadata.name"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-host-path",
+            "query": "spec.matchResources.namespaceSelector.matchExpressions[0].operator",
+            "equals": "NotIn"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-host-path",
+            "query": "spec.matchResources.namespaceSelector.matchExpressions[0].values",
+            "includes": "monitoring"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-host-path",
+            "query": "spec.matchResources.namespaceSelector.matchExpressions[0].values",
+            "includes": "kube-system"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "deny-host-path",
+            "query": "spec.validationActions",
+            "equals": [
+              "Deny"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The node exporter runs again",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "node-exporter",
+            "query": "status.readyReplicas",
+            "namespace": "monitoring",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other namespaces are still protected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -n default -f /root/hostpath-test.yaml",
+            "contains": "hostPath volumes are not allowed"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe ds node-exporter -n monitoring` shows a `FailedCreate` event naming the policy.",
+        "cost": 5
+      },
+      {
+        "text": "Every namespace has the immutable label `kubernetes.io/metadata.name=<name>`, perfect for `matchExpressions` with `operator: NotIn`.",
+        "cost": 10
+      },
+      {
+        "text": "Edit `/root/deny-host-path-binding.yaml` and apply it; the DaemonSet controller retries on its own.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl describe ds node-exporter -n monitoring",
+      "cat <<'EOF' > /root/deny-host-path-binding.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: deny-host-path\nspec:\n  policyName: deny-host-path\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchExpressions:\n      - key: kubernetes.io/metadata.name\n        operator: NotIn\n        values: [\"kube-system\", \"monitoring\"]\nEOF",
+      "kubectl apply -f /root/deny-host-path-binding.yaml",
+      "kubectl get ds node-exporter -n monitoring",
+      "kubectl apply -n default -f /root/hostpath-test.yaml"
+    ],
+    "explanation": "Admission policies also apply to pods created by controllers. When a DaemonSet, ReplicaSet or Job controller is denied, nothing fails in your terminal: the controller records a `FailedCreate` event on its object and keeps retrying, and the workload silently runs with fewer replicas. Always check controller events after enabling a new policy.\n\nThe binding is the right place for scoping. `kubernetes.io/metadata.name` is set by the API server on every namespace and cannot be changed, so a `NotIn` expression on it is a reliable exemption list (a custom label could be added by anyone allowed to edit namespaces). Keep exemptions as narrow as possible and protect the exempt namespaces with RBAC, because whoever can create pods there can mount the node's filesystem.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#matching-requests-matchresources",
+      "https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/#automatic-labelling"
+    ]
+  },
+  {
+    "id": "lab-130",
+    "number": 130,
+    "title": "Capstone: Zero-Trust Namespace for a Tenant",
+    "domain": 4,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 40,
+    "tags": [
+      "capstone",
+      "multi-tenancy",
+      "istio",
+      "mtls",
+      "authorizationpolicy",
+      "pss"
+    ],
+    "summary": "Bring tenant ACME's namespace to zero trust: restricted pods, mesh membership with strict mTLS, identity-based authorization and a pod quota.",
+    "scenario": "Tenant ACME runs three Deployments in namespace `acme`: `acme-api` (port 8080, Service `acme-api` on port 80), `acme-frontend` and `acme-batch`, each with its own ServiceAccount. Today any pod in the cluster can call the API in plain text.\n\n1. Enforce Pod Security `restricted` (latest) on `acme` and enable Istio sidecar injection for it.\n2. Restart all three Deployments so every pod gets the `istio-proxy` sidecar.\n3. Require **STRICT** mTLS for the whole namespace (PeerAuthentication `default`).\n4. Allow only the `acme-frontend` ServiceAccount to call `acme-api` (AuthorizationPolicy `acme-api`).\n5. Limit the namespace to `10` pods (ResourceQuota `acme-quota`).\n\nTest clients: `deploy/acme-frontend`, `deploy/acme-batch` and the pod `outsider` in `default` (no sidecar).",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: acme\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: acme-api\n  namespace: acme\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: acme-frontend\n  namespace: acme\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: acme-batch\n  namespace: acme\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: acme-api\n  namespace: acme\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: acme-api\n  template:\n    metadata:\n      labels:\n        app: acme-api\n    spec:\n      serviceAccountName: acme-api\n      securityContext:\n        runAsNonRoot: true\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: acme-api\n        image: nginxinc/nginx-unprivileged:1.27\n        securityContext:\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: acme-frontend\n  namespace: acme\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: acme-frontend\n  template:\n    metadata:\n      labels:\n        app: acme-frontend\n    spec:\n      serviceAccountName: acme-frontend\n      securityContext:\n        runAsNonRoot: true\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: acme-frontend\n        image: curlimages/curl:8.10.1\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: acme-batch\n  namespace: acme\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: acme-batch\n  template:\n    metadata:\n      labels:\n        app: acme-batch\n    spec:\n      serviceAccountName: acme-batch\n      securityContext:\n        runAsNonRoot: true\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: acme-batch\n        image: curlimages/curl:8.10.1\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: acme-api\n  namespace: acme\nspec:\n  clusterIP: 10.96.130.10\n  selector:\n    app: acme-api\n  ports:\n  - port: 80\n    targetPort: 8080\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: outsider\n  namespace: default\n  labels:\n    app: outsider\nspec:\n  containers:\n  - name: outsider\n    image: curlimages/curl:8.10.1\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The namespace is restricted and in the mesh",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "acme",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "restricted"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "acme",
+            "query": "metadata.labels['istio-injection']",
+            "equals": "enabled"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n acme -o jsonpath='{.items[*].spec.containers[*].name}'",
+            "matches": "^acme-api istio-proxy acme-batch istio-proxy acme-frontend istio-proxy$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Plain-text traffic is refused",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.mtls.mode",
+            "namespace": "acme",
+            "equals": "STRICT"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n default outsider -- curl -sS http://acme-api.acme",
+            "contains": "Connection reset by peer"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Only the frontend may call the API",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n acme deploy/acme-frontend -- curl -s -o /dev/null -w '%{http_code}' http://acme-api",
+            "equals": "200"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n acme deploy/acme-batch -- curl -s -o /dev/null -w '%{http_code}' http://acme-api",
+            "equals": "403"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The namespace has a pod quota",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ResourceQuota",
+            "name": "acme-quota",
+            "query": "spec.hard.pods",
+            "namespace": "acme",
+            "equals": "10"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Label first, then restart: `kubectl label ns acme istio-injection=enabled pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl rollout restart deploy -n acme acme-api acme-frontend acme-batch` recreates the pods with sidecars. The injected proxy is restricted-compliant.",
+        "cost": 10
+      },
+      {
+        "text": "With STRICT mTLS, a client without a sidecar gets `Connection reset by peer`. An ALLOW policy keyed on `source.principals` then decides between meshed callers.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl label ns acme istio-injection=enabled pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest",
+      "kubectl rollout restart deploy acme-api -n acme",
+      "kubectl rollout restart deploy acme-frontend -n acme",
+      "kubectl rollout restart deploy acme-batch -n acme",
+      "cat <<'EOF' > /root/acme-mesh.yaml\napiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: acme\nspec:\n  mtls:\n    mode: STRICT\n---\napiVersion: security.istio.io/v1\nkind: AuthorizationPolicy\nmetadata:\n  name: acme-api\n  namespace: acme\nspec:\n  selector:\n    matchLabels:\n      app: acme-api\n  action: ALLOW\n  rules:\n  - from:\n    - source:\n        principals: [\"cluster.local/ns/acme/sa/acme-frontend\"]\n---\napiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: acme-quota\n  namespace: acme\nspec:\n  hard:\n    pods: \"10\"\nEOF",
+      "kubectl apply -f /root/acme-mesh.yaml",
+      "kubectl exec -n acme deploy/acme-frontend -- curl -s -o /dev/null -w '%{http_code}' http://acme-api",
+      "kubectl exec -n acme deploy/acme-batch -- curl -s -o /dev/null -w '%{http_code}' http://acme-api",
+      "kubectl exec -n default outsider -- curl -sS http://acme-api.acme"
+    ],
+    "explanation": "Zero trust means no implicit trust from network location. Each layer here removes one assumption:\n\n- Pod Security `restricted` removes the assumption that containers cannot reach the node.\n- STRICT mTLS removes plaintext: every connection is authenticated and encrypted with the workload's certificate, and clients outside the mesh cannot connect at all.\n- An identity-based `AuthorizationPolicy` removes \"same namespace means trusted\": `acme-batch` sits next to the API but cannot call it.\n- The quota caps how much damage a compromised tenant workload can do to the cluster.\n\nOrder matters: labelling the namespace only affects new pods, so roll the Deployments afterwards, and enable STRICT only once every client has a sidecar, or legitimate callers start failing.",
+    "references": [
+      "https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/",
+      "https://istio.io/latest/docs/tasks/security/authorization/authz-http/",
+      "https://kubernetes.io/docs/concepts/security/multi-tenancy/"
+    ]
+  },
+  {
+    "id": "lab-131",
+    "number": 131,
+    "title": "Find and Remove Pods with Critical Vulnerabilities",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "trivy",
+      "image-scanning",
+      "vulnerabilities"
+    ],
+    "summary": "Scan the images of running pods with trivy and remove every pod whose image has a CRITICAL vulnerability.",
+    "scenario": "The security team wants namespace `apps` free of images with **CRITICAL** vulnerabilities, effective immediately.\n\n1. Scan the image of every pod in `apps` with `trivy`.\n2. Write the names of the pods whose image has at least one CRITICAL vulnerability to `/root/critical-pods.txt`, one per line.\n3. Delete exactly those pods. Leave the others running.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: apps\n  labels:\n    app: web\nspec:\n  containers:\n  - name: web\n    image: nginx:1.19\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: cache\n  namespace: apps\n  labels:\n    app: cache\nspec:\n  containers:\n  - name: cache\n    image: redis:6.0\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: apps\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27-alpine\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: worker\n  namespace: apps\n  labels:\n    app: worker\nspec:\n  containers:\n  - name: worker\n    image: python:3.12-slim\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The report lists the affected pods",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/critical-pods.txt",
+            "contains": "web"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/critical-pods.txt",
+            "contains": "cache"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/critical-pods.txt",
+            "notContains": "api"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/critical-pods.txt",
+            "notContains": "worker"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Only the vulnerable pods are gone",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "web",
+            "namespace": "apps",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "cache",
+            "namespace": "apps",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "api",
+            "namespace": "apps"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "worker",
+            "namespace": "apps"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pods -n apps -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image` lists pod and image.",
+        "cost": 5
+      },
+      {
+        "text": "`trivy image --severity CRITICAL -q <image>` shows only critical findings; `Total: 0` means clean.",
+        "cost": 5
+      },
+      {
+        "text": "In a loop: `for img in ...; do trivy image -s CRITICAL -q $img | grep Total; done`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n apps -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image",
+      "trivy image --severity CRITICAL -q nginx:1.19 | grep Total",
+      "trivy image --severity CRITICAL -q redis:6.0 | grep Total",
+      "trivy image --severity CRITICAL -q nginx:1.27-alpine | grep Total",
+      "trivy image --severity CRITICAL -q python:3.12-slim | grep Total",
+      "printf 'web\\ncache\\n' > /root/critical-pods.txt",
+      "kubectl delete pod web cache -n apps"
+    ],
+    "explanation": "`trivy image` compares the OS packages and language dependencies inside an image with vulnerability databases and reports each CVE with its severity and fixed version. `--severity CRITICAL` (or `-s`) filters the output, `-q` hides progress logs, and `--exit-code 1` makes trivy fail when anything is found, which is how pipelines gate deployments.\n\nScanning what is *running* matters as much as scanning at build time: new CVEs are published daily for images that were clean when they were deployed. Deleting a pod that belongs to a Deployment only helps until the controller recreates it; the lasting fix is a patched image (next lab) and an admission control that blocks vulnerable images.",
+    "references": [
+      "https://trivy.dev/latest/docs/target/container_image/",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/#images"
+    ]
+  },
+  {
+    "id": "lab-132",
+    "number": 132,
+    "title": "Write Vulnerability Reports for Images",
+    "domain": 5,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "trivy",
+      "image-scanning",
+      "reporting"
+    ],
+    "summary": "Produce machine-readable and human-readable trivy reports filtered by severity.",
+    "scenario": "Compliance needs two reports in `/root/reports/`:\n\n1. `python39.json`: the **HIGH and CRITICAL** vulnerabilities of `python:3.9` in trivy's JSON format.\n2. `node16.txt`: only the **CRITICAL** vulnerabilities of `node:16` as trivy's default table.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/reports/.keep",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The JSON report covers python:3.9 at HIGH and CRITICAL",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/reports/python39.json",
+            "query": "ArtifactName",
+            "equals": "python:3.9"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/reports/python39.json",
+            "contains": "CVE-2022-37434"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/reports/python39.json",
+            "contains": "CVE-2023-0286"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/reports/python39.json",
+            "notContains": "\"Severity\": \"LOW\""
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The table report has only the critical node:16 findings",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/reports/node16.txt",
+            "contains": "CVE-2023-38545"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/reports/node16.txt",
+            "notContains": "CVE-2023-4911"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`--format json` (or `-f json`) and `--output FILE` (or `-o`) write a report file.",
+        "cost": 5
+      },
+      {
+        "text": "Severities are comma-separated: `--severity HIGH,CRITICAL`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy image --severity HIGH,CRITICAL --format json --output /root/reports/python39.json python:3.9",
+      "trivy image --severity CRITICAL --output /root/reports/node16.txt node:16"
+    ],
+    "explanation": "The JSON output (`Results[].Vulnerabilities[]` with `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Severity`) is meant for tooling: dashboards, ticket automation or `jq` queries. The table is for people. Both honour the same filters: `--severity`, `--ignore-unfixed` (skip CVEs without a fix yet) and `--exit-code` for CI gates.\n\nStore reports with the image digest they were produced for (`Metadata.RepoDigests`): tags move, digests do not.",
+    "references": [
+      "https://trivy.dev/latest/docs/configuration/reporting/",
+      "https://trivy.dev/latest/docs/configuration/filtering/"
+    ]
+  },
+  {
+    "id": "lab-133",
+    "number": 133,
+    "title": "Patch a Deployment to a Clean Image",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "trivy",
+      "image-scanning",
+      "deployments"
+    ],
+    "summary": "Choose the only approved image tag without HIGH or CRITICAL vulnerabilities and roll the Deployment to it.",
+    "scenario": "Deployment `storefront` in namespace `shop` runs `nginx:1.19`, which trivy flags with several CRITICAL vulnerabilities. The platform team approved the tags listed in `/root/approved-tags.txt`.\n\nScan the approved tags and update `storefront` to the one that has **no HIGH and no CRITICAL** vulnerabilities. Keep everything else about the Deployment unchanged; it must stay available with 2 replicas.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.19\n"
+      ],
+      "files": [
+        {
+          "path": "/root/approved-tags.txt",
+          "content": "nginx:1.25\nnginx:1.27\nnginx:1.27-alpine\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "storefront runs the clean image",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "shop",
+            "equals": "nginx:1.27-alpine"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n shop -l app=storefront -o jsonpath='{.items[*].spec.containers[0].image}'",
+            "equals": "nginx:1.27-alpine nginx:1.27-alpine"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment is available",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`for t in $(cat /root/approved-tags.txt); do echo $t; trivy image -q -s HIGH,CRITICAL $t | grep Total; done`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl set image deploy/storefront -n shop storefront=<image>` starts a rollout.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "for t in $(cat /root/approved-tags.txt); do echo $t; trivy image -q -s HIGH,CRITICAL $t | grep Total; done",
+      "kubectl set image deploy/storefront -n shop storefront=nginx:1.27-alpine",
+      "kubectl get deploy storefront -n shop"
+    ],
+    "explanation": "The newest tag is not automatically the safest: `nginx:1.27` (Debian) still carries an unfixed CRITICAL zlib issue, while the Alpine variant has a much smaller package set and only a MEDIUM finding. Fewer packages mean fewer vulnerabilities, which is why minimal and distroless base images are a core supply-chain control.\n\n`kubectl set image` changes only the image and triggers a rolling update. In production, make the change in Git and let your pipeline scan and deploy it, so the cluster and the source of truth do not drift.",
+    "references": [
+      "https://trivy.dev/latest/docs/target/container_image/",
+      "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment"
+    ]
+  },
+  {
+    "id": "lab-134",
+    "number": 134,
+    "title": "Raise a Manifest's kubesec Score",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "kubesec",
+      "static-analysis",
+      "securitycontext"
+    ],
+    "summary": "Use kubesec's static analysis to remove critical findings from a Deployment and bring its score to at least 8.",
+    "scenario": "`/root/kubesec/api.yaml` fails the team's static analysis gate: `kubesec scan` must report **no critical** findings and a **score of at least 8**.\n\n1. Fix the manifest. Keep the image, name and namespace. The ServiceAccount `api` already exists in namespace `api`.\n2. Apply it: the Deployment must become ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: api\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: api\n  namespace: api\n"
+      ],
+      "files": [
+        {
+          "path": "/root/kubesec/api.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: api\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: nginxinc/nginx-unprivileged:1.27\n        securityContext:\n          privileged: true\n          allowPrivilegeEscalation: true\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "kubesec passes with a score of 8 or more",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubesec scan /root/kubesec/api.yaml",
+            "contains": "Passed with a score of"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubesec scan /root/kubesec/api.yaml | jq '.[0].score'",
+            "matches": "^([89]|[1-9][0-9])$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment runs from the fixed manifest",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "api",
+            "equals": "nginxinc/nginx-unprivileged:1.27"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].securityContext.privileged",
+            "namespace": "api",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "status.readyReplicas",
+            "namespace": "api",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubesec scan /root/kubesec/api.yaml | jq '.[0].scoring'` lists critical, passed and advise items with their points.",
+        "cost": 5
+      },
+      {
+        "text": "Any critical finding (privileged, allowPrivilegeEscalation true) makes the score negative. Remove those first.",
+        "cost": 5
+      },
+      {
+        "text": "Cheap points: a dedicated `serviceAccountName` (3), CPU and memory requests and limits (1 each), `capabilities.drop: [ALL]`, `readOnlyRootFilesystem`, `runAsNonRoot`.",
+        "cost": 10
+      },
+      {
+        "text": "With a read-only root filesystem the unprivileged nginx image needs a writable `/tmp` (emptyDir).",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubesec scan /root/kubesec/api.yaml | jq '.[0].scoring.critical'",
+      "cat <<'EOF' > /root/kubesec/api.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: api\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      serviceAccountName: api\n      automountServiceAccountToken: false\n      securityContext:\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: api\n        image: nginxinc/nginx-unprivileged:1.27\n        securityContext:\n          allowPrivilegeEscalation: false\n          readOnlyRootFilesystem: true\n          runAsNonRoot: true\n          capabilities:\n            drop: [\"ALL\"]\n        resources:\n          requests:\n            cpu: 100m\n            memory: 64Mi\n          limits:\n            cpu: 250m\n            memory: 128Mi\n        volumeMounts:\n        - name: tmp\n          mountPath: /tmp\n      volumes:\n      - name: tmp\n        emptyDir: {}\nEOF",
+      "kubesec scan /root/kubesec/api.yaml | jq '.[0].score'",
+      "kubectl apply -f /root/kubesec/api.yaml"
+    ],
+    "explanation": "kubesec scores a workload manifest before it ever reaches the cluster. *Critical* rules (privileged, `CAP_SYS_ADMIN`, host namespaces, docker socket mounts, privilege escalation) subtract points and fail the scan outright; *advise* rules add points for hardening such as resource limits, dropped capabilities, read-only root filesystems and dedicated ServiceAccounts.\n\nRun it in CI next to `trivy config` or kube-linter, and in an editor or pre-commit hook for fast feedback. A score threshold is a blunt instrument; treat the critical list as a hard gate and the advise list as a checklist.",
+    "references": [
+      "https://kubesec.io/",
+      "https://github.com/controlplaneio/kubesec"
+    ]
+  },
+  {
+    "id": "lab-135",
+    "number": 135,
+    "title": "Clear trivy's Misconfiguration Findings",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "trivy",
+      "static-analysis",
+      "misconfiguration"
+    ],
+    "summary": "Scan a manifest directory with trivy config and fix the workload until no HIGH or CRITICAL misconfigurations remain.",
+    "scenario": "The CI pipeline runs `trivy config --severity HIGH,CRITICAL --exit-code 1 /root/manifests` and currently fails.\n\n1. Fix `/root/manifests/worker.yaml` so that the command above exits with status `0`. The worker only sleeps; it needs no host access and no root.\n2. Apply the manifest. The Deployment `worker` in `jobs` must become ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: jobs\n"
+      ],
+      "files": [
+        {
+          "path": "/root/manifests/worker.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: jobs\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      hostNetwork: true\n      hostPID: true\n      containers:\n      - name: worker\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          privileged: true\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "trivy finds no HIGH or CRITICAL misconfigurations",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "trivy config -q --severity HIGH,CRITICAL --exit-code 1 /root/manifests >/dev/null; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The worker runs without host access",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.hostNetwork",
+            "namespace": "jobs",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.hostPID",
+            "namespace": "jobs",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "status.readyReplicas",
+            "namespace": "jobs",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy config /root/manifests` lists each finding with its ID, for example `AVD-KSV-0017 (HIGH)` for privileged.",
+        "cost": 5
+      },
+      {
+        "text": "HIGH findings here: privileged, hostNetwork, hostPID and a writable root filesystem.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "trivy config --severity HIGH,CRITICAL /root/manifests",
+      "cat <<'EOF' > /root/manifests/worker.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: jobs\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n        securityContext:\n          privileged: false\n          allowPrivilegeEscalation: false\n          readOnlyRootFilesystem: true\n          runAsNonRoot: true\n          runAsUser: 10001\n          capabilities:\n            drop: [\"ALL\"]\n        resources:\n          limits:\n            cpu: 200m\n            memory: 64Mi\nEOF",
+      "trivy config -q --severity HIGH,CRITICAL --exit-code 1 /root/manifests; echo $?",
+      "kubectl apply -f /root/manifests/worker.yaml"
+    ],
+    "explanation": "`trivy config` (and `trivy fs --scanners misconfig`) checks Kubernetes manifests, Helm charts, Dockerfiles and Terraform against a large rule set (the `KSV` rules for Kubernetes). It is the shift-left counterpart of Pod Security Admission: the same problems, caught in the pull request instead of at deploy time.\n\n`--exit-code 1` turns findings into a failing build. Filter with `--severity` to gate on what matters, and document accepted exceptions in a `.trivyignore` file rather than lowering the gate for everyone.",
+    "references": [
+      "https://trivy.dev/latest/docs/scanner/misconfiguration/",
+      "https://avd.aquasec.com/misconfig/kubernetes/"
+    ]
+  },
+  {
+    "id": "lab-136",
+    "number": 136,
+    "title": "Pin Images by Digest",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "image-digest",
+      "deployments"
+    ],
+    "summary": "Replace a mutable tag with an immutable digest and repair a Deployment pinned to a digest that does not exist.",
+    "scenario": "Tags can be re-pointed to different content at any time. In namespace `payments`:\n\n1. Pin Deployment `payments-api` to the **digest** of the image it runs now (`nginx:1.27-alpine`), so that the image reference contains `@sha256:`. Find the digest from the cluster or with your tools; do not change to a different image.\n2. Deployment `payments-worker` was pinned by hand to a digest with a typo and its pod cannot start. Pin it to the correct digest of `busybox:1.36`.\n\nBoth Deployments must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments-api\n  namespace: payments\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: payments-api\n  template:\n    metadata:\n      labels:\n        app: payments-api\n    spec:\n      containers:\n      - name: payments-api\n        image: nginx:1.27-alpine\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments-worker\n  namespace: payments\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: payments-worker\n  template:\n    metadata:\n      labels:\n        app: payments-worker\n    spec:\n      containers:\n      - name: payments-worker\n        image: busybox@sha256:9ae97d36d26566ff84e8893c64a6dc4fe8ca6d1144bf5b87b2b85a32def253c8\n        command: [\"sleep\", \"infinity\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "payments-api is pinned to its current digest",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "payments-api",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "payments",
+            "matches": "^(docker\\.io/(library/)?)?nginx(:1\\.27-alpine)?@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "payments-api",
+            "query": "status.readyReplicas",
+            "namespace": "payments",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "payments-worker uses the real busybox digest",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "payments-worker",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "payments",
+            "matches": "@sha256:9ae97d36d26566ff84e8893c64a6dc4fe8ca6d1144bf5b87b2b85a32def253c7$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "payments-worker",
+            "query": "status.readyReplicas",
+            "namespace": "payments",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A running pod reports the digest it pulled: `kubectl get pod -n payments -l app=payments-api -o jsonpath='{.items[0].status.containerStatuses[0].imageID}'`.",
+        "cost": 5
+      },
+      {
+        "text": "`crictl images --digests` and `trivy image -f json <image> | jq -r '.Metadata.RepoDigests[0]'` show digests too.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl describe pod` for the worker shows the failed pull and the bad reference.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pod -n payments -l app=payments-api -o jsonpath='{.items[0].status.containerStatuses[0].imageID}'",
+      "kubectl set image deploy/payments-api -n payments payments-api=nginx:1.27-alpine@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250",
+      "trivy image -q -f json busybox:1.36 | jq -r '.Metadata.RepoDigests[0]'",
+      "kubectl set image deploy/payments-worker -n payments payments-worker=busybox@sha256:9ae97d36d26566ff84e8893c64a6dc4fe8ca6d1144bf5b87b2b85a32def253c7",
+      "kubectl get deploy -n payments"
+    ],
+    "explanation": "An image digest (`@sha256:...`) is the hash of the image manifest: it identifies exactly one set of layers and can never point to anything else. A tag is a movable pointer, so `nginx:1.27-alpine` today and next week may be different images, and an attacker who can push to the registry can silently replace it.\n\nPinning by digest makes deployments reproducible and is the prerequisite for meaningful signature verification and scanning results. Keep the tag for readability (`nginx:1.27-alpine@sha256:...`): when both are present the runtime uses the digest. Automate digest bumps (for example with Renovate) so pinned images still receive security updates.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/images/#image-names",
+      "https://github.com/opencontainers/image-spec/blob/main/descriptor.md#digests"
+    ]
+  },
+  {
+    "id": "lab-137",
+    "number": 137,
+    "title": "Allow Images Only from the Corporate Registry",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "admission",
+      "validatingadmissionpolicy",
+      "registry"
+    ],
+    "summary": "Enforce an image registry allow-list with a CEL admission policy and move a Deployment to the internal mirror.",
+    "scenario": "Namespaces labelled `registry-policy=enforced` (currently `shop`) may only run images from `registry.corp.example.com`. Pull credentials for it are already attached to the `default` ServiceAccount in `shop`.\n\n1. Create a `ValidatingAdmissionPolicy` `allowed-registries` that rejects pods if any container **or init container** image does not start with `registry.corp.example.com/`. Message: `images must come from registry.corp.example.com`.\n2. Bind it (`allowed-registries`, `Deny`) to namespaces with `registry-policy=enforced`.\n3. Move Deployment `frontend` in `shop` to the mirrored image `registry.corp.example.com/shop/frontend:1.4.0`. It must be ready.\n\nNamespace `dev` is not enforced and must keep working with public images.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n  labels:\n    registry-policy: \"enforced\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: shop\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: shop\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: nginx:1.27-alpine\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy and binding exist",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "allowed-registries"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "allowed-registries",
+            "query": "spec.validationActions",
+            "equals": [
+              "Deny"
+            ]
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "allowed-registries",
+            "query": "spec.matchResources.namespaceSelector.matchLabels['registry-policy']",
+            "equals": "enforced"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Public images are rejected in shop, also as init containers",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run public-test -n shop --image=nginx:1.27",
+            "contains": "images must come from registry.corp.example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run sneaky-test -n shop --image=registry.corp.example.com/shop/frontend:1.4.0 --overrides='{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox:1.36\"}]}}'",
+            "contains": "images must come from registry.corp.example.com"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "frontend runs from the corporate registry",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "shop",
+            "equals": "registry.corp.example.com/shop/frontend:1.4.0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Other namespaces are unaffected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod dev-test -n dev --ignore-not-found >/dev/null; kubectl run dev-test -n dev --image=nginx:1.27",
+            "contains": "pod/dev-test created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Collect all images in a policy variable: `object.spec.containers.map(c, c.image)` plus the init containers when `has(object.spec.initContainers)`.",
+        "cost": 10
+      },
+      {
+        "text": "`variables.images.all(i, i.startsWith('registry.corp.example.com/'))`. Keep the trailing slash so `registry.corp.example.com.evil.io` does not match.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl set image deploy/frontend -n shop frontend=registry.corp.example.com/shop/frontend:1.4.0`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/allowed-registries.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: allowed-registries\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: images\n    expression: \"object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])\"\n  validations:\n  - expression: \"variables.images.all(i, i.startsWith('registry.corp.example.com/'))\"\n    message: \"images must come from registry.corp.example.com\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: allowed-registries\nspec:\n  policyName: allowed-registries\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        registry-policy: enforced\nEOF",
+      "kubectl apply -f /root/allowed-registries.yaml",
+      "kubectl set image deploy/frontend -n shop frontend=registry.corp.example.com/shop/frontend:1.4.0",
+      "kubectl get deploy frontend -n shop",
+      "kubectl run public-test -n shop --image=nginx:1.27"
+    ],
+    "explanation": "Restricting registries is one of the most effective supply-chain controls: images from a registry you operate can be scanned, signed and mirrored under your own retention and access policies, and typosquatted or compromised public images never reach the cluster.\n\nThe check belongs in admission and must cover every place an image can appear: `containers`, `initContainers` and `ephemeralContainers`. Match on the full registry host with a trailing `/`, because a plain `startsWith('registry.corp.example.com')` also accepts `registry.corp.example.com.attacker.net/...`.\n\nPolicies on Pods also catch Deployments, Jobs and every other controller indirectly; add a second rule on the workload resources if you want users to see the error at `kubectl apply` time instead of in `FailedCreate` events.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/",
+      "https://kubernetes.io/docs/concepts/security/security-checklist/#images"
+    ]
+  },
+  {
+    "id": "lab-138",
+    "number": 138,
+    "title": "Enforce Image Policy with ImagePolicyWebhook",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 35,
+    "tags": [
+      "supply-chain",
+      "imagepolicywebhook",
+      "admission",
+      "apiserver"
+    ],
+    "summary": "Wire the API server to an external image policy service and make it fail closed.",
+    "scenario": "An image policy service (`image-bouncer-webhook`, listening on `https://image-bouncer-webhook:30080/image_policy`) rejects images that use the `latest` tag or no tag. Its configuration was started in `/etc/kubernetes/epconfig/` but never finished.\n\n1. Point `/etc/kubernetes/epconfig/kubeconfig.yaml` at the correct server URL.\n2. Make the policy **fail closed**: if the service is unreachable, new pods must be denied.\n3. Enable the `ImagePolicyWebhook` admission plugin on the API server (keep `NodeRestriction`), load `/etc/kubernetes/epconfig/admission.yaml` and make that directory available to the API server.\n\nThe API server must be healthy. `/root/latest-test.yaml` must be rejected; a pod with `nginx:1.27` must be admitted.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/epconfig/admission.yaml",
+          "content": "apiVersion: apiserver.config.k8s.io/v1\nkind: AdmissionConfiguration\nplugins:\n- name: ImagePolicyWebhook\n  configuration:\n    imagePolicy:\n      kubeConfigFile: /etc/kubernetes/epconfig/kubeconfig.yaml\n      allowTTL: 50\n      denyTTL: 50\n      retryBackoff: 500\n      defaultAllow: true\n"
+        },
+        {
+          "path": "/etc/kubernetes/epconfig/kubeconfig.yaml",
+          "content": "apiVersion: v1\nkind: Config\nclusters:\n- name: image-checker\n  cluster:\n    certificate-authority: /etc/kubernetes/epconfig/webhook-ca.crt\n    server: https://image-bouncer-webhook.local:8443/image_policy\ncontexts:\n- name: image-checker\n  context:\n    cluster: image-checker\n    user: api-server\ncurrent-context: image-checker\nusers:\n- name: api-server\n  user:\n    client-certificate: /etc/kubernetes/pki/apiserver.crt\n    client-key: /etc/kubernetes/pki/apiserver.key\n"
+        },
+        {
+          "path": "/etc/kubernetes/epconfig/webhook-ca.crt",
+          "content": "-----BEGIN CERTIFICATE-----\nMIIDDzCCAfegAwIBAgIUQm1pZ2UtYm91bmNlci1jYTAeFw0yNjAxMDEwMDAwMDBa\nFw0zNjAxMDEwMDAwMDBaMBcxFTATBgNVBAMMDGltYWdlLWJvdW5jZXIwggEiMA0G\nCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7x3n9aHk1yH0bcwZ2u5c3VYk2m8Qd\nJt1hQb6m0Xq4YQ9mE8vH2e3t0eYc1kG4yV1b7WcV5sM2F1o9t8YQv6p2Lw3nK0Zr\nAgMBAAGjUzBRMB0GA1UdDgQWBBQ2bm91bmNlci1jYS1rZXktaWQwHwYDVR0jBBgw\nFoAUNm5vdW5jZXItY2Eta2V5LWlkMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcN\nAQELBQADggEBAGltYWdlLWJvdW5jZXItc2lnbmF0dXJl\n-----END CERTIFICATE-----\n"
+        },
+        {
+          "path": "/etc/hosts",
+          "content": "127.0.0.1 localhost\n172.30.1.2 controlplane\n172.30.2.2 node01\n172.30.1.2 image-bouncer-webhook\n"
+        },
+        {
+          "path": "/root/latest-test.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: latest-test\nspec:\n  containers:\n  - name: web\n    image: nginx:latest\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The webhook configuration is correct and fails closed",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/epconfig/kubeconfig.yaml",
+            "query": "clusters[0].cluster.server",
+            "equals": "https://image-bouncer-webhook:30080/image_policy"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/epconfig/admission.yaml",
+            "query": "plugins[0].configuration.imagePolicy.defaultAllow",
+            "equals": false
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server runs with the plugin",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "ImagePolicyWebhook"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "enable-admission-plugins",
+            "includes": "NodeRestriction"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "admission-control-config-file",
+            "value": "/etc/kubernetes/epconfig/admission.yaml"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+            "query": "spec.volumes[*].hostPath.path",
+            "includes": "/etc/kubernetes/epconfig"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Images are checked by the service",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -f /root/latest-test.yaml",
+            "contains": "Images using latest tag are not allowed"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod tagged-test --ignore-not-found >/dev/null; kubectl run tagged-test --image=nginx:1.27",
+            "contains": "pod/tagged-test created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`defaultAllow` decides what happens when the backend cannot be reached. `false` means fail closed.",
+        "cost": 5
+      },
+      {
+        "text": "The kubeconfig's `clusters[].cluster.server` is the URL the API server POSTs `ImageReview` objects to.",
+        "cost": 5
+      },
+      {
+        "text": "`--enable-admission-plugins=NodeRestriction,ImagePolicyWebhook` and `--admission-control-config-file=/etc/kubernetes/epconfig/admission.yaml`, plus a hostPath volume and mount for `/etc/kubernetes/epconfig`.",
+        "cost": 15
+      },
+      {
+        "text": "If the API server does not come back, `crictl ps -a` and `crictl logs` show why.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "sed -i 's#server: .*#server: https://image-bouncer-webhook:30080/image_policy#' /etc/kubernetes/epconfig/kubeconfig.yaml",
+      "sed -i 's/defaultAllow: true/defaultAllow: false/' /etc/kubernetes/epconfig/admission.yaml",
+      "cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak",
+      "sed -i 's/--enable-admission-plugins=NodeRestriction/--enable-admission-plugins=NodeRestriction,ImagePolicyWebhook/' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--authorization-mode=/a\\    - --admission-control-config-file=/etc/kubernetes/epconfig/admission.yaml' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      readOnly: true' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      name: epconfig' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /etc/kubernetes/epconfig' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: epconfig' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /etc/kubernetes/epconfig' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes",
+      "kubectl apply -f /root/latest-test.yaml",
+      "kubectl run tagged-test --image=nginx:1.27"
+    ],
+    "explanation": "`ImagePolicyWebhook` is a built-in admission plugin that sends an `ImageReview` (the pod's images, namespace and annotations) to an external service for every pod and admits the pod only if the service allows it. It predates CEL policies but remains useful when the decision needs external data, such as a signature check, a scan database or an inventory.\n\nThe plugin is configured in three places: the `AdmissionConfiguration` (TTL caches, retry backoff and `defaultAllow`), a kubeconfig that tells the API server where the service is and how to authenticate, and the API server flags. All referenced files must be mounted into the API server pod.\n\n`defaultAllow: false` makes the control fail closed: if the service is down or misconfigured, no new pods start anywhere. That is the secure choice, but it turns the webhook into critical infrastructure: run it highly available and monitor it.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#imagepolicywebhook",
+      "https://kubernetes.io/docs/reference/config-api/imagepolicy.v1alpha1/"
+    ]
+  },
+  {
+    "id": "lab-139",
+    "number": 139,
+    "title": "Generate SBOMs and Find a Vulnerable Library",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "sbom",
+      "trivy",
+      "spdx",
+      "cyclonedx",
+      "supply-chain"
+    ],
+    "summary": "Produce SPDX and CycloneDX software bills of materials for running images and use them to answer an incident question.",
+    "scenario": "An advisory affects every image that ships the OpenSSL 1.1 library package `libssl1.1`. For the Deployments in namespace `catalog`:\n\n1. Create an SPDX JSON SBOM for the image of each Deployment at `/root/sbom/<deployment-name>.spdx.json`.\n2. Write the name of every Deployment whose image contains `libssl1.1` to `/root/sbom/libssl11.txt`, one per line.\n3. Also create a CycloneDX SBOM for `catalog-api` at `/root/sbom/catalog-api.cdx.json` for the vendor who asked for that format.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: catalog\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: catalog-api\n  namespace: catalog\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: catalog-api\n  template:\n    metadata:\n      labels:\n        app: catalog-api\n    spec:\n      containers:\n      - name: catalog-api\n        image: python:3.9\n        command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: catalog-web\n  namespace: catalog\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: catalog-web\n  template:\n    metadata:\n      labels:\n        app: catalog-web\n    spec:\n      containers:\n      - name: catalog-web\n        image: nginx:1.27-alpine\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: catalog-cache\n  namespace: catalog\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: catalog-cache\n  template:\n    metadata:\n      labels:\n        app: catalog-cache\n    spec:\n      containers:\n      - name: catalog-cache\n        image: redis:7.4-alpine\n"
+      ],
+      "files": [
+        {
+          "path": "/root/sbom/.keep",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Each Deployment has an SPDX SBOM",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-api.spdx.json",
+            "query": "spdxVersion",
+            "equals": "SPDX-2.3"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-api.spdx.json",
+            "query": "name",
+            "equals": "python:3.9"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-web.spdx.json",
+            "query": "name",
+            "equals": "nginx:1.27-alpine"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-cache.spdx.json",
+            "query": "name",
+            "equals": "redis:7.4-alpine"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The affected Deployments are identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/sbom/libssl11.txt",
+            "contains": "catalog-api"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/sbom/libssl11.txt",
+            "notContains": "catalog-web"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/sbom/libssl11.txt",
+            "notContains": "catalog-cache"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "A CycloneDX SBOM exists for catalog-api",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-api.cdx.json",
+            "query": "bomFormat",
+            "equals": "CycloneDX"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/sbom/catalog-api.cdx.json",
+            "query": "metadata.component.name",
+            "equals": "python:3.9"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get deploy -n catalog -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image` maps Deployments to images.",
+        "cost": 5
+      },
+      {
+        "text": "`trivy image --format spdx-json -o FILE IMAGE` writes an SPDX SBOM; `--format cyclonedx` writes CycloneDX.",
+        "cost": 5
+      },
+      {
+        "text": "`grep -l '\"name\": \"libssl1.1\"' /root/sbom/*.spdx.json` finds the affected SBOMs.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get deploy -n catalog -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image",
+      "trivy image -q --format spdx-json -o /root/sbom/catalog-api.spdx.json python:3.9",
+      "trivy image -q --format spdx-json -o /root/sbom/catalog-web.spdx.json nginx:1.27-alpine",
+      "trivy image -q --format spdx-json -o /root/sbom/catalog-cache.spdx.json redis:7.4-alpine",
+      "grep -l '\"name\": \"libssl1.1\"' /root/sbom/*.spdx.json",
+      "echo catalog-api > /root/sbom/libssl11.txt",
+      "trivy image -q --format cyclonedx -o /root/sbom/catalog-api.cdx.json python:3.9"
+    ],
+    "explanation": "A software bill of materials lists every package in an artifact with its version and a package URL (`purl`). SPDX (Linux Foundation, ISO/IEC 5962) and CycloneDX (OWASP) are the two standard formats; tools such as trivy, syft and Kubernetes' own `bom` produce both.\n\nThe value of an SBOM shows during an incident: \"which of our images contain library X?\" becomes a search over stored documents instead of re-scanning every image. SBOMs can also be scanned later as new CVEs appear (`trivy sbom FILE`), attached to images as signed attestations, and handed to customers or auditors.\n\nGenerate them in the build pipeline, store them next to the image digest, and keep them for as long as the image may run.",
+    "references": [
+      "https://trivy.dev/latest/docs/supply-chain/sbom/",
+      "https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/",
+      "https://spdx.dev/"
+    ]
+  },
+  {
+    "id": "lab-140",
+    "number": 140,
+    "title": "Harden a Dockerfile",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "dockerfile",
+      "static-analysis",
+      "trivy",
+      "supply-chain"
+    ],
+    "summary": "Fix a Dockerfile so it passes trivy's Dockerfile checks and secret scan: pinned base, no baked-in secrets, non-root user, minimal packages.",
+    "scenario": "`/root/build/Dockerfile` builds the reporting service. The pipeline gate is:\n\n- `trivy config --severity HIGH,CRITICAL --exit-code 1 /root/build` must exit with `0`, and\n- `trivy fs --scanners secret /root/build` must find nothing.\n\nRewrite the Dockerfile so it:\n\n1. Uses the base image `python:3.12-slim` (the service needs no compiler at runtime).\n2. Contains no credentials. The application reads `API_TOKEN` from its environment at runtime.\n3. Runs as the non-root user with UID `10001`.\n4. Copies files with `COPY`, installs apt packages without recommended extras, and does not expose SSH (port 22).",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/build/Dockerfile",
+          "content": "FROM python\nENV API_TOKEN=ghp_4fG7hJ2kL9mN3pQ6rS8tU1vW5xY0zA2bC4dE\nRUN apt-get update && apt-get install -y curl gcc\nADD . /app\nWORKDIR /app\nRUN pip install -r requirements.txt\nEXPOSE 8080 22\nCMD [\"python\", \"app.py\"]\n"
+        },
+        {
+          "path": "/root/build/requirements.txt",
+          "content": "flask==3.0.3\nrequests==2.32.3\n"
+        },
+        {
+          "path": "/root/build/app.py",
+          "content": "import os\nfrom flask import Flask\n\napp = Flask(__name__)\nTOKEN = os.environ[\"API_TOKEN\"]\n\n\n@app.get(\"/healthz\")\ndef healthz():\n    return \"ok\"\n\n\nif __name__ == \"__main__\":\n    app.run(host=\"0.0.0.0\", port=8080)\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "trivy's Dockerfile checks pass",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "trivy config -q --severity HIGH,CRITICAL --exit-code 1 /root/build >/dev/null; echo $?",
+            "matches": "^0$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "No secrets in the build context",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "trivy fs -q --scanners secret /root/build",
+            "notContains": "CRITICAL"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/build/Dockerfile",
+            "pattern": "ghp_",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Pinned slim base and a non-root user",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/build/Dockerfile",
+            "pattern": "^FROM python:3\\.12-slim"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/build/Dockerfile",
+            "pattern": "^USER (10001|\\w+)\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "trivy config /root/build",
+            "notContains": "AVD-DS-0002"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/build/Dockerfile",
+            "pattern": "^ADD ",
+            "negate": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy config /root/build` names each problem: missing USER (DS002), secrets in ENV, `apt-get install` without `--no-install-recommends`, port 22.",
+        "cost": 5
+      },
+      {
+        "text": "Never put tokens in `ENV` or `ARG`: they are stored in the image history. Pass them at runtime from a Secret.",
+        "cost": 5
+      },
+      {
+        "text": "`RUN useradd --uid 10001 app` and a final `USER 10001` switch away from root.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "trivy config /root/build",
+      "trivy fs --scanners secret /root/build",
+      "cat <<'EOF' > /root/build/Dockerfile\nFROM python:3.12-slim\nRUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*\nRUN useradd --uid 10001 --no-create-home app\nWORKDIR /app\nCOPY requirements.txt app.py /app/\nRUN pip install --no-cache-dir -r requirements.txt\nUSER 10001\nEXPOSE 8080\nHEALTHCHECK --interval=30s CMD curl -fs http://localhost:8080/healthz || exit 1\nCMD [\"python\", \"app.py\"]\nEOF",
+      "trivy config -q --severity HIGH,CRITICAL --exit-code 1 /root/build; echo $?",
+      "trivy fs -q --scanners secret /root/build"
+    ],
+    "explanation": "Most image risk is decided in the Dockerfile:\n\n- **Base image**: an unpinned `FROM python` changes underneath you and drags in a full OS with compilers. A pinned slim or distroless base shrinks the attack surface and the vulnerability count.\n- **Secrets**: anything in `ENV`, `ARG` or a copied file ends up in a layer and in `docker history`, readable by everyone who can pull the image. Use runtime Secrets, or BuildKit `--mount=type=secret` for build-time credentials.\n- **User**: without `USER`, the process runs as root inside the container; combined with any escape, that is root on the node. Use a numeric UID so `runAsNonRoot` can verify it.\n- **Hygiene**: `COPY` instead of `ADD` (no implicit downloads or extraction), `--no-install-recommends`, no SSH, a `HEALTHCHECK`.\n\nStatic checks (`trivy config`, hadolint) catch these in the pull request, before an image exists.",
+    "references": [
+      "https://docs.docker.com/build/building/best-practices/",
+      "https://trivy.dev/latest/docs/scanner/secret/",
+      "https://avd.aquasec.com/misconfig/dockerfile/"
+    ]
+  }
+]

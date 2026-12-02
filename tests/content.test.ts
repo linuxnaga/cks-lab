@@ -3,12 +3,15 @@ import { FLASHCARDS, LABS, QUESTIONS, getLab, labsByDomain, nextLab } from "@/li
 
 describe("content registry", () => {
   test("seed sizes", () => {
-    expect(LABS).toHaveLength(80);
+    expect(LABS).toHaveLength(200);
     expect(FLASHCARDS).toHaveLength(30);
     expect(QUESTIONS).toHaveLength(20);
     expect(labsByDomain(1)).toHaveLength(30);
     expect(labsByDomain(2)).toHaveLength(30);
-    expect(labsByDomain(3)).toHaveLength(20);
+    expect(labsByDomain(3)).toHaveLength(30);
+    expect(labsByDomain(4)).toHaveLength(40);
+    expect(labsByDomain(5)).toHaveLength(40);
+    expect(labsByDomain(6)).toHaveLength(30);
   });
 
   test("ids are unique", () => {

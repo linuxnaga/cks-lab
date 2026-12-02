@@ -363,11 +363,22 @@ const grep: Command = (ctx) => {
   const extended = ctx.argv[0] === "egrep";
   const a = parseArgs(ctx.argv.slice(1), {
     bool: ["i", "v", "n", "c", "r", "R", "l", "L", "E", "F", "o", "w", "q", "s", "h", "H", "x"],
-    string: ["e", "A", "B", "C", "m", "include"],
+    string: ["e", "A", "B", "C", "m", "include", "f"],
   });
-  const patterns = a.multi.e?.length ? a.multi.e : a.positional.length ? [a.positional.shift()!] : [];
-  if (!patterns.length) return fail("Usage: grep [OPTION]... PATTERNS [FILE]...", 2);
-  const regexes = patterns.map((p) => toRegex(a.flags.x ? `^(?:${p})$` : p, { fixed: !!a.flags.F, ignoreCase: !!a.flags.i, word: !!a.flags.w, extended: extended || !!a.flags.E || !!a.flags.x }));
+  let patterns = a.multi.e?.length ? a.multi.e : [];
+  if (a.multi.f?.length) {
+    for (const f of a.multi.f) {
+      const p = abs(ctx, f);
+      if (!ctx.rt.vfs.isFile(p)) return fail(`grep: ${f}: No such file or directory`, 2);
+      patterns = [...patterns, ...ctx.rt.vfs.read(p).split("\n").filter((l) => l !== "")];
+    }
+  } else if (!patterns.length && a.positional.length) patterns = [a.positional.shift()!];
+  if (!patterns.length && !a.multi.f?.length) return fail("Usage: grep [OPTION]... PATTERNS [FILE]...", 2);
+  const regexes = patterns.map((p) =>
+    a.flags.F && a.flags.x
+      ? { test: (l: string) => (a.flags.i ? l.toLowerCase() === p.toLowerCase() : l === p) }
+      : toRegex(a.flags.x ? `^(?:${p})$` : p, { fixed: !!a.flags.F, ignoreCase: !!a.flags.i, word: !!a.flags.w, extended: extended || !!a.flags.E || !!a.flags.x }),
+  );
   const matchLine = (l: string) => regexes.some((r) => r.test(l)) !== !!a.flags.v;
   const after = Number(a.flags.A ?? a.flags.C ?? 0);
   const before = Number(a.flags.B ?? a.flags.C ?? 0);
@@ -411,6 +422,10 @@ const grep: Command = (ctx) => {
       count++;
       if (a.flags.o && !a.flags.v) {
         for (const r of regexes) {
+          if (!(r instanceof RegExp)) {
+            emit.push(`${showName ? src.name + ":" : ""}${a.flags.n ? i + 1 + ":" : ""}${ls[i]}`);
+            continue;
+          }
           const g = new RegExp(r.source, r.flags + "g");
           for (const m of ls[i].matchAll(g)) emit.push(`${showName ? src.name + ":" : ""}${a.flags.n ? i + 1 + ":" : ""}${m[0]}`);
         }
@@ -805,6 +820,7 @@ const find: Command = (ctx) => {
   if (!roots.length) roots.push(".");
   const preds: ((p: string) => boolean)[] = [];
   let maxDepth = Infinity;
+  let exec: { cmd: string[]; batch: boolean } | undefined;
   for (; i < args.length; i++) {
     const a = args[i];
     const v = args[i + 1];
@@ -820,7 +836,7 @@ const find: Command = (ctx) => {
       i++;
     } else if (a === "-perm") {
       const raw = v.replace(/^[-/]/, "");
-      const sym: Record<string, string> = { "u=s": "4000", "g=s": "2000", "u+s": "4000", "g+s": "2000", "o=t": "1000", "+t": "1000" };
+      const sym: Record<string, string> = { "u=s": "4000", "g=s": "2000", "u+s": "4000", "g+s": "2000", "o=t": "1000", "+t": "1000", "o+w": "0002", "o=w": "0002", "g+w": "0020", "g=w": "0020", "o+x": "0001", "a+w": "0222" };
       const want = (sym[raw] ?? raw).padStart(4, "0").slice(-4);
       preds.push((p) => {
         const mode = ctx.rt.vfs.stat(p)!.mode.padStart(4, "0").slice(-4);
@@ -832,6 +848,18 @@ const find: Command = (ctx) => {
     } else if (a === "-user") {
       preds.push((p) => ctx.rt.vfs.stat(p)!.owner.split(":")[0] === v);
       i++;
+    } else if (a === "-group") {
+      preds.push((p) => ctx.rt.vfs.stat(p)!.owner.split(":")[1] === v);
+      i++;
+    } else if (a === "-nouser" || a === "-nogroup") {
+      const db = ctx.rt.vfs.isFile(a === "-nouser" ? "/etc/passwd" : "/etc/group") ? ctx.rt.vfs.read(a === "-nouser" ? "/etc/passwd" : "/etc/group") : "";
+      const names = new Set(db.split("\n").filter(Boolean).flatMap((l) => [l.split(":")[0], l.split(":")[2]]));
+      preds.push((p) => !names.has(ctx.rt.vfs.stat(p)!.owner.split(":")[a === "-nouser" ? 0 : 1]));
+    } else if (a === "-exec") {
+      const end = args.findIndex((x, k) => k > i && (x === ";" || x === "\\;" || x === "+"));
+      if (end < 0) return fail("find: missing argument to `-exec'");
+      exec = { cmd: args.slice(i + 1, end), batch: args[end] === "+" };
+      i = end;
     } else if (a === "-newer" || a === "-mmin" || a === "-mtime") {
       i++;
     }
@@ -846,6 +874,18 @@ const find: Command = (ctx) => {
       if (depth > maxDepth) continue;
       if (preds.every((f) => f(x))) out.push(r === "." ? (x === p ? "." : "." + x.slice(p === "/" ? 0 : p.length)) : p === "/" && r.startsWith("/") ? x : r.replace(/\/$/, "") + x.slice(p.length));
     }
+  }
+  if (exec) {
+    const q = (x: string) => (/[\s'"$]/.test(x) ? `'${x.replace(/'/g, "'\\''")}'` : x);
+    const runs = exec.batch ? [exec.cmd.flatMap((c) => (c === "{}" ? out : [c]))] : out.map((m) => exec!.cmd.map((c) => c.replace(/\{\}/g, m)));
+    let text = "";
+    let code = 0;
+    for (const argv of runs) {
+      const res = ctx.run(argv.map(q).join(" "));
+      text += res.output;
+      if (res.code) code = 1;
+    }
+    return { stdout: text, code };
   }
   return ok(joinLines(out));
 };
@@ -901,7 +941,7 @@ const xargs: Command = (ctx) => {
 };
 
 const which: Command = (ctx) => {
-  const map: Record<string, string> = { kubectl: "/usr/bin/kubectl", kubelet: "/usr/bin/kubelet", kubeadm: "/usr/bin/kubeadm", "kube-bench": "/usr/local/bin/kube-bench", trivy: "/usr/local/bin/trivy", falco: "/usr/bin/falco", crictl: "/usr/bin/crictl", apparmor_parser: "/usr/sbin/apparmor_parser", openssl: "/usr/bin/openssl", containerd: "/usr/bin/containerd", runc: "/usr/sbin/runc" };
+  const map: Record<string, string> = { kubectl: "/usr/bin/kubectl", kubelet: "/usr/bin/kubelet", kubeadm: "/usr/bin/kubeadm", "kube-bench": "/usr/local/bin/kube-bench", trivy: "/usr/local/bin/trivy", kubesec: "/usr/local/bin/kubesec", cosign: "/usr/local/bin/cosign", hadolint: "/usr/local/bin/hadolint", "kube-linter": "/usr/local/bin/kube-linter", jq: "/usr/bin/jq", falco: "/usr/bin/falco", crictl: "/usr/bin/crictl", apparmor_parser: "/usr/sbin/apparmor_parser", openssl: "/usr/bin/openssl", containerd: "/usr/bin/containerd", runc: "/usr/sbin/runc" };
   let out = "";
   let code = 0;
   for (const n of ctx.argv.slice(1)) {
@@ -931,7 +971,7 @@ const help: Command = () =>
       C.bold("CKS Mock Node - available commands"),
       "",
       `${C.cyan("Kubernetes")}   kubectl (k), kubeadm, kubelet, crictl, etcdctl`,
-      `${C.cyan("Security")}     kube-bench, trivy, falco, apparmor_parser, aa-status, aa-enforce, aa-complain, openssl, sha256sum, sha512sum`,
+      `${C.cyan("Security")}     kube-bench, trivy, kubesec, kube-linter, cosign, hadolint, falco, apparmor_parser, aa-status, aa-enforce, aa-complain, openssl, sha256sum, sha512sum`,
       `${C.cyan("System")}       systemctl, journalctl, service, ps, ss, netstat, curl, wget, nc, apt, dpkg, reboot`,
       `${C.cyan("Host")}         sysctl, lsmod, modprobe, rmmod, ufw, useradd, usermod, userdel, gpasswd, passwd, chage, getent, id, sudo -l, visudo -c, sshd -T`,
       `${C.cyan("Files")}        ls, cat, cd, pwd, mkdir, touch, rm, cp, mv, chmod, chown, stat, find, tree, vi, vim, nano`,
@@ -965,7 +1005,78 @@ const tree: Command = (ctx) => {
   return ok(out.join("\n") + `\n\n${dirs} directories, ${files} files\n`);
 };
 
+/** `test` / `[`: file, string and integer tests with `!`, `-a` and `-o`. */
+const testCmd: Command = (ctx) => {
+  let args = ctx.argv.slice(1);
+  if (ctx.argv[0] === "[") {
+    if (args[args.length - 1] !== "]") return fail("-bash: [: missing `]'", 2);
+    args = args.slice(0, -1);
+  }
+  const node = (p: string) => ctx.rt.vfs.stat(abs(ctx, p));
+  const unary = (op: string, v: string): boolean | undefined => {
+    const n = node(v);
+    switch (op) {
+      case "-e":
+        return !!n;
+      case "-f":
+        return n?.type === "file";
+      case "-d":
+        return n?.type === "dir";
+      case "-s":
+        return n?.type === "file" && n.content.length > 0;
+      case "-x":
+        return !!n && (parseInt(n.mode, 8) & 0o111) !== 0;
+      case "-r":
+      case "-w":
+        return !!n;
+      case "-z":
+        return v.length === 0;
+      case "-n":
+        return v.length > 0;
+      default:
+        return undefined;
+    }
+  };
+  const one = (xs: string[]): boolean => {
+    if (xs[0] === "!") return !one(xs.slice(1));
+    if (xs.length === 0) return false;
+    if (xs.length === 1) return xs[0].length > 0;
+    if (xs.length === 2) return unary(xs[0], xs[1]) ?? false;
+    const [a, op, b] = xs;
+    const na = Number(a);
+    const nb = Number(b);
+    switch (op) {
+      case "=":
+      case "==":
+        return a === b;
+      case "!=":
+        return a !== b;
+      case "-eq":
+        return na === nb;
+      case "-ne":
+        return na !== nb;
+      case "-gt":
+        return na > nb;
+      case "-ge":
+        return na >= nb;
+      case "-lt":
+        return na < nb;
+      case "-le":
+        return na <= nb;
+      default:
+        return false;
+    }
+  };
+  const or = args.indexOf("-o");
+  if (or > 0) return { code: one(args.slice(0, or)) || one(args.slice(or + 1)) ? 0 : 1 };
+  const and = args.indexOf("-a");
+  if (and > 0 && args.length > 3) return { code: one(args.slice(0, and)) && one(args.slice(and + 1)) ? 0 : 1 };
+  return { code: one(args) ? 0 : 1 };
+};
+
 export const CORE_COMMANDS: Record<string, Command> = {
+  test: testCmd,
+  "[": testCmd,
   echo,
   printf,
   cat,

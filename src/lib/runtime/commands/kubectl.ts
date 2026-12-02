@@ -11,7 +11,16 @@ import { K8S_VERSION, NODE_IP } from "../control-plane";
 import { decodePem, fromBase64, makeCert, toBase64 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { canResolveDns, EXTERNAL_HOSTS } from "../network";
-import { confinementOf } from "../confinement";
+import { capHex, confinementOf } from "../confinement";
+import { KERNEL_RELEASE } from "../host";
+import { lookupImage } from "../images";
+
+/** The OCI runtime handler a pod runs with (runc unless its RuntimeClass names another). */
+function runtimeHandler(ctx: CmdCtx, pod: K8sObject): string {
+  const rc = (pod.spec as Record<string, unknown> | undefined)?.runtimeClassName as string | undefined;
+  if (!rc) return "runc";
+  return String((ctx.rt.cluster.get("RuntimeClass", rc) as Record<string, unknown> | undefined)?.handler ?? "runc");
+}
 
 type Spec = Record<string, unknown>;
 
@@ -212,6 +221,35 @@ function rows(ctx: CmdCtx, info: KindInfo, objs: K8sObject[], wide: boolean, wit
     case "IngressClass":
       header = ["NAME", "CONTROLLER", "PARAMETERS", "AGE"];
       body = objs.map((o) => [o.metadata.name, String((o.spec as Spec)?.controller ?? ""), "<none>", a(o)]);
+      break;
+    case "PeerAuthentication":
+      header = ["NAME", "MODE", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((((o.spec as Spec | undefined)?.mtls as Spec | undefined)?.mode) ?? ""), a(o)]);
+      break;
+    case "AuthorizationPolicy":
+      header = ["NAME", "ACTION", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String(((o.spec as Spec | undefined)?.action as string | undefined) ?? "ALLOW"), a(o)]);
+      break;
+    case "ValidatingAdmissionPolicy":
+      header = ["NAME", "VALIDATIONS", "PARAMKIND", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((((o.spec as Spec | undefined)?.validations as unknown[]) ?? []).length), "<unset>", a(o)]);
+      break;
+    case "ValidatingAdmissionPolicyBinding":
+      header = ["NAME", "POLICYNAME", "PARAMREF", "AGE"];
+      body = objs.map((o) => [o.metadata.name, String((o.spec as Spec | undefined)?.policyName ?? ""), "<unset>", a(o)]);
+      break;
+    case "ResourceQuota":
+      header = ["NAME", "REQUEST", "LIMIT", "AGE"];
+      body = objs.map((o) => {
+        const st = ((o as Spec).status ?? {}) as { hard?: Record<string, string>; used?: Record<string, string> };
+        const keys = Object.keys(st.hard ?? {});
+        const fmt = (ks: string[]) => ks.map((k) => `${k}: ${st.used?.[k] ?? "0"}/${st.hard?.[k]}`).join(", ");
+        return [o.metadata.name, fmt(keys.filter((k) => !k.startsWith("limits."))), fmt(keys.filter((k) => k.startsWith("limits."))), a(o)];
+      });
+      break;
+    case "LimitRange":
+      header = ["NAME", "CREATED AT"];
+      body = objs.map((o) => [o.metadata.name, String(o.metadata.creationTimestamp)]);
       break;
     case "RuntimeClass":
       header = ["NAME", "HANDLER", "AGE"];
@@ -474,6 +512,22 @@ function describe(ctx: CmdCtx, o: K8sObject): string {
         });
       } else lines.push("  Not affecting egress traffic");
       lines.push(`  Policy Types: ${types.join(", ")}`);
+      break;
+    }
+    case "ResourceQuota": {
+      const st = ((o as Spec).status ?? {}) as { hard?: Record<string, string>; used?: Record<string, string> };
+      const keys = Object.keys(st.hard ?? {}).sort();
+      const w = Math.max(8, ...keys.map((k) => k.length));
+      lines.push(`${"Resource".padEnd(w)}  Used  Hard`, `${"--------".padEnd(w)}  ----  ----`, ...keys.map((k) => `${k.padEnd(w)}  ${(st.used?.[k] ?? "0").padEnd(4)}  ${st.hard?.[k]}`));
+      break;
+    }
+    case "LimitRange": {
+      lines.push("Type        Resource  Min  Max  Default Request  Default Limit  Max Limit/Request Ratio", "----        --------  ---  ---  ---------------  -------------  -----------------------");
+      for (const l of (spec.limits as Spec[]) ?? []) {
+        const pick = (f: string, r: string) => String(((l[f] as Record<string, string> | undefined) ?? {})[r] ?? "-");
+        const res = [...new Set(["min", "max", "default", "defaultRequest"].flatMap((f) => Object.keys((l[f] as object | undefined) ?? {})))];
+        for (const r of res) lines.push(`${String(l.type ?? "Container").padEnd(12)}${r.padEnd(10)}${pick("min", r).padEnd(5)}${pick("max", r).padEnd(5)}${pick("defaultRequest", r).padEnd(17)}${pick("default", r).padEnd(15)}-`);
+      }
       break;
     }
     case "Secret": {
@@ -985,7 +1039,16 @@ function kRun(ctx: CmdCtx, a: ParsedArgs): CmdResult {
     if (a.flags.command) container.command = tail;
     else container.args = tail;
   }
-  const pod: K8sObject = { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: nsOf(a), labels }, spec: { containers: [container], dnsPolicy: "ClusterFirst", restartPolicy: (a.flags.restart as string) || "Always" } };
+  let pod: K8sObject = { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: nsOf(a), labels }, spec: { containers: [container], dnsPolicy: "ClusterFirst", restartPolicy: (a.flags.restart as string) || "Always" } };
+  if (typeof a.flags.overrides === "string") {
+    let patch: unknown;
+    try {
+      patch = JSON.parse(a.flags.overrides);
+    } catch (e) {
+      return fail(`error: unable to parse "${a.flags.overrides}": ${(e as Error).message}`);
+    }
+    pod = deepMerge(pod, patch);
+  }
   const res = emit(ctx, a, pod);
   if (res.code === 0 && !a.flags["dry-run"] && res.stdout) res.stdout = res.stdout.replace(/^pod\/(\S+) created/, "pod/$1 created");
   return res;
@@ -1033,6 +1096,7 @@ function mutate(ctx: CmdCtx, a: ParsedArgs, verb: "label" | "annotate"): CmdResu
   const changes = pos;
   if (!changes.length) return fail(`error: at least one ${verb === "label" ? "label" : "annotation"} update is required`);
   let out = "";
+  let warn = "";
   for (const n of names) {
     const o = ctx.rt.cluster.get(info.kind, n, ns);
     if (!o) return fail(notFound(info, n));
@@ -1053,14 +1117,17 @@ function mutate(ctx: CmdCtx, a: ParsedArgs, verb: "label" | "annotate"): CmdResu
       map[k] = v;
     }
     c.metadata[field] = map;
+    const dry = a.flags["dry-run"] as string | undefined;
     try {
-      ctx.rt.cluster.update(c);
+      if (dry === "server" || dry === "client") {
+        if (dry === "server" && info.kind === "Namespace") warn += ctx.rt.cluster.namespaceLabelWarnings(c, o).map((w) => w + "\n").join("");
+      } else warn += ctx.rt.cluster.update(c).warnings.map((w) => w + "\n").join("");
     } catch (e) {
-      return fail((e as Error).message);
+      return { stdout: out, stderr: warn + (e as Error).message + "\n", code: 1 };
     }
-    out += `${qualified(info)}/${n} ${verb === "label" ? "labeled" : "annotated"}\n`;
+    out += `${qualified(info)}/${n} ${verb === "label" ? "labeled" : "annotated"}${dry === "server" ? " (server dry run)" : dry === "client" ? " (dry run)" : ""}\n`;
   }
-  return ok(out);
+  return { stdout: out, stderr: warn, code: 0 };
 }
 
 function kPatch(ctx: CmdCtx, a: ParsedArgs): CmdResult {
@@ -1168,6 +1235,52 @@ function podReadOnly(pod: K8sObject, container: Spec): boolean {
   return ((container.securityContext as Spec | undefined)?.readOnlyRootFilesystem ?? false) === true;
 }
 
+const READERS = new Set(["cat", "tar", "head", "tail", "less", "more", "grep", "md5sum", "sha256sum", "strings", "base64", "od", "xxd"]);
+const WRITERS = new Set(["touch", "tee"]);
+
+/** Syscall events Falco would see for `kubectl exec`: the execve, and files opened for reading or writing. */
+function execEvents(ctx: CmdCtx, pod: K8sObject, container: Spec, cmd: string[], interactive: boolean, uid: number): Record<string, string | number | boolean>[] {
+  const status = ((pod as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined;
+  const cid = String(status?.find((x) => x.name === container.name)?.containerID ?? "").replace("containerd://", "").slice(0, 12) || shortHash(pod.metadata.name + String(container.name), 12);
+  const image = String(container.image ?? "");
+  const [repo, tag] = image.includes("@") ? [image.split("@")[0].replace(/:[^/:]+$/, ""), image.split("@")[0].match(/:([^/:]+)$/)?.[1] ?? ""] : [image.replace(/:[^/:]+$/, ""), image.match(/:([^/:]+)$/)?.[1] ?? "latest"];
+  const n = (ctx.rt.state.falcoEvents ?? []).length;
+  const d = new Date(ctx.rt.clock());
+  const pad = (x: number, w = 2) => String(x).padStart(w, "0");
+  const base = {
+    "user.name": uid === 0 ? "root" : "<NA>",
+    "user.uid": uid,
+    "user.loginuid": -1,
+    "container.id": cid,
+    "container.name": String(container.name),
+    "container.image.repository": repo,
+    "container.image.tag": tag,
+    "k8s.ns.name": String(pod.metadata.namespace),
+    "k8s.pod.name": pod.metadata.name,
+  };
+  const at = (i: number) => {
+    const ns = (n + i + 1) * 1_000_217;
+    return { "evt.time": `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(ns % 1_000_000_000, 9)}`, "evt.datetime": `${d.toISOString().slice(0, 19)}.${pad(ns % 1_000_000_000, 9)}Z` };
+  };
+  const events: Record<string, string | number | boolean>[] = [];
+  const name = (cmd[0] ?? "").split("/").pop() ?? "";
+  const exe = cmd[0]?.startsWith("/") ? cmd[0] : `/${["sh", "bash", "dash", "ash"].includes(name) ? "bin" : "usr/bin"}/${name}`;
+  events.push({ ...base, ...at(0), "evt.type": "execve", "evt.dir": "<", "proc.name": name, "proc.exepath": exe, "proc.cmdline": [name, ...cmd.slice(1)].join(" "), "proc.pname": "runc", "proc.tty": interactive ? 34816 : 0 });
+  const open = (path: string, write: boolean, i: number) => ({ ...base, ...at(i), "evt.type": "openat", "evt.dir": "<", "evt.is_open_read": !write, "evt.is_open_write": write, "fd.typechar": "f", "fd.num": 3, "fd.name": path, "proc.name": name, "proc.exepath": exe, "proc.cmdline": [name, ...cmd.slice(1)].join(" "), "proc.pname": "runc", "proc.tty": interactive ? 34816 : 0 });
+  const args = cmd.slice(1);
+  const redirect = args.findIndex((x) => x === ">" || x === ">>");
+  const files = (redirect >= 0 ? args.slice(0, redirect) : args).filter((x) => x.startsWith("/") && !x.startsWith("/proc/") && !x.startsWith("/dev/"));
+  let i = 1;
+  if (READERS.has(name)) for (const f of name === "grep" ? files.slice(-1) : files) events.push(open(f, false, i++));
+  if (WRITERS.has(name)) for (const f of files) events.push(open(f, true, i++));
+  if ((name === "cp" || name === "mv") && files.length >= 2) {
+    events.push(open(files[0], false, i++));
+    events.push(open(files[files.length - 1], true, i++));
+  }
+  if (redirect >= 0 && args[redirect + 1]?.startsWith("/") && !args[redirect + 1].startsWith("/dev/")) events.push(open(args[redirect + 1], true, i++));
+  return events;
+}
+
 function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefined, cmd: string[], interactive: boolean): CmdResult {
   const containers = ((pod.spec as Spec).containers as Spec[]) ?? [];
   const container = containerName ? containers.find((c) => c.name === containerName) : containers[0];
@@ -1175,14 +1288,49 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
   if (podStatus(pod) !== "Running") return fail(`error: unable to upgrade connection: container not found ("${container.name}")`);
   const [bin, ...args] = cmd;
   if (!bin) return fail("error: you must specify at least one command for the container");
+  // Distroless and static images ship no shell or userland at all.
+  if (/(^|\/)distroless\/|cgr\.dev\/chainguard\/static|(^|\/)scratch(:|$)/.test(String(container.image ?? "")) || lookupImage(String(container.image ?? ""))?.os === "distroless") {
+    return fail(`error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "${shortHash(bin, 8)}": OCI runtime exec failed: exec failed: unable to start container process: exec: "${bin}": executable file not found in $PATH: unknown`, 126);
+  }
   const spec = pod.spec as Spec;
   const sa = String(spec.serviceAccountName ?? "default");
   const saObj = ctx.rt.cluster.get("ServiceAccount", sa, pod.metadata.namespace);
   const automount = spec.automountServiceAccountToken ?? (saObj as Spec | undefined)?.automountServiceAccountToken ?? true;
   const sc = (container.securityContext ?? {}) as Spec;
   const podSc = (spec.securityContext ?? {}) as Spec;
-  const uid = Number(sc.runAsUser ?? podSc.runAsUser ?? 0);
+  const conf = confinementOf(ctx.rt, pod, container);
+  const uid = conf.uid;
+  const gid = Number(sc.runAsGroup ?? podSc.runAsGroup ?? uid);
+  const extraGroups = [...(podSc.fsGroup !== undefined ? [Number(podSc.fsGroup)] : []), ...(((podSc.supplementalGroups as number[] | undefined) ?? []).map(Number))];
+  const aaLabel = conf.apparmor.profile === "unconfined" || !conf.apparmor.mode ? "unconfined\n" : `${conf.apparmor.profile} (${conf.apparmor.mode})\n`;
+  const procStatus = [
+    `Name:\t${(container.command as string[] | undefined)?.[0]?.split("/").pop() ?? (String(container.image).includes("nginx") ? "nginx" : "sleep")}`,
+    "Umask:\t0022",
+    "State:\tS (sleeping)",
+    "Tgid:\t1",
+    "Pid:\t1",
+    "PPid:\t0",
+    `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`,
+    `Gid:\t${gid}\t${gid}\t${gid}\t${gid}`,
+    `Groups:\t${[...new Set(extraGroups)].join(" ")}`,
+    `CapInh:\t0000000000000000`,
+    `CapPrm:\t${capHex(conf.caps.effective)}`,
+    `CapEff:\t${capHex(conf.caps.effective)}`,
+    `CapBnd:\t${capHex(conf.caps.bounding)}`,
+    `CapAmb:\t0000000000000000`,
+    `NoNewPrivs:\t${conf.noNewPrivs ? 1 : 0}`,
+    `Seccomp:\t${conf.seccomp.type === "Unconfined" ? 0 : 2}`,
+    `Seccomp_filters:\t${conf.seccomp.type === "Unconfined" ? 0 : 1}`,
+    "Speculation_Store_Bypass:\tthread vulnerable",
+    "",
+  ].join("\n");
   const files: Record<string, string> = {
+    "/proc/1/status": procStatus,
+    "/proc/self/status": procStatus,
+    "/proc/1/attr/current": aaLabel,
+    "/proc/self/attr/current": aaLabel,
+    "/proc/1/attr/apparmor/current": aaLabel,
+    "/proc/self/attr/apparmor/current": aaLabel,
     "/etc/hostname": `${pod.metadata.name}\n`,
     "/etc/os-release": 'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n',
     "/etc/passwd": "root:x:0:0:root:/root:/bin/sh\nnginx:x:101:101:nginx user:/nonexistent:/bin/false\n",
@@ -1199,25 +1347,46 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
     const cmv = vol?.configMap as Spec | undefined;
     if (sec) {
       const s = ctx.rt.cluster.get("Secret", String(sec.secretName), pod.metadata.namespace) as Spec | undefined;
-      for (const [k, v] of Object.entries((s?.data as Record<string, string>) ?? {})) files[`${vm.mountPath}/${k}`] = fromBase64(v);
+      const items = sec.items as { key: string; path: string }[] | undefined;
+      for (const [k, v] of Object.entries((s?.data as Record<string, string>) ?? {})) {
+        const item = items?.find((i) => i.key === k);
+        if (items && !item) continue;
+        files[`${vm.mountPath}/${item?.path ?? k}`] = fromBase64(v);
+      }
     }
     if (cmv) {
       const c = ctx.rt.cluster.get("ConfigMap", String(cmv.name), pod.metadata.namespace) as Spec | undefined;
-      for (const [k, v] of Object.entries((c?.data as Record<string, string>) ?? {})) files[`${vm.mountPath}/${k}`] = v;
+      const items = cmv.items as { key: string; path: string }[] | undefined;
+      for (const [k, v] of Object.entries((c?.data as Record<string, string>) ?? {})) {
+        const item = items?.find((i) => i.key === k);
+        if (items && !item) continue;
+        files[`${vm.mountPath}/${item?.path ?? k}`] = v;
+      }
     }
   }
   const env: Record<string, string> = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOSTNAME: pod.metadata.name, KUBERNETES_SERVICE_HOST: "10.96.0.1", KUBERNETES_SERVICE_PORT: "443" };
+  const dataOf = (kind: "Secret" | "ConfigMap", name: unknown): Record<string, string> => {
+    const o = ctx.rt.cluster.get(kind, String(name), pod.metadata.namespace) as Spec | undefined;
+    const data = (o?.data as Record<string, string> | undefined) ?? {};
+    return kind === "Secret" ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, fromBase64(v)])) : data;
+  };
+  for (const f of (container.envFrom as Spec[]) ?? []) {
+    const cm = f.configMapRef as Spec | undefined;
+    const sr = f.secretRef as Spec | undefined;
+    const data = cm ? dataOf("ConfigMap", cm.name) : sr ? dataOf("Secret", sr.name) : {};
+    for (const [k, v] of Object.entries(data)) env[`${f.prefix ?? ""}${k}`] = v;
+  }
   for (const e of (container.env as Spec[]) ?? []) {
     if (e.value !== undefined) env[String(e.name)] = String(e.value);
-    const ref = (e.valueFrom as Spec | undefined)?.secretKeyRef as Spec | undefined;
+    const vf = e.valueFrom as Spec | undefined;
+    const ref = (vf?.secretKeyRef ?? vf?.configMapKeyRef) as Spec | undefined;
     if (ref) {
-      const s = ctx.rt.cluster.get("Secret", String(ref.name), pod.metadata.namespace) as Spec | undefined;
-      const v = (s?.data as Record<string, string> | undefined)?.[String(ref.key)];
-      if (v) env[String(e.name)] = fromBase64(v);
+      const v = dataOf(vf?.secretKeyRef ? "Secret" : "ConfigMap", ref.name)[String(ref.key)];
+      if (v !== undefined) env[String(e.name)] = v;
     }
   }
   const src = { pod };
-  const conf = confinementOf(ctx.rt, pod, container);
+  ctx.rt.recordFalcoEvents(execEvents(ctx, pod, container, cmd, interactive, uid));
   const store = ctx.rt.cluster.containerRuntime(pod).files;
   Object.assign(files, store);
   const sys = conf.syscall(bin.split("/").pop()!);
@@ -1225,7 +1394,9 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
   const target = args.filter((x) => !x.startsWith("-"))[0] ?? "";
   const eperm = (msg: string) => fail(`${msg}: Operation not permitted`);
   const writable = ((spec.volumes as Spec[]) ?? []).filter((v) => v.emptyDir).map((v) => ((container.volumeMounts as Spec[]) ?? []).find((m) => m.name === v.name)?.mountPath).filter(Boolean) as string[];
-  const readOnly = (path: string) => podReadOnly(pod, container) && !writable.some((w) => path === w || path.startsWith(w.replace(/\/$/, "") + "/"));
+  const under = (path: string, dir: string) => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/");
+  const roMounts = ((container.volumeMounts as Spec[]) ?? []).filter((m) => m.readOnly === true || ((spec.volumes as Spec[]) ?? []).some((v) => v.name === m.name && (v.secret || v.configMap || v.projected || v.downwardAPI))).map((m) => String(m.mountPath));
+  const readOnly = (path: string) => roMounts.some((d) => under(path, d)) || (podReadOnly(pod, container) && !writable.some((w) => under(path, w)));
   const procSys = (path: string) => (path.startsWith("/proc/sys/") ? path.slice(10).replace(/\//g, ".") : undefined);
   /** Shared checks for a write to `path`; returns the error to print, if any. */
   const writeError = (path: string, denied: (reason: string) => string): string | undefined => {
@@ -1289,11 +1460,50 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       if (!kids.size) return fail(`ls: cannot access '${dir}': No such file or directory`, 2);
       return ok([...kids].sort().join("\n") + "\n");
     }
-    case "env":
     case "printenv":
+      if (args.length) {
+        const vals = args.filter((k) => k in env).map((k) => env[k]);
+        return vals.length === args.length ? ok(vals.join("\n") + "\n") : { stdout: vals.length ? vals.join("\n") + "\n" : "", code: 1 };
+      }
       return ok(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-    case "id":
-      return ok(uid === 0 ? "uid=0(root) gid=0(root) groups=0(root)\n" : `uid=${uid} gid=${Number(sc.runAsGroup ?? podSc.runAsGroup ?? uid)} groups=${Number(sc.runAsGroup ?? podSc.runAsGroup ?? uid)}\n`);
+    case "env":
+      return ok(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+    case "id": {
+      const name = (n: number) => (n === 0 ? "0(root)" : n === 101 && String(container.image).includes("nginx") ? "101(nginx)" : String(n));
+      const groups = extraGroups.length ? [...new Set(extraGroups)] : [gid];
+      return ok(`uid=${name(uid)} gid=${name(gid)} groups=${groups.map(name).join(",")}\n`);
+    }
+    case "ping": {
+      const host = args.filter((x) => !x.startsWith("-") && !/^\d+$/.test(x) || /^\d+\.\d+\.\d+\.\d+$/.test(x))[0] ?? "";
+      if (!host) return fail("ping: usage error: Destination address required", 2);
+      if (!conf.caps.effective.includes("NET_RAW") && uid === 0) return fail("ping: permission denied (are you root?)", 2);
+      if (uid !== 0) {
+        const [lo, hi] = (conf.sysctl("net.ipv4.ping_group_range") ?? "1\t0").split(/\s+/).map(Number);
+        if (!(gid >= lo && gid <= hi)) return fail("ping: socket: Operation not permitted", 2);
+      }
+      return ok(`PING ${host} (${host}): 56 data bytes\n64 bytes from ${host}: seq=0 ttl=64 time=0.081 ms\n\n--- ${host} ping statistics ---\n1 packets transmitted, 1 packets received, 0% packet loss\nround-trip min/avg/max = 0.081/0.081/0.081 ms\n`);
+    }
+    case "chown": {
+      const path = args.filter((x) => !x.startsWith("-"))[1] ?? "";
+      if (!path) return fail("chown: missing operand");
+      if (readOnly(path)) return fail(`chown: changing ownership of '${path}': Read-only file system`);
+      if (!conf.caps.effective.includes("CHOWN") || sys === "errno") return fail(`chown: changing ownership of '${path}': Operation not permitted`);
+      if (files[path] === undefined && !["/tmp", "/etc", "/usr", "/bin"].includes(path)) return fail(`chown: cannot access '${path}': No such file or directory`);
+      return ok();
+    }
+    case "uname": {
+      const handler = runtimeHandler(ctx, pod);
+      const release = handler === "runsc" ? "4.4.0" : handler.startsWith("kata") ? "6.1.62" : KERNEL_RELEASE;
+      if (args.includes("-r")) return ok(release + "\n");
+      return ok(args.includes("-a") ? `Linux ${pod.metadata.name} ${release} #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux\n` : "Linux\n");
+    }
+    case "dmesg": {
+      if (runtimeHandler(ctx, pod) === "runsc") return ok("[    0.000000] Starting gVisor...\n[    0.512379] Checking naughty and nice process list...\n[    0.972146] Waiting for children...\n[    1.205543] Creating bureaucratic processes...\n[    1.642110] Setting up VFS...\n[    2.011385] Ready!\n");
+      if (runtimeHandler(ctx, pod).startsWith("kata")) return ok("[    0.000000] Linux version 6.1.62 (kata@kata-containers) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) #1 SMP\n[    0.000000] Command line: tsc=reliable no_timer_check rcupdate.rcu_expedited=1 console=hvc0 agent.log=debug\n[    0.000000] Hypervisor detected: KVM\n[    0.312004] virtio-fs: tag </kataShared> mounted\n");
+      const restrict = ctx.rt.state.sysctls?.["kernel.dmesg_restrict"] ?? "0";
+      if (!conf.privileged && (conf.seccomp.type !== "Unconfined" || restrict === "1" || !conf.caps.effective.length)) return fail("dmesg: klogctl: Operation not permitted");
+      return ok(`[    0.000000] Linux version ${KERNEL_RELEASE} (buildd@lcy02-amd64-051) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) #132-Ubuntu SMP\n[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-${KERNEL_RELEASE} root=/dev/sda1 ro console=ttyS0\n[    2.481920] EXT4-fs (sda1): mounted filesystem with ordered data mode\n[   14.120004] IPv6: ADDRCONF(NETDEV_CHANGE): cni0: link becomes ready\n`);
+    }
     case "whoami":
       return uid === 0 ? ok("root\n") : fail(`whoami: unknown uid ${uid}`);
     case "hostname":
@@ -1342,6 +1552,8 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       if (sys === "errno") return fail("unshare: unshare failed: Operation not permitted");
       const userNs = args.some((x) => x === "-r" || x === "-U" || x === "--user" || x === "--map-root-user");
       if (!userNs && !conf.privileged) return fail("unshare: unshare failed: Operation not permitted");
+      if (userNs && ctx.rt.state.sysctls?.["user.max_user_namespaces"] === "0") return fail("unshare: unshare failed: No space left on device");
+      if (userNs && !conf.privileged && ctx.rt.state.sysctls?.["kernel.unprivileged_userns_clone"] === "0") return fail("unshare: unshare failed: Operation not permitted");
       const inner = args.filter((x) => !x.startsWith("-"));
       if (!inner.length) return ok();
       if (inner[0] === "whoami") return ok("root\n");
@@ -1365,8 +1577,16 @@ function execInPod(ctx: CmdCtx, pod: K8sObject, containerName: string | undefine
       }
       return ok(out);
     }
-    case "ps":
-      return ok(`PID   USER     TIME  COMMAND\n    1 ${uid === 0 ? "root    " : String(uid).padEnd(8)}  0:00 ${String(container.image).includes("nginx") ? "nginx: master process nginx -g daemon off;" : (container.command as string[] | undefined)?.join(" ") ?? "sleep 3600"}\n`);
+    case "ps": {
+      const main = String(container.image).includes("nginx") ? "nginx: master process nginx -g daemon off;" : (container.command as string[] | undefined)?.join(" ") ?? "sleep 3600";
+      if (spec.hostPID === true) {
+        const host = ["/sbin/init", "/usr/lib/systemd/systemd-journald", "/usr/sbin/sshd -D", "/usr/bin/containerd", "/usr/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml", "etcd --data-dir=/var/lib/etcd", "kube-apiserver --advertise-address=172.30.1.2", "/usr/bin/containerd-shim-runc-v2 -namespace k8s.io"];
+        const rows = host.map((c, i) => `${String([1, 312, 702, 815, 1023, 1544, 1590, 2201][i]).padStart(5)} root      0:0${i % 3} ${c}`);
+        rows.push(`${String(4120).padStart(5)} ${uid === 0 ? "root    " : String(uid).padEnd(8)}  0:00 ${main}`);
+        return ok(`PID   USER     TIME  COMMAND\n${rows.join("\n")}\n`);
+      }
+      return ok(`PID   USER     TIME  COMMAND\n    1 ${uid === 0 ? "root    " : String(uid).padEnd(8)}  0:00 ${main}\n`);
+    }
     case "date":
       return ok(new Date(ctx.rt.clock()).toUTCString() + "\n");
     case "sleep":
@@ -1390,6 +1610,11 @@ function kLogs(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const custom = pod.metadata.annotations?.["cks.lab/logs"];
   if (custom) return ok(custom.endsWith("\n") ? custom : custom + "\n");
   const image = String((((pod.spec as Spec).containers as Spec[])?.[0]?.image) ?? "");
+  if (podStatus(pod) === "CrashLoopBackOff") {
+    const w = ((((pod as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined)?.[0]?.state as Spec | undefined)?.waiting as Spec | undefined;
+    const msg = String(w?.message ?? "");
+    if (msg.startsWith("nginx:")) return ok(`/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 ${msg.replace(/^nginx: \[emerg\] /, "[emerg] 1#1: ")}\n${msg}\n`);
+  }
   if (podStatus(pod) !== "Running") return fail(`Error from server (BadRequest): container "${(((pod.spec as Spec).containers as Spec[])?.[0]?.name) ?? ""}" in pod "${pod.metadata.name}" is waiting to start: ${podStatus(pod)}`);
   if (/nginx/.test(image)) return ok("/docker-entrypoint.sh: Configuration complete; ready for start up\n2026/01/15 09:00:01 [notice] 1#1: nginx/1.27.2\n2026/01/15 09:00:01 [notice] 1#1: start worker processes\n");
   if (/coredns/.test(image)) return ok(".:53\n[INFO] plugin/reload: Running configuration SHA512 = 591cf328cccc12bc490481273e738df59329c62c0b729d94e8b61db9961c2fa5\nCoreDNS-1.11.3\nlinux/amd64, go1.21.11, a6338e9\n");
@@ -1411,13 +1636,18 @@ function kEdit(ctx: CmdCtx, a: ParsedArgs): CmdResult {
 function kScale(ctx: CmdCtx, a: ParsedArgs): CmdResult {
   const targets = parseTargets(a.positional);
   if (typeof targets === "string") return fail(targets);
-  const { info, names } = targets[0];
-  const o = ctx.rt.cluster.get(info.kind, names[0], nsOf(a));
-  if (!o) return fail(notFound(info, names[0]));
-  const c = clone(o);
-  (c.spec as Spec).replicas = Number(a.flags.replicas ?? 1);
-  ctx.rt.cluster.update(c);
-  return ok(`${qualified(info)}/${names[0]} scaled\n`);
+  let out = "";
+  for (const { info, names } of targets) {
+    for (const name of names) {
+      const o = ctx.rt.cluster.get(info.kind, name, nsOf(a));
+      if (!o) return { stdout: out, stderr: notFound(info, name) + "\n", code: 1 };
+      const c = clone(o);
+      (c.spec as Spec).replicas = Number(a.flags.replicas ?? 1);
+      ctx.rt.cluster.update(c);
+      out += `${qualified(info)}/${name} scaled\n`;
+    }
+  }
+  return ok(out);
 }
 
 function kSet(ctx: CmdCtx, a: ParsedArgs): CmdResult {

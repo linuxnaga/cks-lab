@@ -54,6 +54,16 @@ export const DEFAULT_SYSCTLS: Record<string, string> = {
   "vm.swappiness": "60",
 };
 
+/** Kernel parameters the kubelet requires when protectKernelDefaults is true. */
+export const KUBELET_KERNEL_DEFAULTS: Record<string, string> = {
+  "vm.overcommit_memory": "1",
+  "vm.panic_on_oom": "0",
+  "kernel.panic": "10",
+  "kernel.panic_on_oops": "1",
+  "kernel.keys.root_maxkeys": "1000000",
+  "kernel.keys.root_maxbytes": "25000000",
+};
+
 /** Kernel modules that exist on the node, with their size and whether Kubernetes needs them. */
 export const MODULES: Record<string, { size: number; deps?: string; required?: boolean; path?: string; description?: string }> = {
   overlay: { size: 151552, required: true },

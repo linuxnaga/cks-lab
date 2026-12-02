@@ -71,4 +71,6 @@ export const COMMAND_SYSCALLS: Record<string, string[]> = {
   sleep: ["clock_nanosleep"],
   sysctl: ["openat", "read"],
   date: ["clock_gettime"],
+  ping: ["socket", "sendto"],
+  dmesg: ["syslog"],
 };

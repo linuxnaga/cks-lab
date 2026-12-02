@@ -9,16 +9,17 @@
 import YAML from "yaml";
 import type { ControlPlaneComponent, LabSetup } from "../types";
 import { Vfs, type VfsState, normalizePath } from "./vfs";
-import { Cluster, type ClusterState } from "./cluster";
+import { Cluster, IMAGE_POLICY_BACKENDS, type ClusterState, type ImagePolicy, type PodSecurityDefaults } from "./cluster";
 import { BASE_APPARMOR_PROFILES, binaryContent, buildBaseNode, DEFAULT_KUBELET_CONFIG } from "./base-image";
-import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, normalizeSysctlValue, type UfwState } from "./host";
+import { bootModules, bootSysctls, defaultUfw, DEFAULT_MODULES, DEFAULT_SYSCTLS, KUBELET_KERNEL_DEFAULTS, normalizeSysctlValue, type UfwState } from "./host";
 import { effectiveSshd, readSshdConfig } from "./sshd";
 import { parseApparmorProfile } from "./apparmor";
 import { CATALOG, defaultPackages, upstream, type InstalledPackage } from "./packages";
+import type { CosignEntry } from "./sigstore";
 import { BOOL_FLAGS, COMPONENTS, FILE_FLAGS, K8S_VERSION, KNOWN_FLAGS, MANIFEST_PATH, parseStaticPod } from "./control-plane";
 import { clone, type K8sObject } from "./k8s";
 import { Shell, type ExecOutcome } from "./shell";
-import type { FalcoEvent } from "./falco";
+import { alertJson, evaluateDetailed, loadRuleset, type FalcoAlert, type FalcoEvent } from "./falco";
 import { authorizeChain, parseSubject, type CanResult, type Subject } from "./rbac";
 
 export interface ServiceState {
@@ -39,6 +40,8 @@ export interface RuntimeState {
   vfs: VfsState;
   cluster: ClusterState;
   kubeletLoaded: Record<string, unknown>;
+  /** /etc/containerd/config.toml as containerd last loaded it (changes need a restart). */
+  containerdLoaded?: string;
   apparmor: Record<string, "enforce" | "complain">;
   services: Record<string, ServiceState>;
   history: string[];
@@ -47,6 +50,8 @@ export interface RuntimeState {
   aliases: Record<string, string>;
   hostname: string;
   falcoLoadedRules: string[];
+  /** falco.yaml and rule files as Falco loaded them at its last (re)start. */
+  falcoLoaded?: { config: Record<string, unknown>; files: { path: string; content: string }[] };
   falcoEvents: FalcoEvent[];
   startedAt: number;
   /** Installed Debian packages (absent in snapshots taken before packages existed). */
@@ -58,6 +63,8 @@ export interface RuntimeState {
   ufw?: UfwState;
   /** Rules of each loaded AppArmor profile, as the kernel enforces them. */
   apparmorRules?: Record<string, string[]>;
+  /** Signatures and attestations pushed with `cosign`, by image repo digest. */
+  signatures?: Record<string, CosignEntry[]>;
 }
 
 export interface ComponentHealth {
@@ -74,6 +81,9 @@ export interface EditorSession {
   content: string;
   isNew: boolean;
 }
+
+const CONTAINERD_CONFIG = "/etc/containerd/config.toml";
+const FALCO_CONFIG = "/etc/falco/falco.yaml";
 
 export class MockRuntime {
   state: RuntimeState;
@@ -99,6 +109,10 @@ export class MockRuntime {
         readFile: (p) => (this.vfs.isFile(p) ? this.vfs.read(p) : undefined),
         encryptionProvider: () => this.encryptionProvider(),
         kubeletConfig: () => this.state.kubeletLoaded,
+        podSecurityDefaults: () => this.podSecurityDefaults(),
+        imagePolicy: () => this.imagePolicy(),
+        admissionPlugins: () => (this.componentHealth("kube-apiserver").running ? (this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").filter(Boolean) : []),
+        containerdConfig: () => this.state.containerdLoaded ?? (this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : ""),
       },
       state.cluster,
     );
@@ -129,6 +143,7 @@ export class MockRuntime {
       startedAt: clock(),
     };
     const rt = new MockRuntime(state, clock);
+    rt.state.containerdLoaded = rt.vfs.isFile(CONTAINERD_CONFIG) ? rt.vfs.read(CONTAINERD_CONFIG) : "";
     for (const [name, version] of Object.entries(setup.packages ?? {})) {
       if (version === null) {
         rt.removePackage(name);
@@ -147,7 +162,10 @@ export class MockRuntime {
     }
     for (const doc of base.resources) rt.cluster.seed(doc);
     rt.syncKubeletVersion();
-    rt.state.falcoLoadedRules = rt.loadFalcoRules().rules;
+    const falco = rt.loadFalcoRules();
+    rt.state.falcoLoadedRules = falco.rules;
+    // A broken rule file left in place means Falco failed at its last start.
+    if (falco.error) Object.assign(rt.state.services.falco, { active: false, error: falco.error });
     return rt;
   }
 
@@ -298,6 +316,15 @@ export class MockRuntime {
           if (bad >= 0) return `Error: loading audit policy file: invalid audit policy ${hostFile}: rules[${bad}].level: Unsupported value: "${(doc.rules as { level?: unknown }[])[bad]?.level ?? ""}": supported values: "None", "Metadata", "Request", "RequestResponse"`;
           if (doc.apiVersion !== "audit.k8s.io/v1") return `Error: loading audit policy file: failed decoding: no kind "Policy" is registered for version "${doc.apiVersion ?? ""}" in scheme "k8s.io/apiserver/pkg/apis/audit/install/install.go:29"`;
         }
+        if (flag === "admission-control-config-file") {
+          if (!["apiserver.config.k8s.io/v1", "apiserver.k8s.io/v1alpha1"].includes(String(doc.apiVersion))) return `Error: failed to read plugin config: no kind "AdmissionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
+          const err = this.readPodSecurityConfig(hostFile).error;
+          if (err) return err;
+          if ((this.apiServerFlags().get("enable-admission-plugins") ?? "").split(",").includes("ImagePolicyWebhook")) {
+            const ipw = this.readImagePolicyConfig(hostFile);
+            if (ipw.error) return ipw.error;
+          }
+        }
         if (flag === "encryption-provider-config" && doc.apiVersion !== "apiserver.config.k8s.io/v1") return `Error: error while parsing file: no kind "EncryptionConfiguration" is registered for version "${doc.apiVersion ?? ""}"`;
       } catch (e) {
         return `Error: error loading ${flag} ${hostFile}: yaml: ${(e as Error).message.split("\n")[0]}`;
@@ -378,7 +405,7 @@ export class MockRuntime {
     const path = MANIFEST_PATH["kube-apiserver"];
     if (!this.vfs.isFile(path)) return K8S_VERSION;
     const doc = parseStaticPod(this.vfs.read(path)).doc as { spec?: { containers?: { image?: string }[] } } | undefined;
-    const tag = doc?.spec?.containers?.[0]?.image?.split(":").pop();
+    const tag = doc?.spec?.containers?.[0]?.image?.split("@")[0].split(":").pop();
     return tag && /^v\d+\.\d+\.\d+/.test(tag) ? tag : K8S_VERSION;
   }
 
@@ -425,6 +452,115 @@ export class MockRuntime {
     status.nodeInfo = { ...((status.nodeInfo as Record<string, unknown>) ?? {}), kubeletVersion: v };
   }
 
+  /** PodSecurity defaults and exemptions from the API server's --admission-control-config-file. */
+  podSecurityDefaults(): PodSecurityDefaults | undefined {
+    const path = this.apiServerFlags().get("admission-control-config-file");
+    if (!path || !this.vfs.isFile(path)) return undefined;
+    const res = this.readPodSecurityConfig(path);
+    return res.error ? undefined : res.defaults;
+  }
+
+  /** Maps a path inside the kube-apiserver container to the node through its hostPath mounts. */
+  apiServerHostPath(containerPath: string): string | undefined {
+    const path = MANIFEST_PATH["kube-apiserver"];
+    if (!this.vfs.isFile(path)) return undefined;
+    const parsed = parseStaticPod(this.vfs.read(path));
+    const mount = [...parsed.mounts].sort((a, b) => b.mountPath.length - a.mountPath.length).find((m) => containerPath === m.mountPath || containerPath.startsWith(m.mountPath.replace(/\/$/, "") + "/"));
+    const vol = mount && parsed.volumes.find((v) => v.name === mount.name);
+    if (!mount || !vol?.hostPath) return undefined;
+    return normalizePath(vol.hostPath.path + containerPath.slice(mount.mountPath.replace(/\/$/, "").length));
+  }
+
+  /** ImagePolicyWebhook settings from the AdmissionConfiguration (`hostFile` is on the node). */
+  readImagePolicyConfig(hostFile: string): { policy?: ImagePolicy; error?: string } {
+    const fail = (msg: string) => ({ error: `Error: failed to initialize admission: couldn't init admission plugin "ImagePolicyWebhook": ${msg}` });
+    let doc: Record<string, unknown> | null;
+    try {
+      doc = YAML.parse(this.vfs.read(hostFile)) as Record<string, unknown> | null;
+    } catch (e) {
+      return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+    }
+    const plugin = ((doc?.plugins as Record<string, unknown>[] | undefined) ?? []).find((p) => p?.name === "ImagePolicyWebhook");
+    if (!plugin) return fail("no config specified");
+    let cfg = plugin.configuration as Record<string, unknown> | undefined;
+    if (!cfg && typeof plugin.path === "string") {
+      const p = plugin.path.startsWith("/") ? (this.apiServerHostPath(plugin.path) ?? "") : normalizePath(hostFile.slice(0, hostFile.lastIndexOf("/") + 1) + plugin.path);
+      if (!p || !this.vfs.isFile(p)) return fail(`open ${plugin.path}: no such file or directory`);
+      try {
+        cfg = YAML.parse(this.vfs.read(p)) as Record<string, unknown>;
+      } catch (e) {
+        return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+      }
+    }
+    const ip = cfg?.imagePolicy as Record<string, unknown> | undefined;
+    if (!ip) return fail("no config specified");
+    const kc = ip.kubeConfigFile;
+    if (typeof kc !== "string" || !kc) return fail("invalid configuration: kubeConfigFile is required");
+    const kcHost = this.apiServerHostPath(kc);
+    if (!kcHost || !this.vfs.isFile(kcHost)) return fail(`stat ${kc}: no such file or directory`);
+    for (const key of ["allowTTL", "denyTTL", "retryBackoff"]) {
+      if (ip[key] !== undefined && (typeof ip[key] !== "number" || (ip[key] as number) < 0)) return fail(`invalid configuration: ${key} must be a non-negative number`);
+    }
+    let server = "";
+    try {
+      const k = YAML.parse(this.vfs.read(kcHost)) as { clusters?: { cluster?: { server?: string; "certificate-authority"?: string } }[] };
+      const cluster = k?.clusters?.[0]?.cluster;
+      server = String(cluster?.server ?? "");
+      const ca = cluster?.["certificate-authority"];
+      if (ca) {
+        const caHost = this.apiServerHostPath(ca.startsWith("/") ? ca : normalizePath(kc.slice(0, kc.lastIndexOf("/") + 1) + ca));
+        if (!caHost || !this.vfs.isFile(caHost)) return fail(`invalid configuration: unable to read certificate-authority ${ca} for image-checker due to open ${ca}: no such file or directory`);
+      }
+    } catch (e) {
+      return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+    }
+    if (!server) return fail("invalid configuration: no server found for cluster");
+    return { policy: { server, defaultAllow: ip.defaultAllow === true, reachable: IMAGE_POLICY_BACKENDS.includes(server.replace(/\/$/, "")) } };
+  }
+
+  /** Active ImagePolicyWebhook settings, when the plugin is enabled and configured. */
+  imagePolicy(): ImagePolicy | undefined {
+    const flags = this.apiServerFlags();
+    if (!(flags.get("enable-admission-plugins") ?? "").split(",").includes("ImagePolicyWebhook")) return undefined;
+    const cfg = flags.get("admission-control-config-file");
+    const host = cfg && this.apiServerHostPath(cfg);
+    if (!host || !this.vfs.isFile(host)) return undefined;
+    return this.readImagePolicyConfig(host).policy;
+  }
+
+  readPodSecurityConfig(path: string): { defaults?: PodSecurityDefaults; error?: string } {
+    let doc: Record<string, unknown> | null;
+    try {
+      doc = YAML.parse(this.vfs.read(path)) as Record<string, unknown> | null;
+    } catch (e) {
+      return { error: `yaml: ${(e as Error).message.split("\n")[0]}` };
+    }
+    const plugin = ((doc?.plugins as Record<string, unknown>[] | undefined) ?? []).find((p) => p?.name === "PodSecurity");
+    if (!plugin) return {};
+    const fail = (msg: string) => ({ error: `Error: failed to initialize admission: couldn't init admission plugin "PodSecurity": ${msg}` });
+    let cfg = plugin.configuration as Record<string, unknown> | undefined;
+    if (!cfg && typeof plugin.path === "string") {
+      const p = plugin.path.startsWith("/") ? plugin.path : normalizePath(path.slice(0, path.lastIndexOf("/") + 1) + plugin.path);
+      if (!this.vfs.isFile(p)) return fail(`unable to read plugin config: open ${p}: no such file or directory`);
+      try {
+        cfg = YAML.parse(this.vfs.read(p)) as Record<string, unknown>;
+      } catch (e) {
+        return fail(`yaml: ${(e as Error).message.split("\n")[0]}`);
+      }
+    }
+    if (!cfg) return {};
+    if (cfg.kind !== "PodSecurityConfiguration") return fail(`no kind "${cfg.kind ?? ""}" is registered for version "${cfg.apiVersion ?? ""}"`);
+    if (!["pod-security.admission.config.k8s.io/v1", "pod-security.admission.config.k8s.io/v1beta1"].includes(String(cfg.apiVersion))) return fail(`no kind "PodSecurityConfiguration" is registered for version "${cfg.apiVersion ?? ""}"`);
+    const d = (cfg.defaults ?? {}) as Record<string, string>;
+    for (const m of ["enforce", "audit", "warn"]) {
+      if (d[m] !== undefined && !["privileged", "baseline", "restricted"].includes(d[m])) return fail(`invalid configuration: defaults.${m}: Invalid value: "${d[m]}": must be one of privileged, baseline, restricted`);
+      const v = d[`${m}-version`];
+      if (v !== undefined && !/^(latest|v1\.\d+)$/.test(v)) return fail(`invalid configuration: defaults.${m}-version: Invalid value: "${v}": must be "latest" or "v1.x"`);
+    }
+    const ex = (cfg.exemptions ?? {}) as Record<string, string[]>;
+    return { defaults: { enforce: d.enforce, warn: d.warn, audit: d.audit, exemptNamespaces: ex.namespaces ?? [], exemptRuntimeClasses: ex.runtimeClasses ?? [], exemptUsernames: ex.usernames ?? [] } };
+  }
+
   apiServerFlags(): Map<string, string> {
     const path = MANIFEST_PATH["kube-apiserver"];
     if (!this.vfs.isFile(path)) return new Map();
@@ -463,6 +599,11 @@ export class MockRuntime {
     try {
       const doc = YAML.parse(this.vfs.read(path));
       if (!doc || typeof doc !== "object" || doc.kind !== "KubeletConfiguration") return { ok: false, error: `failed to load Kubelet config file ${path}: kind is not KubeletConfiguration` };
+      if (doc.protectKernelDefaults === true || doc.protectKernelDefaults === "true") {
+        // With protectKernelDefaults the kubelet refuses to start instead of tuning these itself.
+        const bad = Object.entries(KUBELET_KERNEL_DEFAULTS).filter(([k, v]) => (this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]) !== v);
+        if (bad.length) return { ok: false, error: `failed to run Kubelet: failed to start ContainerManager: [${bad.map(([k, v]) => `invalid kernel flag: ${k.replace(/\./g, "/")}, expected value: ${v}, actual value: ${this.state.sysctls?.[k] ?? DEFAULT_SYSCTLS[k]}`).join(", ")}]` };
+      }
       return { ok: true, config: doc };
     } catch (e) {
       return { ok: false, error: `failed to load Kubelet config file ${path}, error: yaml: ${(e as Error).message.split("\n")[0]}` };
@@ -573,23 +714,61 @@ export class MockRuntime {
       this.loadSshd(svc);
       return { ok: true };
     }
+    if (name === "containerd") {
+      const toml = this.vfs.isFile(CONTAINERD_CONFIG) ? this.vfs.read(CONTAINERD_CONFIG) : "";
+      const bad = toml.split("\n").findIndex((l) => /^\s*\[[^\]]*$/.test(l) || /^\s*[A-Za-z_]+\s*=\s*$/.test(l));
+      if (bad >= 0) {
+        svc.active = false;
+        svc.error = `containerd: failed to load TOML: ${CONTAINERD_CONFIG}: (${bad + 1}, 1): parsing error`;
+        return { ok: true };
+      }
+      svc.active = true;
+      svc.error = undefined;
+      this.state.containerdLoaded = toml;
+      this.cluster.reconcile();
+      return { ok: true };
+    }
     svc.active = true;
     return { ok: true };
   }
 
+  /** falco.yaml and the rule files it lists, as they are on disk now. */
+  falcoSources(): { config: Record<string, unknown>; files: { path: string; content: string }[] } {
+    let config: Record<string, unknown> = {};
+    try {
+      config = (YAML.parse(this.vfs.isFile(FALCO_CONFIG) ? this.vfs.read(FALCO_CONFIG) : "") ?? {}) as Record<string, unknown>;
+    } catch {
+      config = {};
+    }
+    const list = ((config.rules_files ?? config.rules_file) as string[] | undefined) ?? ["/etc/falco/falco_rules.yaml", "/etc/falco/falco_rules.local.yaml", "/etc/falco/rules.d"];
+    const files: { path: string; content: string }[] = [];
+    for (const p of list) {
+      if (this.vfs.isDir(p)) for (const f of this.vfs.list(p).sort()) files.push({ path: `${p}/${f}`, content: this.vfs.read(`${p}/${f}`) });
+      else if (this.vfs.isFile(p)) files.push({ path: p, content: this.vfs.read(p) });
+    }
+    return { config, files };
+  }
+
   loadFalcoRules(): { rules: string[]; error?: string } {
-    const files = ["/etc/falco/falco_rules.yaml", "/etc/falco/falco_rules.local.yaml", ...this.vfs.list("/etc/falco/rules.d").map((f) => `/etc/falco/rules.d/${f}`)];
     const rules: string[] = [];
-    for (const f of files) {
-      if (!this.vfs.isFile(f)) continue;
+    if (this.vfs.isFile(FALCO_CONFIG)) {
       try {
-        const doc = YAML.parse(this.vfs.read(f));
+        YAML.parse(this.vfs.read(FALCO_CONFIG));
+      } catch (e) {
+        return { rules, error: `${FALCO_CONFIG}: yaml: ${(e as Error).message.split("\n")[0]}` };
+      }
+    }
+    const { config, files } = this.falcoSources();
+    for (const { path: f, content } of files) {
+      try {
+        const doc = YAML.parse(content);
         if (doc === null || doc === undefined) continue;
         if (!Array.isArray(doc)) return { rules, error: `${f}: Rules content is not yaml array of objects` };
         for (const item of doc) {
           if (item && typeof item === "object" && "rule" in item) {
             const r = item as Record<string, unknown>;
-            if (!r.override && !r.append && (!r.condition || !r.output || !r.priority || !r.desc)) {
+            const onlyEnabled = Object.keys(r).length <= 2 && "enabled" in r;
+            if (!r.override && !r.append && !onlyEnabled && (!r.condition || !r.output || !r.priority || !r.desc)) {
               return { rules, error: `${f}: Rule "${r.rule}" is missing required fields (desc, condition, output, priority)` };
             }
             const pri = String(r.priority ?? "").toUpperCase();
@@ -603,6 +782,42 @@ export class MockRuntime {
         return { rules, error: `${f}: yaml: ${(e as Error).message.split("\n")[0]}` };
       }
     }
+    const rs = loadRuleset(files);
+    const compiled = evaluateDetailed(rs, []);
+    if (compiled.errors.length) return { rules, error: compiled.errors[0] };
+    this.state.falcoLoaded = { config, files };
+    this.syncFalcoOutputs();
     return { rules };
+  }
+
+  /** Alerts from the running Falco: the rules and config it loaded at its last (re)start. */
+  falcoRunningAlerts(): FalcoAlert[] {
+    const svc = this.state.services.falco;
+    if (!svc?.active) return [];
+    const loaded = this.state.falcoLoaded ?? this.falcoSources();
+    return evaluateDetailed(loadRuleset(loaded.files), this.state.falcoEvents ?? [], String(loaded.config.priority ?? "debug")).alerts;
+  }
+
+  /** Lines as Falco prints them (text or JSON, per json_output). */
+  falcoAlertLines(): string[] {
+    const loaded = this.state.falcoLoaded ?? this.falcoSources();
+    const json = loaded.config.json_output === true;
+    return this.falcoRunningAlerts().map((a) => (json ? alertJson(a, this.state.hostname) : a.text));
+  }
+
+  /** Writes file_output when enabled; call after new events or a restart. */
+  syncFalcoOutputs(): void {
+    const loaded = this.state.falcoLoaded;
+    const fo = loaded?.config.file_output as { enabled?: boolean; filename?: string } | undefined;
+    if (!fo?.enabled || !fo.filename || !this.state.services.falco?.active) return;
+    const lines = this.falcoAlertLines();
+    this.vfs.write(fo.filename, lines.join("\n") + (lines.length ? "\n" : ""));
+  }
+
+  /** Records simulated syscall events and refreshes Falco's outputs. */
+  recordFalcoEvents(events: FalcoEvent[]): void {
+    if (!events.length) return;
+    (this.state.falcoEvents ??= []).push(...events);
+    this.syncFalcoOutputs();
   }
 }

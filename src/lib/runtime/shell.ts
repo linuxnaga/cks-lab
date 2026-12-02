@@ -60,6 +60,7 @@ export class Shell {
   constructor(private rt: MockRuntime) {}
 
   private lastCode = 0;
+  private scriptDepth = 0;
 
   // -------------------------------------------------------------------------
   // Input splitting
@@ -377,7 +378,7 @@ export class Shell {
       if (inner.startsWith("#")) return { value: String(this.expandVar(inner.slice(1)).length), next: end + 1 };
       return { value: this.expandVar(inner), next: end + 1 };
     }
-    const m = line.slice(i + 1).match(/^([A-Za-z_][A-Za-z0-9_]*|\?|\$|[0-9])/);
+    const m = line.slice(i + 1).match(/^([A-Za-z_][A-Za-z0-9_]*|\?|\$|[0-9]|#|@|\*)/);
     if (!m) return { value: "$", next: i + 1, literal: true };
     return { value: this.expandVar(m[1]), next: i + 1 + m[1].length };
   }
@@ -456,63 +457,104 @@ export class Shell {
     let output = "";
     let code = 0;
     let clear = false;
-    const { units } = this.splitUnits(input);
-    for (const unit of units) {
-      const loop = unit.line.match(/^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]*?)\s*;\s*do\s+([\s\S]*?)\s*;?\s*done\s*(?:;\s*([\s\S]*))?$/);
-      if (loop) {
-        let items: string[];
-        try {
-          items = this.tokenize(loop[2], []).flatMap((tk) => (tk.t !== "word" ? [] : tk.glob ? this.rt.vfs.glob(tk.v, this.rt.state.cwd) : [tk.v]));
-        } catch (e) {
-          if (!(e instanceof ShellSyntaxError)) throw e;
-          output += `-bash: ${e.message}\n`;
-          code = 2;
-          continue;
-        }
-        for (const item of items) {
-          this.rt.state.env[loop[1]] = item;
-          const res = this.runInternal(loop[3], captureOnly);
-          output += res.output;
-          code = res.code;
-          if (res.editor) return { output, code, editor: res.editor };
-        }
-        this.lastCode = code;
-        if (loop[4]?.trim()) {
-          const res = this.runInternal(loop[4], captureOnly);
-          output += res.output;
-          code = res.code;
-        }
-        continue;
-      }
-      let parsed: { pipeline: SimpleCommand[]; sep: string }[];
-      try {
-        parsed = this.parse(this.tokenize(unit.line, unit.heredocs));
-      } catch (e) {
-        if (e instanceof ShellSyntaxError) {
-          output += `-bash: ${e.message}\n`;
-          code = 2;
+    try {
+      const { units } = this.splitUnits(input);
+      for (const unit of units) {
+        // Process substitution is only used for shell completion (`source <(kubectl completion bash)`).
+        unit.line = unit.line.replace(/(^|[;&|]\s*)(source|\.)\s+<\([^)]*\)/g, "$1true");
+        const loop = unit.line.match(/^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]*?)\s*;\s*do\s+([\s\S]*?)\s*;?\s*done\s*(?:;\s*([\s\S]*)|((?:\||\d?>)[\s\S]*))?$/);
+        if (loop) {
+          let items: string[];
+          try {
+            items = this.tokenize(loop[2], []).flatMap((tk) => (tk.t !== "word" ? [] : tk.glob ? this.rt.vfs.glob(tk.v, this.rt.state.cwd) : [tk.v]));
+          } catch (e) {
+            if (!(e instanceof ShellSyntaxError)) throw e;
+            output += `-bash: ${e.message}\n`;
+            code = 2;
+            continue;
+          }
+          let loopOut = "";
+          for (const item of items) {
+            this.rt.state.env[loop[1]] = item;
+            const res = this.runInternal(loop[3], captureOnly);
+            loopOut += res.output;
+            code = res.code;
+            if (res.editor) return { output: output + loopOut, code, editor: res.editor };
+          }
           this.lastCode = code;
+          if (loop[5]?.trim()) {
+            // `done | cmd` and `done > file`: feed the loop's output through the rest of the line.
+            const tmp = `/tmp/.loop-${this.rt.state.history.length}-${items.length}`;
+            this.rt.vfs.write(tmp, loopOut);
+            const res = this.runInternal(`cat ${tmp} ${loop[5]}`, captureOnly);
+            this.rt.vfs.remove(tmp);
+            loopOut = res.output;
+            code = res.code;
+            this.lastCode = code;
+          }
+          output += loopOut;
+          if (loop[4]?.trim()) {
+            const res = this.runInternal(loop[4], captureOnly);
+            output += res.output;
+            code = res.code;
+          }
           continue;
         }
-        throw e;
-      }
-      let prevSep = ";";
-      for (const { pipeline, sep } of parsed) {
-        if ((prevSep === "&&" && code !== 0) || (prevSep === "||" && code === 0)) {
+        // `$?` and variables assigned earlier on the line must see the effect of the commands before them, so expand each list element in turn.
+        const parts = (unit.line.includes("$?") || (unit.line.includes("$") && /(^|[;&|]\s*)[A-Za-z_][A-Za-z0-9_]*=/.test(unit.line))) && !unit.heredocs.length ? splitList(unit.line) : undefined;
+        if (parts && parts.length > 1) {
+          let prev = ";";
+          for (const part of parts) {
+            if ((prev === "&&" && code !== 0) || (prev === "||" && code === 0)) {
+              prev = part.sep;
+              continue;
+            }
+            const res = this.runInternal(part.text, captureOnly);
+            output += res.output;
+            code = res.code;
+            this.lastCode = code;
+            if (res.clear) {
+              clear = true;
+              output = "";
+            }
+            if (res.editor) return { output, code, editor: res.editor };
+            prev = part.sep;
+          }
+          continue;
+        }
+        let parsed: { pipeline: SimpleCommand[]; sep: string }[];
+        try {
+          parsed = this.parse(this.tokenize(unit.line, unit.heredocs));
+        } catch (e) {
+          if (e instanceof ShellSyntaxError) {
+            output += `-bash: ${e.message}\n`;
+            code = 2;
+            this.lastCode = code;
+            continue;
+          }
+          throw e;
+        }
+        let prevSep = ";";
+        for (const { pipeline, sep } of parsed) {
+          if ((prevSep === "&&" && code !== 0) || (prevSep === "||" && code === 0)) {
+            prevSep = sep;
+            continue;
+          }
+          const res = this.runPipeline(pipeline, captureOnly);
+          output += res.output;
+          code = res.code;
+          this.lastCode = code;
+          if (res.clear) {
+            clear = true;
+            output = "";
+          }
+          if (res.editor) return { output, code, editor: res.editor };
           prevSep = sep;
-          continue;
         }
-        const res = this.runPipeline(pipeline, captureOnly);
-        output += res.output;
-        code = res.code;
-        this.lastCode = code;
-        if (res.clear) {
-          clear = true;
-          output = "";
-        }
-        if (res.editor) return { output, code, editor: res.editor };
-        prevSep = sep;
       }
+    } catch (e) {
+      if (e instanceof ScriptExit) e.output = output + e.output;
+      throw e;
     }
     return { output, code, clear };
   }
@@ -586,44 +628,60 @@ export class Shell {
       let stdout = res.stdout ?? "";
       let stderr = res.stderr ?? "";
       code = res.code ?? 0;
-      let stdoutRedirected = false;
+      // File descriptor semantics: each redirection points fd 1 or fd 2 somewhere, in order.
+      type Target = { kind: "default" } | { kind: "file"; path: string; append: boolean };
+      let fd1: Target = { kind: "default" };
+      let fd2: Target = { kind: "default" };
+      let fd2IsStdout = false;
       for (const r of cmd.redirects) {
         switch (r.op) {
           case "2>&1":
-            stdout += stderr;
-            stderr = "";
+            fd2 = fd1;
+            fd2IsStdout = fd1.kind === "default";
             break;
           case ">":
-          case ">>": {
-            const err = this.writeRedirect(r.target!, stdout, r.op === ">>");
-            if (err) {
-              stderr += err;
-              code = 1;
-            }
-            stdout = "";
-            stdoutRedirected = true;
+          case ">>":
+            fd1 = { kind: "file", path: r.target!, append: r.op === ">>" };
             break;
-          }
           case "&>":
-          case "&>>": {
-            const err = this.writeRedirect(r.target!, stdout + stderr, r.op === "&>>");
-            if (err) stderr = err;
-            else stderr = "";
-            stdout = "";
-            stdoutRedirected = true;
+          case "&>>":
+            fd1 = { kind: "file", path: r.target!, append: r.op === "&>>" };
+            fd2 = fd1;
+            fd2IsStdout = false;
             break;
-          }
           case "2>":
-          case "2>>": {
-            const err = this.writeRedirect(r.target!, stderr, r.op === "2>>");
-            stderr = err ?? "";
+          case "2>>":
+            fd2 = { kind: "file", path: r.target!, append: r.op === "2>>" };
+            fd2IsStdout = false;
             break;
-          }
         }
       }
-      output += stderr;
-      if (last) output += stdout;
-      else stdin = stdoutRedirected ? "" : stdout;
+      const writes = new Map<string, { append: boolean; text: string }>();
+      const send = (t: Target, text: string) => {
+        if (t.kind !== "file") return false;
+        const w = writes.get(t.path) ?? { append: t.append, text: "" };
+        w.text += text;
+        writes.set(t.path, w);
+        return true;
+      };
+      let outText = "";
+      let errText = "";
+      if (!send(fd1, stdout)) outText += stdout;
+      if (!send(fd2, stderr)) {
+        if (fd2IsStdout) outText += stderr;
+        else errText += stderr;
+      }
+      for (const [path, w] of writes) {
+        const err = this.writeRedirect(path, w.text, w.append);
+        if (err) {
+          errText += err;
+          code = 1;
+        }
+      }
+      const stdoutRedirected = fd1.kind === "file";
+      output += errText;
+      if (last) output += outText;
+      else stdin = stdoutRedirected && !fd2IsStdout ? "" : outText;
     }
     return { output, code };
   }
@@ -651,7 +709,24 @@ export class Shell {
       }
       return {};
     }
-    if (name === "source" || name === ".") return {};
+    if (name === "exit") {
+      const n = Number(argv[1] ?? this.lastCode);
+      if (this.scriptDepth > 0) throw new ScriptExit(Number.isFinite(n) ? n : 2);
+      return { code: Number.isFinite(n) ? n : 0 };
+    }
+    if (name === "set") return {};
+    if ((name === "bash" || name === "sh") && argv[1] === "-c" && argv[2] !== undefined) return this.runScript(argv[2], argv.slice(3), "bash");
+    if ((name === "bash" || name === "sh") && argv[1] && !argv[1].startsWith("-")) {
+      const p = normalizePath(argv[1], this.rt.state.cwd);
+      if (!this.rt.vfs.isFile(p)) return { stderr: `${name}: ${argv[1]}: No such file or directory\n`, code: 127 };
+      return this.runScript(this.rt.vfs.read(p), argv.slice(2), argv[1]);
+    }
+    if (name === "source" || name === ".") {
+      if (!argv[1] || argv[1].startsWith("<(") || argv[1] === "<") return {};
+      const p = normalizePath(argv[1].replace(/^~(?=\/|$)/, this.rt.state.env.HOME ?? "/root"), this.rt.state.cwd);
+      if (!this.rt.vfs.isFile(p)) return { stderr: `-bash: ${argv[1]}: No such file or directory\n`, code: 1 };
+      return this.runScript(this.rt.vfs.read(p), argv.slice(2), argv[1], true);
+    }
     if (name === "complete") return {};
     if (name === "history") {
       const h = this.rt.state.history;
@@ -662,6 +737,10 @@ export class Shell {
       if (name.startsWith("./") || name.startsWith("/")) {
         const p = normalizePath(name, this.rt.state.cwd);
         if (!this.rt.vfs.exists(p)) return { stderr: `-bash: ${name}: No such file or directory\n`, code: 127 };
+        const node = this.rt.vfs.stat(p) as { mode?: string } | undefined;
+        const executable = this.rt.vfs.isFile(p) && /[1357]/.test(String(node?.mode ?? "").slice(-3));
+        const text = executable ? this.rt.vfs.read(p) : "";
+        if (executable && (text.startsWith("#!") || !/[\x00-\x08]/.test(text.slice(0, 200)))) return this.runScript(text, argv.slice(1), name);
         return { stderr: `-bash: ${name}: Permission denied\n`, code: 126 };
       }
       return { stderr: `${name}: command not found\n`, code: 127 };
@@ -671,6 +750,40 @@ export class Shell {
     } catch (e) {
       return { stderr: `${name}: ${(e as Error).message}\n`, code: 1 };
     }
+  }
+
+  /** Runs a shell script: positional parameters, `exit` and the script's own output. */
+  private runScript(text: string, args: string[], name: string, sourced = false): CmdResult {
+    const cwd = this.rt.state.cwd;
+    const saved: Record<string, string | undefined> = {};
+    const params: Record<string, string> = { "0": name, "#": String(args.length), "@": args.join(" "), "*": args.join(" ") };
+    args.forEach((v, i) => (params[String(i + 1)] = v));
+    for (let i = 1; i <= 9; i++) params[String(i)] ??= "";
+    for (const [k, v] of Object.entries(params)) {
+      saved[k] = this.rt.state.env[k];
+      this.rt.state.env[k] = v;
+    }
+    this.scriptDepth++;
+    let output = "";
+    let code = 0;
+    try {
+      const body = text.replace(/^#!.*\n/, "");
+      const res = this.runInternal(body, true);
+      output = res.output;
+      code = res.code;
+    } catch (e) {
+      if (!(e instanceof ScriptExit)) throw e;
+      output = e.output;
+      code = e.code;
+    } finally {
+      this.scriptDepth--;
+      if (!sourced) this.rt.state.cwd = cwd;
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete this.rt.state.env[k];
+        else this.rt.state.env[k] = v;
+      }
+    }
+    return { stdout: output, code };
   }
 
   private cd(target?: string): CmdResult {
@@ -734,5 +847,76 @@ export class Shell {
       const full = normalizePath(`${dirAbs}/${name}`);
       return shownDir + name + (this.rt.vfs.isDir(full) ? "/" : "");
     });
+  }
+}
+
+/** Splits a command list at top-level `;`, `&&` and `||`, keeping quotes and `$(...)` intact. */
+function splitList(line: string): { text: string; sep: string }[] {
+  const out: { text: string; sep: string }[] = [];
+  let cur = "";
+  let quote: string | undefined;
+  let depth = 0;
+  let loops = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === "\\" && quote === '"' && i + 1 < line.length) {
+        cur += c + line[++i];
+        continue;
+      }
+      if (c === quote) quote = undefined;
+      cur += c;
+      continue;
+    }
+    if (c === "\\" && i + 1 < line.length) {
+      cur += c + line[++i];
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === "$" && line[i + 1] === "(") {
+      depth++;
+      cur += "$(";
+      i++;
+      continue;
+    }
+    if (c === ")" && depth > 0) {
+      depth--;
+      cur += c;
+      continue;
+    }
+    // Keep `for ... done` and `while ... done` loops together as one element.
+    if (depth === 0 && /[a-z]/.test(c) && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+      const word = line.slice(i).match(/^[a-z]+/)![0];
+      const next = line[i + word.length];
+      if (next === undefined || /[\s;&|)]/.test(next)) {
+        if (word === "for" || word === "while") loops++;
+        else if (word === "done" && loops > 0) loops--;
+      }
+      cur += word;
+      i += word.length - 1;
+      continue;
+    }
+    if (depth === 0 && loops === 0 && (c === ";" || ((c === "&" || c === "|") && line[i + 1] === c))) {
+      const sep = c === ";" ? ";" : c + c;
+      if (cur.trim()) out.push({ text: cur, sep });
+      cur = "";
+      if (sep.length === 2) i++;
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) out.push({ text: cur, sep: ";" });
+  return out;
+}
+
+/** Thrown by `exit` inside a script; carries the output produced so far. */
+class ScriptExit extends Error {
+  output = "";
+  constructor(public code: number) {
+    super("exit");
   }
 }

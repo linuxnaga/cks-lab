@@ -174,6 +174,8 @@ export interface CertMeta {
   sans?: string[];
   isCA?: boolean;
   keyBits?: number;
+  /** Fulcio code-signing certificates: the OIDC issuer that vouched for the identity in `sans`. */
+  oidcIssuer?: string;
 }
 
 export interface KeyMeta {

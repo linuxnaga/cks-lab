@@ -1,0 +1,2361 @@
+[
+  {
+    "id": "lab-101",
+    "number": 101,
+    "title": "Mount a Secret as Files Instead of Environment Variables",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secrets",
+      "volumes",
+      "deployments"
+    ],
+    "summary": "Stop exposing a database password through the environment and mount it as a read-only file.",
+    "scenario": "Deployment `billing-api` in namespace `billing` reads its database password from the environment variable `DB_PASSWORD`. Environment variables leak into crash dumps, debug endpoints, `kubectl describe` output of child processes and every process the container starts.\n\n1. Change the Deployment (manifest `/root/billing-api.yaml`) so the Secret `db-credentials` is mounted as files under `/etc/db`, read-only, with file mode `0400`.\n2. Remove `DB_PASSWORD` from the environment. The application supports `DB_PASSWORD_FILE=/etc/db/password` instead.\n3. Keep `DB_USER` as it is.\n\nInside the pod, `env` must no longer show the password, while `cat /etc/db/password` prints it.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: billing\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-credentials\n  namespace: billing\nstringData:\n  username: \"billing\"\n  password: \"pg-Billing-2026!\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-api\n  namespace: billing\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: billing-api\n  template:\n    metadata:\n      labels:\n        app: billing-api\n    spec:\n      containers:\n      - name: billing-api\n        image: nginx:1.27\n        env:\n        - name: DB_USER\n          value: billing\n        - name: DB_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: db-credentials\n              key: password\n"
+      ],
+      "files": [
+        {
+          "path": "/root/billing-api.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-api\n  namespace: billing\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: billing-api\n  template:\n    metadata:\n      labels:\n        app: billing-api\n    spec:\n      containers:\n      - name: billing-api\n        image: nginx:1.27\n        env:\n        - name: DB_USER\n          value: billing\n        - name: DB_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: db-credentials\n              key: password\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The password is no longer in the environment",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n billing deploy/billing-api -- env",
+            "notContains": "pg-Billing-2026!"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n billing deploy/billing-api -- env",
+            "contains": "DB_PASSWORD_FILE=/etc/db/password"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n billing deploy/billing-api -- env",
+            "contains": "DB_USER=billing"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Secret is mounted read-only with mode 0400",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing-api",
+            "query": "spec.template.spec.volumes[0].secret.secretName",
+            "namespace": "billing",
+            "equals": "db-credentials"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing-api",
+            "query": "spec.template.spec.volumes[0].secret.defaultMode",
+            "namespace": "billing",
+            "equals": 256
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing-api",
+            "query": "spec.template.spec.containers[0].volumeMounts[0].readOnly",
+            "namespace": "billing",
+            "equals": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n billing deploy/billing-api -- cat /etc/db/password",
+            "contains": "pg-Billing-2026!"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The Deployment is available",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "billing-api",
+            "query": "status.readyReplicas",
+            "namespace": "billing",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl exec -n billing deploy/billing-api -- env` shows the leak.",
+        "cost": 5
+      },
+      {
+        "text": "A `secret` volume with `secretName: db-credentials` writes one file per key. `defaultMode: 0400` (octal in YAML, 256 in JSON) makes them readable only by the owner.",
+        "cost": 10
+      },
+      {
+        "text": "Replace the `valueFrom.secretKeyRef` entry with `DB_PASSWORD_FILE` and add the `volumeMounts` entry with `readOnly: true`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl exec -n billing deploy/billing-api -- env",
+      "cat <<'EOF' > /root/billing-api.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-api\n  namespace: billing\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: billing-api\n  template:\n    metadata:\n      labels:\n        app: billing-api\n    spec:\n      containers:\n      - name: billing-api\n        image: nginx:1.27\n        env:\n        - name: DB_USER\n          value: billing\n        - name: DB_PASSWORD_FILE\n          value: /etc/db/password\n        volumeMounts:\n        - name: db-credentials\n          mountPath: /etc/db\n          readOnly: true\n      volumes:\n      - name: db-credentials\n        secret:\n          secretName: db-credentials\n          defaultMode: 0400\nEOF",
+      "kubectl apply -f /root/billing-api.yaml",
+      "kubectl exec -n billing deploy/billing-api -- env",
+      "kubectl exec -n billing deploy/billing-api -- cat /etc/db/password"
+    ],
+    "explanation": "Both ways of consuming a Secret put the value in the container, but they differ in how far it spreads. Environment variables are inherited by every child process, appear in `/proc/<pid>/environ`, are often printed by frameworks on start-up or in error pages, and end up in crash reports. They also never change while the container runs.\n\nA Secret volume is a tmpfs mount (never written to the node's disk) with one file per key. Only processes that open the file see the value, file permissions apply (`defaultMode`, or `mode` per item), and the kubelet updates the files when the Secret changes. Mount it `readOnly: true` so the application cannot tamper with it.\n\nMany images support the `_FILE` convention (`POSTGRES_PASSWORD_FILE`, `MYSQL_PASSWORD_FILE`). When an application insists on environment variables, a small entrypoint script that reads the file and execs the app keeps the value out of the pod spec at least.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod",
+      "https://kubernetes.io/docs/concepts/security/secrets-good-practices/"
+    ]
+  },
+  {
+    "id": "lab-102",
+    "number": 102,
+    "title": "Make Configuration Immutable",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "secrets",
+      "configmaps",
+      "immutable"
+    ],
+    "summary": "Protect production Secrets and ConfigMaps from accidental or malicious edits by making them immutable.",
+    "scenario": "In namespace `prod`, the Secret `payment-gateway` and the ConfigMap `payment-config` must never change in place: a new version gets a new name and a rollout.\n\n1. Make both objects **immutable** without changing their data.\n2. Verify that an attempt to change the Secret's `api-key` is rejected.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: payment-gateway\n  namespace: prod\nstringData:\n  api-key: \"pk_live_4eC39HqLyjWDarjtT1zdp7dc\"\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: payment-config\n  namespace: prod\ndata:\n  currency: \"EUR\"\n  timeout: \"30s\"\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Both objects are immutable",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "payment-gateway",
+            "query": "immutable",
+            "namespace": "prod",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "payment-config",
+            "query": "immutable",
+            "namespace": "prod",
+            "equals": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Their data is unchanged",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret payment-gateway -n prod -o jsonpath='{.data.api-key}' | base64 -d",
+            "contains": "pk_live_4eC39HqLyjWDarjtT1zdp7dc"
+          },
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "payment-config",
+            "query": "data.currency",
+            "namespace": "prod",
+            "equals": "EUR"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Changes are rejected",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl patch secret payment-gateway -n prod -p '{\"stringData\":{\"api-key\":\"changed\"}}'",
+            "contains": "field is immutable"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`immutable: true` is a top-level field of Secrets and ConfigMaps, next to `data`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch secret payment-gateway -n prod -p '{\"immutable\":true}'` sets it without touching the data.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl patch secret payment-gateway -n prod -p '{\"immutable\":true}'",
+      "kubectl patch configmap payment-config -n prod -p '{\"immutable\":true}'",
+      "kubectl patch secret payment-gateway -n prod -p '{\"stringData\":{\"api-key\":\"changed\"}}'"
+    ],
+    "explanation": "Setting `immutable: true` on a Secret or ConfigMap makes its `data` read-only for good: the API server rejects every change, and the only way back is to delete and recreate the object. That protects against accidental edits, and against an attacker with `update` rights who wants to swap a credential or inject configuration into running pods (mounted volumes would pick up the change within a minute).\n\nIt also reduces load: the kubelet stops watching immutable objects, which matters in clusters with thousands of mounted Secrets.\n\nThe usual pattern is versioned names (`payment-gateway-v3`) referenced from the Deployment, so that a change is a new object plus a normal rollout, with an easy rollback.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#secret-immutable",
+      "https://kubernetes.io/docs/concepts/configuration/configmap/#configmap-immutable"
+    ]
+  },
+  {
+    "id": "lab-103",
+    "number": 103,
+    "title": "Move a Password out of a ConfigMap",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secrets",
+      "configmaps",
+      "rbac"
+    ],
+    "summary": "Find a credential stored in a ConfigMap, move it to a Secret and keep the application working.",
+    "scenario": "Deployment `storefront` in namespace `shop` loads all its settings from ConfigMap `shop-config` with `envFrom`. Developers have read access to ConfigMaps, and one of the keys is a database password.\n\n1. Create a Secret `shop-db` in `shop` with the key `DB_PASSWORD` and the current password as its value.\n2. Remove `DB_PASSWORD` from the ConfigMap. Keep the other keys.\n3. Change the Deployment (manifest `/root/storefront.yaml`) so the container still gets `DB_PASSWORD` as an environment variable, now from the Secret.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: shop-config\n  namespace: shop\ndata:\n  DB_HOST: \"postgres.shop.svc\"\n  DB_USER: \"shop\"\n  DB_PASSWORD: \"S3cure-Sh0p-DB\"\n  LOG_LEVEL: \"info\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27\n        envFrom:\n        - configMapRef:\n            name: shop-config\n"
+      ],
+      "files": [
+        {
+          "path": "/root/storefront.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27\n        envFrom:\n        - configMapRef:\n            name: shop-config\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The password lives in Secret shop-db",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret shop-db -n shop -o jsonpath='{.data.DB_PASSWORD}' | base64 -d",
+            "contains": "S3cure-Sh0p-DB"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The ConfigMap no longer contains it",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "shop-config",
+            "query": "data.DB_PASSWORD",
+            "namespace": "shop",
+            "absent": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "ConfigMap",
+            "name": "shop-config",
+            "query": "data.DB_HOST",
+            "namespace": "shop",
+            "equals": "postgres.shop.svc"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The application still gets all its settings",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "storefront",
+            "query": "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name",
+            "namespace": "shop",
+            "equals": "shop-db"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n shop deploy/storefront -- env",
+            "contains": "DB_PASSWORD=S3cure-Sh0p-DB"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n shop deploy/storefront -- env",
+            "contains": "DB_HOST=postgres.shop.svc"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get cm shop-config -n shop -o yaml` shows the keys.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret generic shop-db -n shop --from-literal=DB_PASSWORD=...` creates the Secret.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch cm shop-config -n shop --type=json -p '[{\"op\":\"remove\",\"path\":\"/data/DB_PASSWORD\"}]'` removes one key.",
+        "cost": 10
+      },
+      {
+        "text": "Add an `env` entry with `valueFrom.secretKeyRef` next to the `envFrom`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get cm shop-config -n shop -o yaml",
+      "kubectl create secret generic shop-db -n shop --from-literal=DB_PASSWORD=S3cure-Sh0p-DB",
+      "kubectl patch cm shop-config -n shop --type=json -p '[{\"op\":\"remove\",\"path\":\"/data/DB_PASSWORD\"}]'",
+      "cat <<'EOF' > /root/storefront.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: storefront\n  namespace: shop\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: storefront\n  template:\n    metadata:\n      labels:\n        app: storefront\n    spec:\n      containers:\n      - name: storefront\n        image: nginx:1.27\n        envFrom:\n        - configMapRef:\n            name: shop-config\n        env:\n        - name: DB_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: shop-db\n              key: DB_PASSWORD\nEOF",
+      "kubectl apply -f /root/storefront.yaml",
+      "kubectl exec -n shop deploy/storefront -- env"
+    ],
+    "explanation": "ConfigMaps are meant for non-confidential data. They are not covered by encryption at rest unless you configure it explicitly, are commonly readable by every developer, and are printed by default in `kubectl describe`. Secrets get stricter handling: separate RBAC (most roles exclude them), encryption at rest via `EncryptionConfiguration`, tmpfs mounts on nodes, and omission from `kubectl describe`.\n\nWhen cleaning up, create the Secret first, switch the consumers, then remove the key from the ConfigMap, so that there is no moment where the application has no password. Also rotate the credential afterwards: it was readable for a long time by everyone who could read ConfigMaps.\n\nFinding such leaks is easy to automate: grep ConfigMaps for keys like `PASSWORD`, `TOKEN`, `SECRET` or `KEY`, or run a scanner such as Trivy's misconfiguration and secret scanning against the cluster.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/",
+      "https://kubernetes.io/docs/concepts/security/secrets-good-practices/"
+    ]
+  },
+  {
+    "id": "lab-104",
+    "number": 104,
+    "title": "Close the Secret Listing Loophole",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secrets",
+      "rbac",
+      "least-privilege"
+    ],
+    "summary": "Understand why list and watch on Secrets reveal every value, and narrow a role to the one Secret it needs.",
+    "scenario": "The `support-team` group has Role `support` in namespace `crm`. It was meant to let them read pods, logs, ConfigMaps and the public TLS certificate in Secret `crm-public-tls`. In fact it lets them read every Secret, including database and API credentials.\n\n1. Change the Role so that the group can still read pods, pod logs and ConfigMaps (`get`, `list`, `watch`).\n2. For Secrets, allow only `get` on `crm-public-tls`. No `list` or `watch` on Secrets.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: crm\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: support\n  namespace: crm\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\", \"configmaps\", \"secrets\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: support\n  namespace: crm\nsubjects:\n- kind: Group\n  name: support-team\n  apiGroup: rbac.authorization.k8s.io\nroleRef:\n  kind: Role\n  name: support\n  apiGroup: rbac.authorization.k8s.io\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: crm-db\n  namespace: crm\nstringData:\n  password: \"crm-db-pass\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: crm-public-tls\n  namespace: crm\nstringData:\n  tls.crt: \"public-cert\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: mail-api\n  namespace: crm\nstringData:\n  token: \"SG.x7Yq\"\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Support keeps read access to pods, logs and ConfigMaps",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "list",
+            "resource": "pods",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "get",
+            "resource": "pods/log",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "watch",
+            "resource": "configmaps",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Only the public certificate can be read",
+        "checks": [
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": true,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm",
+            "name": "crm-public-tls"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "get",
+            "resource": "secrets",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm",
+            "name": "crm-db"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "list",
+            "resource": "secrets",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm"
+          },
+          {
+            "type": "rbacCan",
+            "as": "jane",
+            "verb": "watch",
+            "resource": "secrets",
+            "expect": false,
+            "groups": [
+              "support-team"
+            ],
+            "namespace": "crm"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl auth can-i list secrets -n crm --as jane --as-group support-team` shows the problem.",
+        "cost": 5
+      },
+      {
+        "text": "`list` returns full objects, values included. Granting `list` on Secrets is the same as granting `get` on all of them.",
+        "cost": 10
+      },
+      {
+        "text": "`resourceNames` restricts a rule to named objects. It works for `get`, but not for `list` or `watch`, so put Secrets in their own rule with `verbs: [\"get\"]`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl auth can-i list secrets -n crm --as jane --as-group support-team",
+      "cat <<'EOF' > /root/support-role.yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: support\n  namespace: crm\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"pods/log\", \"configmaps\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n- apiGroups: [\"\"]\n  resources: [\"secrets\"]\n  resourceNames: [\"crm-public-tls\"]\n  verbs: [\"get\"]\nEOF",
+      "kubectl apply -f /root/support-role.yaml",
+      "kubectl auth can-i get secrets/crm-db -n crm --as jane --as-group support-team",
+      "kubectl auth can-i get secrets/crm-public-tls -n crm --as jane --as-group support-team"
+    ],
+    "explanation": "RBAC verbs on Secrets are easy to underestimate. `list` and `watch` return complete objects including `data`, so `kubectl get secrets -o yaml` with only `list` permission prints every value. There is no \"list names only\" permission for Secrets.\n\nTo give access to specific Secrets, use `resourceNames` with `get`. Because `resourceNames` cannot restrict `list`, `watch` or `create`, keep Secrets in a separate rule from the other resources. A rule that mixes resources inherits the broadest verbs for all of them.\n\nRemember the indirect paths too: anyone who can create pods in a namespace can mount any Secret in it, and `pods/exec` lets users read mounted Secrets from running containers.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/rbac-good-practices/#listing-secrets",
+      "https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources"
+    ]
+  },
+  {
+    "id": "lab-105",
+    "number": 105,
+    "title": "Rotate a Leaked Secret",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secrets",
+      "rotation",
+      "deployments",
+      "incident-response"
+    ],
+    "summary": "Replace a credential that leaked, then restart the pods that hold the old value in their environment.",
+    "scenario": "The SMTP password stored in Secret `smtp` (namespace `alerts`) was pasted into a public chat. The mail provider has already issued a new password: `N3w-Smtp-Pa55-2026`.\n\n1. Update the Secret's `password` key to the new value. Do not delete and recreate the Deployment.\n2. Deployment `notifier` reads the password from an environment variable. Make sure **every** running pod uses the new value.\n3. Record the old password in `/root/revoked.txt` so that the provider can confirm it is revoked.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: alerts\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: smtp\n  namespace: alerts\nstringData:\n  username: \"alerts@example.com\"\n  password: \"Old-Smtp-Leaked-99\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: notifier\n  namespace: alerts\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: notifier\n  template:\n    metadata:\n      labels:\n        app: notifier\n    spec:\n      containers:\n      - name: notifier\n        image: nginx:1.27\n        env:\n        - name: SMTP_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: smtp\n              key: password\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The old password is recorded",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/revoked.txt",
+            "pattern": "^Old-Smtp-Leaked-99$"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Secret holds the new password",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret smtp -n alerts -o jsonpath='{.data.password}' | base64 -d",
+            "contains": "N3w-Smtp-Pa55-2026"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret smtp -n alerts -o jsonpath='{.data.username}' | base64 -d",
+            "contains": "alerts@example.com"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Every pod uses the new password",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "notifier",
+            "query": "spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt']",
+            "namespace": "alerts",
+            "exists": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n alerts deploy/notifier -- env",
+            "contains": "SMTP_PASSWORD=N3w-Smtp-Pa55-2026"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "notifier",
+            "query": "status.readyReplicas",
+            "namespace": "alerts",
+            "equals": 2
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get secret smtp -n alerts -o jsonpath='{.data.password}' | base64 -d` prints the current value.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret generic smtp -n alerts --from-literal=... --dry-run=client -o yaml | kubectl apply -f -` updates the Secret in place. Keep the username key.",
+        "cost": 10
+      },
+      {
+        "text": "Environment variables are set when a container starts. `kubectl rollout restart deployment notifier -n alerts` replaces the pods.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get secret smtp -n alerts -o jsonpath='{.data.password}' | base64 -d > /root/revoked.txt",
+      "echo >> /root/revoked.txt",
+      "kubectl create secret generic smtp -n alerts --from-literal=username=alerts@example.com --from-literal=password=N3w-Smtp-Pa55-2026 --dry-run=client -o yaml | kubectl apply -f -",
+      "kubectl rollout restart deployment notifier -n alerts",
+      "kubectl exec -n alerts deploy/notifier -- env"
+    ],
+    "explanation": "Rotating a Secret is three steps: get a new credential from the system that issues it, update the Secret, and make every consumer pick it up. The last step depends on how the Secret is consumed. Mounted Secret volumes are refreshed by the kubelet within about a minute (unless mounted with `subPath`), but the application may cache the old value. Environment variables never change in a running container, so the pods must be replaced: `kubectl rollout restart` adds a `restartedAt` annotation to the pod template and performs a normal rolling update.\n\n`kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -` is the idiomatic way to update a Secret from literals or files without deleting it, so references and RBAC stay intact.\n\nFinally, revoke the old credential at the source. Updating Kubernetes does nothing about the copy that leaked. Tools such as the External Secrets Operator or a Vault agent automate rotation by syncing Secrets from a central store.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#editing-a-secret",
+      "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/kubectl_rollout_restart/"
+    ]
+  },
+  {
+    "id": "lab-106",
+    "number": 106,
+    "title": "Pull Images from a Private Registry",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "secrets",
+      "image-pull",
+      "serviceaccount",
+      "supply-chain"
+    ],
+    "summary": "Create a docker-registry Secret and attach it to a ServiceAccount so pods can pull from a private registry.",
+    "scenario": "Deployment `ledger` in namespace `payments` uses `registry.corp.example.com/payments/ledger:2.4.1`, and its pods are stuck in `ImagePullBackOff`. The registry's read-only robot account is in `/root/registry-credentials.txt`.\n\n1. Create a Secret `corp-registry` of type `kubernetes.io/dockerconfigjson` in `payments` with these credentials.\n2. Make every pod that uses the `default` ServiceAccount in `payments` pull with it, without changing the Deployment.\n3. Both replicas must run.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: payments\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: payments\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n"
+      ],
+      "files": [
+        {
+          "path": "/root/registry-credentials.txt",
+          "content": "server:   registry.corp.example.com\nusername: robot-k8s-pull\npassword: Zq8u4Kp2vW7tR1xe\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The pull secret exists with the right type",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "corp-registry",
+            "query": "type",
+            "namespace": "payments",
+            "equals": "kubernetes.io/dockerconfigjson"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret corp-registry -n payments -o jsonpath='{.data.\\.dockerconfigjson}' | base64 -d",
+            "contains": "registry.corp.example.com"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The default ServiceAccount uses it",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "ServiceAccount",
+            "name": "default",
+            "query": "imagePullSecrets[0].name",
+            "namespace": "payments",
+            "equals": "corp-registry"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Both replicas run",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "status.readyReplicas",
+            "namespace": "payments",
+            "equals": 2
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n payments",
+            "notContains": "ImagePullBackOff"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod` on a ledger pod shows `no basic auth credentials`.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret docker-registry corp-registry -n payments --docker-server=... --docker-username=... --docker-password=...`.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl patch serviceaccount default -n payments -p '{\"imagePullSecrets\":[{\"name\":\"corp-registry\"}]}'`. Pods pick it up when they are recreated: `kubectl rollout restart`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl describe pod -n payments $(kubectl get pods -n payments -o jsonpath='{.items[0].metadata.name}') | tail -2",
+      "kubectl create secret docker-registry corp-registry -n payments --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=Zq8u4Kp2vW7tR1xe",
+      "kubectl patch serviceaccount default -n payments -p '{\"imagePullSecrets\":[{\"name\":\"corp-registry\"}]}'",
+      "kubectl rollout restart deployment ledger -n payments",
+      "kubectl get pods -n payments"
+    ],
+    "explanation": "Private registries keep internal images (and the vulnerabilities and secrets that may hide in them) away from the public. The kubelet authenticates to them with `kubernetes.io/dockerconfigjson` Secrets listed in `imagePullSecrets`, either on the pod or on its ServiceAccount. Attaching the Secret to the ServiceAccount means teams do not need to add it to every manifest, and the admission controller copies it into each new pod.\n\nUse a dedicated, read-only robot account per cluster or namespace, never a person's credentials, and rotate it like any other Secret. Pull secrets are namespaced: a pod can only use Secrets from its own namespace.\n\nFor clusters that must not pull anything else, combine this with an allow-list of registries in admission control (an ImagePolicyWebhook, Kyverno or Gatekeeper) and `imagePullPolicy: Always` or the `AlwaysPullImages` admission plugin, so that one tenant cannot reuse another tenant's cached private image on a shared node.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/",
+      "https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#add-imagepullsecrets-to-a-service-account"
+    ]
+  },
+  {
+    "id": "lab-107",
+    "number": 107,
+    "title": "Run a Pod in the gVisor Sandbox",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "runtimeclass",
+      "gvisor",
+      "sandbox"
+    ],
+    "summary": "Create a RuntimeClass for gVisor and run an untrusted pod with it.",
+    "scenario": "containerd on this node already has gVisor configured as the runtime handler `runsc`.\n\n1. Create a RuntimeClass named `gvisor` that uses this handler.\n2. Run pod `untrusted` in namespace `sandbox` (manifest `/root/untrusted.yaml`) with this RuntimeClass.\n3. Prove that it runs in the sandbox: save the output of `dmesg` from inside the pod to `/root/gvisor-dmesg.txt`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: sandbox\n"
+      ],
+      "files": [
+        {
+          "path": "/root/untrusted.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: untrusted\n  namespace: sandbox\n  labels:\n    app: untrusted\nspec:\n  containers:\n  - name: untrusted\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "RuntimeClass gvisor uses the runsc handler",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RuntimeClass",
+            "name": "gvisor",
+            "query": "handler",
+            "equals": "runsc"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Pod untrusted runs under gVisor",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "untrusted",
+            "query": "spec.runtimeClassName",
+            "namespace": "sandbox",
+            "equals": "gvisor"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "untrusted",
+            "query": "status.phase",
+            "namespace": "sandbox",
+            "equals": "Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n sandbox untrusted -- uname -r",
+            "matches": "^4\\.4\\.0"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The sandbox is documented",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/gvisor-dmesg.txt",
+            "pattern": "Starting gVisor"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`grep -A1 'runtimes\\.' /etc/containerd/config.toml` lists the configured handlers.",
+        "cost": 5
+      },
+      {
+        "text": "A RuntimeClass is cluster-scoped: `apiVersion: node.k8s.io/v1`, `kind: RuntimeClass`, `handler: runsc`.",
+        "cost": 5
+      },
+      {
+        "text": "Set `spec.runtimeClassName: gvisor` in the pod.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "grep -A1 'runtimes\\.' /etc/containerd/config.toml",
+      "cat <<'EOF' > /root/gvisor.yaml\napiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: gvisor\nhandler: runsc\nEOF",
+      "kubectl apply -f /root/gvisor.yaml",
+      "sed -i 's/^spec:$/spec:\\n  runtimeClassName: gvisor/' /root/untrusted.yaml",
+      "kubectl apply -f /root/untrusted.yaml",
+      "kubectl exec -n sandbox untrusted -- dmesg > /root/gvisor-dmesg.txt",
+      "kubectl exec -n sandbox untrusted -- uname -r"
+    ],
+    "explanation": "Containers share the host kernel, so a kernel vulnerability reachable from inside a container is a node compromise. Sandboxed runtimes add a boundary: **gVisor** (`runsc`) implements the Linux system call interface in a user-space kernel written in Go, and only a small, filtered set of host syscalls is ever used. **Kata Containers** run each pod in a lightweight virtual machine with its own guest kernel.\n\nKubernetes selects the runtime per pod through a **RuntimeClass**, whose `handler` must match a runtime configured in containerd (`[plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.<handler>]`). A pod referencing a RuntimeClass that does not exist is rejected by admission, and one whose handler is not configured is stuck in `ContainerCreating`.\n\nInside gVisor, `dmesg` shows gVisor's own boot messages and `uname -r` reports `4.4.0`, the kernel version gVisor emulates. Expect some overhead for syscall-heavy workloads, and some syscalls or `/proc` features are not implemented.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/",
+      "https://gvisor.dev/docs/user_guide/containerd/quick_start/"
+    ]
+  },
+  {
+    "id": "lab-108",
+    "number": 108,
+    "title": "Move Untrusted Workloads into gVisor",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "runtimeclass",
+      "gvisor",
+      "sandbox",
+      "jsonpath"
+    ],
+    "summary": "Inventory which pods run in a sandbox and move the remaining untrusted Deployments into gVisor.",
+    "scenario": "Namespace `customer-code` runs Deployments that execute code uploaded by customers: `renderer`, `converter` and `scraper`. Only some of them were moved to the sandbox. RuntimeClass `gvisor` already exists.\n\n1. Move every Deployment in `customer-code` to the `gvisor` RuntimeClass.\n2. Write a report to `/root/runtimes.txt` with one line per pod in `customer-code`: `<pod-name> <runtimeClassName>`, after the migration.\n3. Deployment `api` in namespace `frontend` is trusted and must keep the default runtime.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: customer-code\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: frontend\n",
+        "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: gvisor\nhandler: runsc\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: renderer\n  namespace: customer-code\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: renderer\n  template:\n    metadata:\n      labels:\n        app: renderer\n    spec:\n      runtimeClassName: gvisor\n      containers:\n      - name: renderer\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: converter\n  namespace: customer-code\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: converter\n  template:\n    metadata:\n      labels:\n        app: converter\n    spec:\n      containers:\n      - name: converter\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: scraper\n  namespace: customer-code\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: scraper\n  template:\n    metadata:\n      labels:\n        app: scraper\n    spec:\n      containers:\n      - name: scraper\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: frontend\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: api\n  template:\n    metadata:\n      labels:\n        app: api\n    spec:\n      containers:\n      - name: api\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "All customer Deployments use gVisor",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "renderer",
+            "query": "spec.template.spec.runtimeClassName",
+            "namespace": "customer-code",
+            "equals": "gvisor"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "converter",
+            "query": "spec.template.spec.runtimeClassName",
+            "namespace": "customer-code",
+            "equals": "gvisor"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "scraper",
+            "query": "spec.template.spec.runtimeClassName",
+            "namespace": "customer-code",
+            "equals": "gvisor"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Their pods really run in the sandbox",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n customer-code deploy/renderer -- uname -r",
+            "matches": "^4\\.4\\.0"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n customer-code deploy/converter -- uname -r",
+            "matches": "^4\\.4\\.0"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n customer-code deploy/scraper -- uname -r",
+            "matches": "^4\\.4\\.0"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The report lists every pod with its runtime",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/runtimes.txt",
+            "pattern": "^renderer-\\S+ gvisor$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/runtimes.txt",
+            "pattern": "^converter-\\S+ gvisor$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/runtimes.txt",
+            "pattern": "^scraper-\\S+ gvisor$"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The trusted API is unchanged",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "api",
+            "query": "spec.template.spec.runtimeClassName",
+            "namespace": "frontend",
+            "absent": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pods -n customer-code -o jsonpath='{range .items[*]}{.metadata.name} {.spec.runtimeClassName}{\"\\n\"}{end}'` prints the report format.",
+        "cost": 10
+      },
+      {
+        "text": "`kubectl patch deployment <name> -n customer-code -p '{\"spec\":{\"template\":{\"spec\":{\"runtimeClassName\":\"gvisor\"}}}}'` rolls the pods.",
+        "cost": 10
+      },
+      {
+        "text": "Write the report after the rollout, when the new pods exist.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n customer-code -o jsonpath='{range .items[*]}{.metadata.name} {.spec.runtimeClassName}{\"\\n\"}{end}'",
+      "kubectl patch deployment converter -n customer-code -p '{\"spec\":{\"template\":{\"spec\":{\"runtimeClassName\":\"gvisor\"}}}}'",
+      "kubectl patch deployment scraper -n customer-code -p '{\"spec\":{\"template\":{\"spec\":{\"runtimeClassName\":\"gvisor\"}}}}'",
+      "kubectl get pods -n customer-code -o jsonpath='{range .items[*]}{.metadata.name} {.spec.runtimeClassName}{\"\\n\"}{end}' > /root/runtimes.txt",
+      "cat /root/runtimes.txt"
+    ],
+    "explanation": "The runtime is part of the pod spec, so moving a workload into a sandbox is a pod template change and a normal rollout. Pods created before the change keep the runtime they started with until they are replaced, which is why an inventory should look at pods rather than only at Deployments.\n\nA sandbox is worth its overhead for workloads that run code you do not control: customer plugins, CI jobs, notebook kernels, document converters with a history of parser bugs. Trusted, performance-sensitive services can stay on runc.\n\nTo make sure nobody quietly switches back, combine the RuntimeClass with admission control: a policy (Kyverno, Gatekeeper or a ValidatingAdmissionPolicy) that requires `runtimeClassName: gvisor` in namespaces labelled for untrusted code.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/",
+      "https://gvisor.dev/docs/"
+    ]
+  },
+  {
+    "id": "lab-109",
+    "number": 109,
+    "title": "Fix a RuntimeClass That Points at the Wrong Handler",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "runtimeclass",
+      "gvisor",
+      "troubleshooting"
+    ],
+    "summary": "Debug pods stuck in ContainerCreating because their RuntimeClass names a handler containerd does not have.",
+    "scenario": "Deployment `thumbnailer` in namespace `media` uses RuntimeClass `sandboxed`, and its pod never leaves `ContainerCreating`. The platform team says gVisor is installed and configured on the node.\n\n1. Find out why the pod cannot start.\n2. Fix the RuntimeClass `sandboxed` (keep its name) so that it uses gVisor. Do not change containerd's configuration or the Deployment.\n3. The pod must run inside gVisor.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: media\n",
+        "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: sandboxed\nhandler: gvisor\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: thumbnailer\n  namespace: media\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: thumbnailer\n  template:\n    metadata:\n      labels:\n        app: thumbnailer\n    spec:\n      runtimeClassName: sandboxed\n      containers:\n      - name: thumbnailer\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "RuntimeClass sandboxed uses the runsc handler",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RuntimeClass",
+            "name": "sandboxed",
+            "query": "handler",
+            "equals": "runsc"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The pod runs inside gVisor",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "thumbnailer",
+            "query": "status.readyReplicas",
+            "namespace": "media",
+            "equals": 1
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n media deploy/thumbnailer -- dmesg",
+            "contains": "Starting gVisor"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Nothing else was changed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "thumbnailer",
+            "query": "spec.template.spec.runtimeClassName",
+            "namespace": "media",
+            "equals": "sandboxed"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/containerd/config.toml",
+            "pattern": "runtimes.gvisor]",
+            "negate": true
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl describe pod` on the thumbnailer pod shows `no runtime for \"gvisor\" is configured`.",
+        "cost": 5
+      },
+      {
+        "text": "The handler is the name of the runtime section in `/etc/containerd/config.toml`, not the product name.",
+        "cost": 10
+      },
+      {
+        "text": "The `handler` field of a RuntimeClass is immutable: delete and recreate it. The pod is created again once the handler exists, or after `kubectl rollout restart`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n media",
+      "kubectl describe pod -n media $(kubectl get pods -n media -o jsonpath='{.items[0].metadata.name}') | tail -1",
+      "grep 'runtimes\\.' /etc/containerd/config.toml",
+      "kubectl delete runtimeclass sandboxed",
+      "cat <<'EOF' > /root/sandboxed.yaml\napiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: sandboxed\nhandler: runsc\nEOF",
+      "kubectl apply -f /root/sandboxed.yaml",
+      "kubectl rollout restart deployment thumbnailer -n media",
+      "kubectl exec -n media deploy/thumbnailer -- dmesg"
+    ],
+    "explanation": "A RuntimeClass maps a Kubernetes name (`sandboxed`) to a CRI **handler** (`runsc`). The handler must match a runtime section in containerd's configuration exactly: `[plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.runsc]`. When it does not, the kubelet cannot create the pod sandbox and the pod sits in `ContainerCreating` with `FailedCreatePodSandBox: no runtime for \"gvisor\" is configured`.\n\nThe `handler` field is immutable, so fixing it means deleting and recreating the RuntimeClass. Pods that reference a RuntimeClass by name do not need to change. Using a stable, descriptive RuntimeClass name such as `sandboxed` and keeping the handler detail in one object is a good practice: the platform team can later switch the implementation (gVisor to Kata, for example) without touching any workload.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/#setup",
+      "https://gvisor.dev/docs/user_guide/containerd/configuration/"
+    ]
+  },
+  {
+    "id": "lab-110",
+    "number": 110,
+    "title": "Register Kata Containers with containerd",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "runtimeclass",
+      "kata",
+      "containerd",
+      "sandbox"
+    ],
+    "summary": "Add a VM-based runtime to containerd, expose it through a RuntimeClass and run a pod in its own guest kernel.",
+    "scenario": "Kata Containers is installed on the node (`/usr/bin/containerd-shim-kata-v2`), but containerd does not know about it yet. Pod `vm-isolated` in namespace `secure` uses RuntimeClass `kata` and must run in its own virtual machine.\n\n1. Add a runtime named `kata` with `runtime_type = \"io.containerd.kata.v2\"` to `/etc/containerd/config.toml`, next to the existing runtimes.\n2. Make containerd load the new configuration.\n3. Create the RuntimeClass `kata` and run the pod from `/root/vm-isolated.yaml`.\n\nInside the pod, `uname -r` must show the guest kernel, not the node's `5.15.0-122-generic`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: secure\n"
+      ],
+      "files": [
+        {
+          "path": "/root/vm-isolated.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: vm-isolated\n  namespace: secure\n  labels:\n    app: vm-isolated\nspec:\n  runtimeClassName: kata\n  containers:\n  - name: vm-isolated\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+        },
+        {
+          "path": "/usr/bin/containerd-shim-kata-v2",
+          "content": "{{binary:containerd-shim-kata-v2}}",
+          "mode": "755"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "containerd has the kata runtime and was restarted",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/etc/containerd/config.toml",
+            "pattern": "runtimes\\.kata\\]"
+          },
+          {
+            "type": "fileContains",
+            "path": "/etc/containerd/config.toml",
+            "pattern": "io\\.containerd\\.kata\\.v2"
+          },
+          {
+            "type": "serviceRestarted",
+            "service": "containerd"
+          },
+          {
+            "type": "commandOutput",
+            "command": "systemctl is-active containerd",
+            "matches": "^active"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "RuntimeClass kata exists",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RuntimeClass",
+            "name": "kata",
+            "query": "handler",
+            "equals": "kata"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The pod runs in a VM with its own kernel",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "vm-isolated",
+            "query": "status.phase",
+            "namespace": "secure",
+            "equals": "Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n secure vm-isolated -- uname -r",
+            "matches": "^6\\.1\\.62"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n secure vm-isolated -- dmesg",
+            "contains": "Hypervisor detected"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Look at how `runsc` is declared in `/etc/containerd/config.toml` and add a sibling section for `kata`.",
+        "cost": 5
+      },
+      {
+        "text": "containerd reads its configuration only at start-up: `systemctl restart containerd`. Running containers survive the restart.",
+        "cost": 10
+      },
+      {
+        "text": "Then `kubectl apply` a RuntimeClass with `handler: kata` and the pod.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "grep -n 'runtimes\\.' /etc/containerd/config.toml",
+      "cat >> /etc/containerd/config.toml <<'EOF'\n        [plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.kata]\n          runtime_type = \"io.containerd.kata.v2\"\nEOF",
+      "systemctl restart containerd",
+      "systemctl is-active containerd",
+      "cat <<'EOF' > /root/kata.yaml\napiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: kata\nhandler: kata\nEOF",
+      "kubectl apply -f /root/kata.yaml",
+      "kubectl apply -f /root/vm-isolated.yaml",
+      "kubectl exec -n secure vm-isolated -- uname -r"
+    ],
+    "explanation": "Kata Containers runs each pod inside a lightweight virtual machine (QEMU, Cloud Hypervisor or Firecracker) with its own guest kernel. A kernel exploit inside the pod compromises only the guest; the attacker then still has to break out of the hypervisor. The cost is memory and start-up time per pod, which a RuntimeClass can account for with `overhead.podFixed`.\n\ncontainerd discovers runtimes from its configuration file, and only at start-up. After editing `/etc/containerd/config.toml`, restart containerd (existing containers keep running because their shims are separate processes) and check `systemctl status containerd` and `crictl info` for errors. Until then, pods using the new handler stay in `ContainerCreating`.\n\nIn multi-node clusters only some nodes may have Kata (it needs hardware virtualization). Use `scheduling.nodeSelector` in the RuntimeClass so that pods using it land only on capable nodes.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/",
+      "https://github.com/kata-containers/kata-containers/blob/main/docs/how-to/containerd-kata.md"
+    ]
+  },
+  {
+    "id": "lab-111",
+    "number": 111,
+    "title": "Enable Istio Sidecar Injection for a Namespace",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "mtls",
+      "istio",
+      "service-mesh"
+    ],
+    "summary": "Turn on automatic sidecar injection and roll the existing workloads so they join the mesh.",
+    "scenario": "Istio is installed in `istio-system`. The team wants the Deployments `orders` and `payments-api` in namespace `orders` to join the mesh so their traffic can be encrypted with mTLS.\n\n1. Enable automatic sidecar injection for namespace `orders`.\n2. Make the existing pods of both Deployments get the `istio-proxy` sidecar.\n\nEvery pod in `orders` must show `2/2` containers ready afterwards.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: orders\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: orders\n  namespace: orders\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: orders\n  template:\n    metadata:\n      labels:\n        app: orders\n    spec:\n      containers:\n      - name: orders\n        image: nginx:1.27\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments-api\n  namespace: orders\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: payments-api\n  template:\n    metadata:\n      labels:\n        app: payments-api\n    spec:\n      containers:\n      - name: payments-api\n        image: nginx:1.27\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Injection is enabled for the namespace",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "orders",
+            "query": "metadata.labels['istio-injection']",
+            "equals": "enabled"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Every pod has the sidecar",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n orders -l app=orders -o jsonpath='{.items[*].spec.containers[*].name}'",
+            "matches": "^orders istio-proxy orders istio-proxy$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n orders -l app=payments-api -o jsonpath='{.items[*].spec.containers[*].name}'",
+            "matches": "^payments-api istio-proxy$"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n orders",
+            "notContains": "1/1"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Istio's injection webhook acts on namespaces labelled `istio-injection=enabled`.",
+        "cost": 5
+      },
+      {
+        "text": "Injection happens when a pod is created. Existing pods need to be replaced: `kubectl rollout restart deployment -n orders orders payments-api`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl label namespace orders istio-injection=enabled",
+      "kubectl rollout restart deployment orders -n orders",
+      "kubectl rollout restart deployment payments-api -n orders",
+      "kubectl get pods -n orders"
+    ],
+    "explanation": "A service mesh such as Istio or Linkerd adds a proxy to every pod. The proxies get workload certificates from the mesh's CA (identity based on the ServiceAccount, in SPIFFE format), and encrypt and authenticate pod-to-pod traffic with mutual TLS without any change to the application. This is the most common way to meet the CKS requirement of encrypting pod-to-pod traffic.\n\nIstio injects the `istio-proxy` container with a mutating admission webhook, so only pods created after the namespace is labelled get it. Roll every Deployment, StatefulSet and DaemonSet afterwards and check that pods show one more ready container. Individual pods can opt out with the label `sidecar.istio.io/inject: \"false\"`.\n\nJoining the mesh is only the first step: by default Istio runs in PERMISSIVE mode and still accepts plaintext. Enforcing mTLS is the next lab.",
+    "references": [
+      "https://istio.io/latest/docs/setup/additional-setup/sidecar-injection/",
+      "https://kubernetes.io/docs/concepts/services-networking/#the-kubernetes-network-model"
+    ]
+  },
+  {
+    "id": "lab-112",
+    "number": 112,
+    "title": "Enforce Strict mTLS in a Namespace",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "mtls",
+      "istio",
+      "service-mesh",
+      "peerauthentication"
+    ],
+    "summary": "Stop a meshed namespace from accepting plaintext traffic with a PeerAuthentication policy.",
+    "scenario": "All pods in namespace `inventory` run with Istio sidecars, but the mesh is still in its default PERMISSIVE mode: pod `scanner` in namespace `tools`, which has no sidecar, can call `http://stock.inventory` in plaintext.\n\n1. Require mutual TLS for **all** workloads in `inventory`, using a PeerAuthentication named `default`.\n2. Afterwards `scanner` must be refused, while pod `client` in `inventory` (meshed) can still reach `stock`.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: inventory\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tools\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: stock\n  namespace: inventory\n  labels:\n    app: stock\nspec:\n  containers:\n  - name: stock\n    image: nginx:1.27\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: client\n  namespace: inventory\n  labels:\n    app: client\nspec:\n  containers:\n  - name: client\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: stock\n  namespace: inventory\nspec:\n  clusterIP: 10.96.112.10\n  selector:\n    app: stock\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: scanner\n  namespace: tools\n  labels:\n    app: scanner\nspec:\n  containers:\n  - name: scanner\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "A namespace-wide STRICT policy exists",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.mtls.mode",
+            "namespace": "inventory",
+            "equals": "STRICT"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.selector",
+            "namespace": "inventory",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Plaintext clients are refused",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n tools scanner -- wget -qO- http://stock.inventory",
+            "contains": "reset by peer"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Meshed clients still work",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n inventory client -c client -- wget -qO- http://stock",
+            "contains": "Welcome to nginx"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl exec -n tools scanner -- wget -qO- http://stock.inventory` shows that plaintext works today.",
+        "cost": 5
+      },
+      {
+        "text": "A PeerAuthentication without `selector` applies to the whole namespace; `spec.mtls.mode: STRICT` rejects plaintext.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl exec -n tools scanner -- wget -qO- http://stock.inventory",
+      "cat <<'EOF' > /root/strict.yaml\napiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: inventory\nspec:\n  mtls:\n    mode: STRICT\nEOF",
+      "kubectl apply -f /root/strict.yaml",
+      "kubectl exec -n tools scanner -- wget -qO- http://stock.inventory",
+      "kubectl exec -n inventory client -c client -- wget -qO- http://stock"
+    ],
+    "explanation": "`PeerAuthentication` controls what a sidecar accepts on inbound connections:\n\n- **PERMISSIVE** (default): both mTLS and plaintext. Useful while migrating, but anything outside the mesh can still talk to the workload unencrypted and unauthenticated.\n- **STRICT**: only mTLS from workloads with a mesh identity. Plaintext connections are reset.\n- **DISABLE**: plaintext only.\n\nScope follows the object: a policy in `istio-system` without a selector is mesh-wide, a policy without a selector in another namespace covers that namespace, and a policy with `selector.matchLabels` covers matching workloads (and can set `portLevelMtls`). The most specific one wins.\n\nClients inside the mesh need no change: Istio's auto mTLS upgrades their connections. mTLS gives encryption and identity; to decide who may call whom, add `AuthorizationPolicy` objects on top, and keep NetworkPolicies for defence in depth.",
+    "references": [
+      "https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/",
+      "https://istio.io/latest/docs/reference/config/security/peer_authentication/"
+    ]
+  },
+  {
+    "id": "lab-113",
+    "number": 113,
+    "title": "Mesh-Wide Strict mTLS with a Port Exception",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "mtls",
+      "istio",
+      "service-mesh",
+      "peerauthentication"
+    ],
+    "summary": "Make the whole mesh STRICT, then open a single metrics port to a Prometheus that is not in the mesh.",
+    "scenario": "Security wants mutual TLS everywhere in the mesh. One complication: Prometheus in namespace `monitoring` runs **without** a sidecar and scrapes pod `api` in namespace `catalog` on port **9090**.\n\n1. Enforce STRICT mTLS for the entire mesh with a single PeerAuthentication.\n2. Allow plaintext **only** on port 9090 of the `app: api` workload in `catalog`, with a PeerAuthentication named `api-metrics`. Port 80 of `api` must stay STRICT.\n\nTest from pod `prometheus` in `monitoring`: port 9090 of `api` answers, port 80 is reset.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: catalog\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: catalog\n  labels:\n    app: api\nspec:\n  containers:\n  - name: api\n    image: nginx:1.27\n    ports:\n    - containerPort: 80\n    - containerPort: 9090\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: catalog\nspec:\n  clusterIP: 10.96.113.10\n  selector:\n    app: api\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: prometheus\n  namespace: monitoring\n  labels:\n    app: prometheus\nspec:\n  containers:\n  - name: prometheus\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The mesh is STRICT by default",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.mtls.mode",
+            "namespace": "istio-system",
+            "equals": "STRICT"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.selector",
+            "namespace": "istio-system",
+            "absent": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "Only the metrics port is relaxed",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "api-metrics",
+            "query": "spec.selector.matchLabels.app",
+            "namespace": "catalog",
+            "equals": "api"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "api-metrics",
+            "query": "spec.portLevelMtls['9090'].mode",
+            "namespace": "catalog",
+            "equals": "PERMISSIVE"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Prometheus can scrape but not call the API",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n monitoring prometheus -- wget -qO- http://$(kubectl get pod api -n catalog -o jsonpath='{.status.podIP}'):9090/metrics",
+            "notContains": "reset"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n monitoring prometheus -- wget -qO- http://api.catalog",
+            "contains": "reset by peer"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "A PeerAuthentication in the root namespace `istio-system` without a selector applies to the whole mesh.",
+        "cost": 10
+      },
+      {
+        "text": "`portLevelMtls` only works in a policy with a `selector`. Keys are the container ports, not Service ports.",
+        "cost": 10
+      },
+      {
+        "text": "Scrape the pod IP directly: `kubectl get pod api -n catalog -o jsonpath='{.status.podIP}'`.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/mesh-strict.yaml\napiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: istio-system\nspec:\n  mtls:\n    mode: STRICT\nEOF",
+      "kubectl apply -f /root/mesh-strict.yaml",
+      "cat <<'EOF' > /root/api-metrics.yaml\napiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: api-metrics\n  namespace: catalog\nspec:\n  selector:\n    matchLabels:\n      app: api\n  mtls:\n    mode: STRICT\n  portLevelMtls:\n    9090:\n      mode: PERMISSIVE\nEOF",
+      "kubectl apply -f /root/api-metrics.yaml",
+      "kubectl get peerauthentication -A",
+      "kubectl exec -n monitoring prometheus -- wget -qO- http://api.catalog"
+    ],
+    "explanation": "Istio evaluates PeerAuthentication from the most specific to the least: a workload policy (selector) overrides the namespace policy, which overrides the mesh-wide policy in the root namespace (`istio-system`). Inside a workload policy, `portLevelMtls` can set a different mode per container port.\n\nThis makes it possible to go STRICT everywhere and carve out narrow, documented exceptions instead of leaving whole namespaces PERMISSIVE. Typical exceptions are metrics or health-check ports scraped by components outside the mesh. Better still is to bring the scraper into the mesh or use Istio's metrics merging, so that no exception is needed at all.\n\nKeep in mind that a PERMISSIVE port accepts plaintext from anyone who can reach the pod: protect it with a NetworkPolicy that only allows the monitoring namespace.",
+    "references": [
+      "https://istio.io/latest/docs/reference/config/security/peer_authentication/",
+      "https://istio.io/latest/docs/concepts/security/#peer-authentication"
+    ]
+  },
+  {
+    "id": "lab-114",
+    "number": 114,
+    "title": "Bring an Opted-Out Workload Back into the Mesh",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "mtls",
+      "istio",
+      "service-mesh",
+      "troubleshooting"
+    ],
+    "summary": "Find the Deployment that skipped sidecar injection and cannot talk to a STRICT service, and fix it.",
+    "scenario": "Namespace `finance` enforces STRICT mTLS. Since then, Deployment `reports` gets `Connection reset by peer` when it calls `http://ledger`. Other workloads in the namespace are fine.\n\n1. Find out why `reports` is affected.\n2. Fix the Deployment (manifest `/root/reports.yaml`) so its pods join the mesh. Do **not** relax the PeerAuthentication.\n3. `wget -qO- http://ledger` from a `reports` pod must succeed.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: finance\n  labels:\n    istio-injection: \"enabled\"\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ledger\n  namespace: finance\n  labels:\n    app: ledger\nspec:\n  containers:\n  - name: ledger\n    image: nginx:1.27\n  - name: istio-proxy\n    image: docker.io/istio/proxyv2:1.23.2\n    securityContext:\n      allowPrivilegeEscalation: false\n      capabilities:\n        drop: [\"ALL\"]\n      runAsNonRoot: true\n      runAsUser: 1337\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: ledger\n  namespace: finance\nspec:\n  clusterIP: 10.96.114.10\n  selector:\n    app: ledger\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: reports\n  namespace: finance\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: reports\n      sidecar.istio.io/inject: false\n  template:\n    metadata:\n      labels:\n        app: reports\n        sidecar.istio.io/inject: false\n    spec:\n      containers:\n      - name: reports\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n",
+        "apiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: finance\nspec:\n  mtls:\n    mode: STRICT\n"
+      ],
+      "files": [
+        {
+          "path": "/root/reports.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: reports\n  namespace: finance\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: reports\n      sidecar.istio.io/inject: false\n  template:\n    metadata:\n      labels:\n        app: reports\n        sidecar.istio.io/inject: false\n    spec:\n      containers:\n      - name: reports\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "STRICT mTLS is unchanged",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.mtls.mode",
+            "namespace": "finance",
+            "equals": "STRICT"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "reports pods have a sidecar",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "reports",
+            "query": "spec.template.metadata.labels['sidecar.istio.io/inject']",
+            "namespace": "finance",
+            "absent": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n finance -l app=reports -o jsonpath='{.items[*].spec.containers[*].name}'",
+            "contains": "istio-proxy"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "reports can reach the ledger",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n finance deploy/reports -c reports -- wget -qO- http://ledger",
+            "contains": "Welcome to nginx"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get pods -n finance` shows which pods have only one container.",
+        "cost": 5
+      },
+      {
+        "text": "Look at the pod template labels and annotations of `reports`: `sidecar.istio.io/inject: \"false\"` opts a workload out.",
+        "cost": 10
+      },
+      {
+        "text": "Remove the label from the template (and from the selector, which must still match) and apply. The new pods are injected.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get pods -n finance",
+      "kubectl get deployment reports -n finance -o jsonpath='{.spec.template.metadata.labels}'",
+      "kubectl delete deployment reports -n finance",
+      "cat <<'EOF' > /root/reports.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: reports\n  namespace: finance\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: reports\n  template:\n    metadata:\n      labels:\n        app: reports\n    spec:\n      containers:\n      - name: reports\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\nEOF",
+      "kubectl apply -f /root/reports.yaml",
+      "kubectl exec -n finance deploy/reports -c reports -- wget -qO- http://ledger"
+    ],
+    "explanation": "Sidecar injection can be disabled per workload with the label (or legacy annotation) `sidecar.istio.io/inject: \"false\"`. That is legitimate for a few infrastructure pods, but in a STRICT namespace an opted-out client has no certificate and every call to a meshed service is reset. Opt-outs are also an easy way to bypass mesh policies, so they deserve review.\n\nHere the label is also part of the Deployment's selector. Selectors are immutable, so the Deployment has to be recreated rather than edited. That is the cleanest fix anyway: the new pods are created in a namespace with injection enabled and get their sidecar.\n\nTo prevent opt-outs from coming back, restrict the label with admission policies, or move to Istio's ambient mode where encryption no longer depends on a per-pod sidecar.",
+    "references": [
+      "https://istio.io/latest/docs/setup/additional-setup/sidecar-injection/#controlling-the-injection-policy",
+      "https://istio.io/latest/docs/ops/common-problems/network-issues/"
+    ]
+  },
+  {
+    "id": "lab-115",
+    "number": 115,
+    "title": "Restrict a hostPath Mount to Read-Only Logs",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 15,
+    "tags": [
+      "hostpath",
+      "volumes",
+      "daemonsets",
+      "least-privilege"
+    ],
+    "summary": "A log agent mounts the whole node filesystem read-write. Reduce it to read-only access to pod logs.",
+    "scenario": "DaemonSet `log-agent` in namespace `logging` (manifest `/root/log-agent.yaml`) mounts the node's root filesystem `/` read-write at `/host`, which gives it control of the node. It only needs to read pod logs.\n\n1. Replace the mount with a hostPath volume for `/var/log/pods` (type `Directory`), mounted read-only at the same path inside the container.\n2. Inside the agent, writing to `/var/log/pods` must fail with `Read-only file system`, and `/host` must no longer exist.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: logging\n  labels:\n    pod-security.kubernetes.io/enforce: \"privileged\"\n",
+        "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: log-agent\n  namespace: logging\nspec:\n  selector:\n    matchLabels:\n      app: log-agent\n  template:\n    metadata:\n      labels:\n        app: log-agent\n    spec:\n      containers:\n      - name: agent\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        volumeMounts:\n        - name: host\n          mountPath: /host\n      volumes:\n      - name: host\n        hostPath:\n          path: /\n"
+      ],
+      "files": [
+        {
+          "path": "/root/log-agent.yaml",
+          "content": "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: log-agent\n  namespace: logging\nspec:\n  selector:\n    matchLabels:\n      app: log-agent\n  template:\n    metadata:\n      labels:\n        app: log-agent\n    spec:\n      containers:\n      - name: agent\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        volumeMounts:\n        - name: host\n          mountPath: /host\n      volumes:\n      - name: host\n        hostPath:\n          path: /\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Only /var/log/pods is mounted from the host",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "log-agent",
+            "query": "spec.template.spec.volumes[0].hostPath.path",
+            "namespace": "logging",
+            "equals": "/var/log/pods"
+          },
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "log-agent",
+            "query": "spec.template.spec.volumes[0].hostPath.type",
+            "namespace": "logging",
+            "equals": "Directory"
+          },
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "log-agent",
+            "query": "spec.template.spec.volumes[*].hostPath.path",
+            "namespace": "logging",
+            "notEquals": "/"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The mount is read-only",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "DaemonSet",
+            "name": "log-agent",
+            "query": "spec.template.spec.containers[0].volumeMounts[0].readOnly",
+            "namespace": "logging",
+            "equals": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n logging ds/log-agent -- touch /var/log/pods/tamper",
+            "contains": "Read-only file system"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get ds log-agent -n logging -o yaml` shows the volume and the mount.",
+        "cost": 5
+      },
+      {
+        "text": "Set `hostPath.path: /var/log/pods`, `type: Directory`, and `readOnly: true` on the volumeMount.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "cat <<'EOF' > /root/log-agent.yaml\napiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: log-agent\n  namespace: logging\nspec:\n  selector:\n    matchLabels:\n      app: log-agent\n  template:\n    metadata:\n      labels:\n        app: log-agent\n    spec:\n      containers:\n      - name: agent\n        image: busybox:1.36\n        command: [\"sleep\", \"3600\"]\n        volumeMounts:\n        - name: pod-logs\n          mountPath: /var/log/pods\n          readOnly: true\n      volumes:\n      - name: pod-logs\n        hostPath:\n          path: /var/log/pods\n          type: Directory\nEOF",
+      "kubectl apply -f /root/log-agent.yaml",
+      "kubectl exec -n logging ds/log-agent -- touch /var/log/pods/tamper"
+    ],
+    "explanation": "A writable hostPath of `/` is equivalent to root on the node: the container can edit `/etc/shadow`, drop a static pod into `/etc/kubernetes/manifests` or read the kubelet's credentials. Even narrower hostPaths are dangerous (`/var/run/containerd`, `/etc`, `/var/lib/kubelet`), which is why the baseline Pod Security Standard forbids hostPath entirely.\n\nWhen a node agent genuinely needs host files, run it in a dedicated namespace and give it the narrowest path, `readOnly: true` on the mount, and a `type` (`Directory`, `File`) so the pod fails instead of creating something unexpected. Note that `readOnly: true` makes the mount read-only, but sub-mounts below it can stay writable unless `recursiveReadOnly: Enabled` is set (Kubernetes v1.31+).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/storage/volumes/#hostpath",
+      "https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline"
+    ]
+  },
+  {
+    "id": "lab-116",
+    "number": 116,
+    "title": "Mount Only the Secret Key a Container Needs",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "secrets",
+      "volumes",
+      "least-privilege"
+    ],
+    "summary": "Use items to project a single key of a shared Secret, with its own file name and mode.",
+    "scenario": "Secret `partner-keys` in namespace `integrations` holds credentials for several partners. Deployment `webhook` only needs the key `signing-key`, but mounts the whole Secret at `/etc/webhook`.\n\nChange the Deployment (manifest `/root/webhook.yaml`) so that:\n\n1. only `signing-key` is mounted, as the file `/etc/webhook/signing.key`,\n2. with file mode `0400`.\n\nNo other partner credential may be visible in the container.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: integrations\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: partner-keys\n  namespace: integrations\nstringData:\n  signing-key: \"whsec_9b7e1c\"\n  acme-api-token: \"acme_live_77f2\"\n  globex-password: \"Globex!2026\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: webhook\n  namespace: integrations\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: webhook\n  template:\n    metadata:\n      labels:\n        app: webhook\n    spec:\n      containers:\n      - name: webhook\n        image: nginx:1.27\n        volumeMounts:\n        - name: keys\n          mountPath: /etc/webhook\n          readOnly: true\n      volumes:\n      - name: keys\n        secret:\n          secretName: partner-keys\n"
+      ],
+      "files": [
+        {
+          "path": "/root/webhook.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: webhook\n  namespace: integrations\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: webhook\n  template:\n    metadata:\n      labels:\n        app: webhook\n    spec:\n      containers:\n      - name: webhook\n        image: nginx:1.27\n        volumeMounts:\n        - name: keys\n          mountPath: /etc/webhook\n          readOnly: true\n      volumes:\n      - name: keys\n        secret:\n          secretName: partner-keys\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "Only the signing key is projected",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "webhook",
+            "query": "spec.template.spec.volumes[0].secret.items[0].key",
+            "namespace": "integrations",
+            "equals": "signing-key"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "webhook",
+            "query": "spec.template.spec.volumes[0].secret.items[0].path",
+            "namespace": "integrations",
+            "equals": "signing.key"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "webhook",
+            "query": "spec.template.spec.volumes[0].secret.items[0].mode",
+            "namespace": "integrations",
+            "equals": 256
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The container sees exactly one file",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n integrations deploy/webhook -- cat /etc/webhook/signing.key",
+            "contains": "whsec_9b7e1c"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n integrations deploy/webhook -- ls /etc/webhook",
+            "equals": "signing.key\n"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl exec -n integrations deploy/webhook -- ls /etc/webhook` shows every key as a file.",
+        "cost": 5
+      },
+      {
+        "text": "`secret.items` lists the keys to project, each with a `path` and an optional `mode`. Keys not listed are not mounted.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl exec -n integrations deploy/webhook -- ls /etc/webhook",
+      "cat <<'EOF' > /root/webhook.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: webhook\n  namespace: integrations\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: webhook\n  template:\n    metadata:\n      labels:\n        app: webhook\n    spec:\n      containers:\n      - name: webhook\n        image: nginx:1.27\n        volumeMounts:\n        - name: keys\n          mountPath: /etc/webhook\n          readOnly: true\n      volumes:\n      - name: keys\n        secret:\n          secretName: partner-keys\n          items:\n          - key: signing-key\n            path: signing.key\n            mode: 0400\nEOF",
+      "kubectl apply -f /root/webhook.yaml",
+      "kubectl exec -n integrations deploy/webhook -- ls /etc/webhook"
+    ],
+    "explanation": "A Secret volume mounts every key by default. When a Secret is shared, that hands each consumer all the other credentials too. `items` projects only the listed keys, under the file names you choose, with a per-file `mode` that overrides `defaultMode`.\n\nBetter still, split Secrets by consumer so that RBAC and audit logs can tell them apart. Where several Secrets are needed in one directory, a `projected` volume combines specific keys from several Secrets and ConfigMaps.\n\nModes in YAML are octal (`0400`), in JSON they are decimal (`256`); `kubectl get -o yaml` shows the decimal form.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/configuration/secret/#projection-of-secret-keys-to-specific-paths",
+      "https://kubernetes.io/docs/concepts/storage/projected-volumes/"
+    ]
+  },
+  {
+    "id": "lab-117",
+    "number": 117,
+    "title": "Remove a Plaintext Password from a Pod Spec",
+    "domain": 4,
+    "difficulty": "easy",
+    "xp": 100,
+    "timeLimitMinutes": 10,
+    "tags": [
+      "secrets",
+      "deployments"
+    ],
+    "summary": "A Deployment has its admin password written into the manifest. Move it into a Secret.",
+    "scenario": "Deployment `dashboards` in namespace `observability` sets `ADMIN_PASSWORD` as a literal value in its pod template, so anyone who can read Deployments (and the Git repository) sees it.\n\n1. Create Secret `dashboards-admin` with key `password` holding the current password.\n2. Change the Deployment (manifest `/root/dashboards.yaml`) to read `ADMIN_PASSWORD` from that Secret.\n\nThe password must no longer appear anywhere in the Deployment object.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: observability\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: dashboards\n  namespace: observability\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: dashboards\n  template:\n    metadata:\n      labels:\n        app: dashboards\n    spec:\n      containers:\n      - name: dashboards\n        image: nginx:1.27\n        env:\n        - name: ADMIN_USER\n          value: admin\n        - name: ADMIN_PASSWORD\n          value: Grafana-Admin-2026\n"
+      ],
+      "files": [
+        {
+          "path": "/root/dashboards.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: dashboards\n  namespace: observability\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: dashboards\n  template:\n    metadata:\n      labels:\n        app: dashboards\n    spec:\n      containers:\n      - name: dashboards\n        image: nginx:1.27\n        env:\n        - name: ADMIN_USER\n          value: admin\n        - name: ADMIN_PASSWORD\n          value: Grafana-Admin-2026\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The Secret holds the password",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get secret dashboards-admin -n observability -o jsonpath='{.data.password}' | base64 -d",
+            "contains": "Grafana-Admin-2026"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The Deployment no longer contains it",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl get deployment dashboards -n observability -o yaml",
+            "notContains": "Grafana-Admin-2026"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "dashboards",
+            "query": "spec.template.spec.containers[0].env[1].valueFrom.secretKeyRef.name",
+            "namespace": "observability",
+            "equals": "dashboards-admin"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The application still gets it",
+        "checks": [
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n observability deploy/dashboards -- env",
+            "contains": "ADMIN_PASSWORD=Grafana-Admin-2026"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get deploy dashboards -n observability -o yaml | grep -A1 PASSWORD` shows the literal.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl create secret generic dashboards-admin -n observability --from-literal=password=...`, then use `valueFrom.secretKeyRef` in the env entry.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create secret generic dashboards-admin -n observability --from-literal=password=Grafana-Admin-2026",
+      "cat <<'EOF' > /root/dashboards.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: dashboards\n  namespace: observability\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: dashboards\n  template:\n    metadata:\n      labels:\n        app: dashboards\n    spec:\n      containers:\n      - name: dashboards\n        image: nginx:1.27\n        env:\n        - name: ADMIN_USER\n          value: admin\n        - name: ADMIN_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: dashboards-admin\n              key: password\nEOF",
+      "kubectl apply -f /root/dashboards.yaml",
+      "kubectl get deployment dashboards -n observability -o yaml | grep -c Grafana-Admin-2026"
+    ],
+    "explanation": "A literal `value` in a pod template is stored in the Deployment, its ReplicaSets and every Pod object, shown by `kubectl describe` and `kubectl get -o yaml`, readable by every role that can read workloads, and usually committed to Git with the manifest. Secrets are a separate resource with their own RBAC and optional encryption at rest.\n\nMoving the value is only half the job: it has been exposed, so rotate it. Also check the ReplicaSet history (`kubectl get rs -n observability`), which keeps old templates, including the literal, until they are garbage collected; lowering `revisionHistoryLimit` or deleting old ReplicaSets removes them.\n\nFor GitOps, keep the Secret itself out of Git too: use Sealed Secrets, SOPS, or an external secret store with the External Secrets Operator.",
+    "references": [
+      "https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/",
+      "https://kubernetes.io/docs/concepts/security/secrets-good-practices/"
+    ]
+  },
+  {
+    "id": "lab-118",
+    "number": 118,
+    "title": "Exempt Sandboxed Pods from Pod Security",
+    "domain": 4,
+    "difficulty": "hard",
+    "xp": 350,
+    "timeLimitMinutes": 25,
+    "tags": [
+      "pss",
+      "runtimeclass",
+      "gvisor",
+      "admission"
+    ],
+    "summary": "Let privileged CI builders run only inside gVisor, while every other pod in the namespace stays at baseline.",
+    "scenario": "CI image builds in namespace `ci` need a privileged container. The namespace enforces **baseline**, so they are rejected. Security agreed to allow it **only** inside the gVisor sandbox, where \"privileged\" refers to the sandbox kernel, not the node.\n\n1. Configure the PodSecurity admission plugin (file `/etc/kubernetes/admission/pss.yaml`) to exempt pods that use RuntimeClass `gvisor`. Do not exempt any namespace or user.\n2. Make the API server use it. Keep the namespace label `enforce=baseline`.\n3. `/root/builder.yaml` (gVisor, privileged) must be accepted and run; `/root/plain-builder.yaml` (runc, privileged) must still be rejected.",
+    "setup": {
+      "resources": [
+        "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: gvisor\nhandler: runsc\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ci\n  labels:\n    pod-security.kubernetes.io/enforce: \"baseline\"\n"
+      ],
+      "files": [
+        {
+          "path": "/root/builder.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: builder\n  namespace: ci\n  labels:\n    app: builder\nspec:\n  runtimeClassName: gvisor\n  containers:\n  - name: builder\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    securityContext:\n      privileged: true\n"
+        },
+        {
+          "path": "/root/plain-builder.yaml",
+          "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: plain-builder\n  namespace: ci\n  labels:\n    app: plain-builder\nspec:\n  containers:\n  - name: plain-builder\n    image: busybox:1.36\n    command: [\"sleep\", \"3600\"]\n    securityContext:\n      privileged: true\n"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The configuration exempts only the gVisor RuntimeClass",
+        "checks": [
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/admission/pss.yaml",
+            "query": "plugins[0].configuration.exemptions.runtimeClasses",
+            "equals": [
+              "gvisor"
+            ]
+          },
+          {
+            "type": "yamlPath",
+            "path": "/etc/kubernetes/admission/pss.yaml",
+            "query": "plugins[0].configuration.kind",
+            "equals": "PodSecurityConfiguration"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The API server uses it and is healthy",
+        "checks": [
+          {
+            "type": "staticPodFlag",
+            "component": "kube-apiserver",
+            "flag": "admission-control-config-file",
+            "value": "/etc/kubernetes/admission/pss.yaml"
+          },
+          {
+            "type": "apiServerHealthy"
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "The namespace still enforces baseline",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "ci",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "baseline"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "Sandboxed builds run, unsandboxed ones are rejected",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Pod",
+            "name": "builder",
+            "query": "status.phase",
+            "namespace": "ci",
+            "equals": "Running"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl apply -f /root/plain-builder.yaml",
+            "contains": "violates PodSecurity \"baseline:latest\": privileged"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`exemptions.runtimeClasses` in a `PodSecurityConfiguration` skips the checks for pods with that `runtimeClassName`.",
+        "cost": 10
+      },
+      {
+        "text": "Mount `/etc/kubernetes/admission` into the API server pod and add `--admission-control-config-file`.",
+        "cost": 10
+      },
+      {
+        "text": "Namespace labels still decide the level for other pods, so `plain-builder` stays rejected.",
+        "cost": 5
+      }
+    ],
+    "solution": [
+      "mkdir -p /etc/kubernetes/admission",
+      "cat <<'EOF' > /etc/kubernetes/admission/pss.yaml\napiVersion: apiserver.config.k8s.io/v1\nkind: AdmissionConfiguration\nplugins:\n- name: PodSecurity\n  configuration:\n    apiVersion: pod-security.admission.config.k8s.io/v1\n    kind: PodSecurityConfiguration\n    defaults:\n      enforce: \"privileged\"\n      enforce-version: \"latest\"\n    exemptions:\n      usernames: []\n      runtimeClasses: [\"gvisor\"]\n      namespaces: []\nEOF",
+      "sed -i '/--authorization-mode=/a\\    - --admission-control-config-file=/etc/kubernetes/admission/pss.yaml' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      readOnly: true' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\      name: admission' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^    volumeMounts:/a\\    - mountPath: /etc/kubernetes/admission' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\    name: admission' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      type: DirectoryOrCreate' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\      path: /etc/kubernetes/admission' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "sed -i '/^  volumes:/a\\  - hostPath:' /etc/kubernetes/manifests/kube-apiserver.yaml",
+      "kubectl get nodes",
+      "kubectl apply -f /root/builder.yaml",
+      "kubectl apply -f /root/plain-builder.yaml"
+    ],
+    "explanation": "Pod Security exemptions can match the requesting user, the namespace, or the pod's **RuntimeClass**. A RuntimeClass exemption fits sandboxed runtimes: inside gVisor or Kata, a \"privileged\" container has full power over the sandbox kernel but not over the node, so the risk the baseline standard guards against is much smaller.\n\nTreat any exemption as a hole in the policy and make it as narrow as possible. Here nothing else changes: the namespace still enforces baseline for every runc pod. Combine it with admission rules that restrict who may use the exempt RuntimeClass, and make sure the RuntimeClass name cannot be pointed at a non-sandboxed handler (only cluster admins should be able to create or change RuntimeClasses).",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/pod-security-admission/#exemptions",
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/"
+    ]
+  },
+  {
+    "id": "lab-119",
+    "number": 119,
+    "title": "Delete Secrets Nobody Uses",
+    "domain": 4,
+    "difficulty": "medium",
+    "xp": 200,
+    "timeLimitMinutes": 20,
+    "tags": [
+      "secrets",
+      "audit",
+      "cleanup"
+    ],
+    "summary": "Find Secrets that no pod, Ingress or ServiceAccount references and remove them.",
+    "scenario": "Namespace `shop2` contains several Secrets. Some are left over from old deployments and still hold valid credentials.\n\n1. Find every Secret in `shop2` that is **not** referenced by a pod (environment, volume or image pull secret), an Ingress TLS section, or a ServiceAccount.\n2. Write their names to `/root/unused-secrets.txt`, one per line, then delete them.\n3. Every workload must keep running and every referenced Secret must stay.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop2\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: redis-auth\n  namespace: shop2\nstringData:\n  password: \"r3dis\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: es-client\n  namespace: shop2\nstringData:\n  user: \"search\"\n  password: \"es-pass\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: shop-tls\n  namespace: shop2\nstringData:\n  tls.crt: \"cert\"\n  tls.key: \"key\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: old-payment-gateway\n  namespace: shop2\nstringData:\n  api-key: \"pk_live_old\"\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: mysql-legacy\n  namespace: shop2\nstringData:\n  password: \"legacy-db\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cart\n  namespace: shop2\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: cart\n  template:\n    metadata:\n      labels:\n        app: cart\n    spec:\n      containers:\n      - name: cart\n        image: nginx:1.27\n        env:\n        - name: REDIS_PASSWORD\n          valueFrom:\n            secretKeyRef:\n              name: redis-auth\n              key: password\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: search\n  namespace: shop2\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: search\n  template:\n    metadata:\n      labels:\n        app: search\n    spec:\n      containers:\n      - name: search\n        image: nginx:1.27\n        volumeMounts:\n        - name: es\n          mountPath: /etc/es\n          readOnly: true\n      volumes:\n      - name: es\n        secret:\n          secretName: es-client\n",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: cart\n  namespace: shop2\nspec:\n  clusterIP: 10.96.119.10\n  selector:\n    app: cart\n  ports:\n  - port: 80\n    targetPort: 80\n    protocol: TCP\n",
+        "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: shop\n  namespace: shop2\nspec:\n  ingressClassName: nginx\n  tls:\n  - hosts: [\"shop.example.com\"]\n    secretName: shop-tls\n  rules:\n  - host: shop.example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend:\n          service:\n            name: cart\n            port:\n              number: 80\n"
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The unused Secrets are reported",
+        "checks": [
+          {
+            "type": "fileContains",
+            "path": "/root/unused-secrets.txt",
+            "pattern": "^old-payment-gateway$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/unused-secrets.txt",
+            "pattern": "^mysql-legacy$"
+          },
+          {
+            "type": "fileContains",
+            "path": "/root/unused-secrets.txt",
+            "pattern": "redis-auth|es-client|shop-tls",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "They are deleted",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "old-payment-gateway",
+            "namespace": "shop2",
+            "negate": true
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "mysql-legacy",
+            "namespace": "shop2",
+            "negate": true
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Referenced Secrets and workloads are untouched",
+        "checks": [
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "redis-auth",
+            "namespace": "shop2"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "es-client",
+            "namespace": "shop2"
+          },
+          {
+            "type": "resourceExists",
+            "kind": "Secret",
+            "name": "shop-tls",
+            "namespace": "shop2"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "cart",
+            "query": "status.readyReplicas",
+            "namespace": "shop2",
+            "equals": 1
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "search",
+            "query": "status.readyReplicas",
+            "namespace": "shop2",
+            "equals": 1
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "`kubectl get secrets -n shop2` lists the candidates.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl get pods -n shop2 -o yaml | grep -E 'secretName|name: .*' ` and `kubectl get ingress -n shop2 -o yaml | grep secretName` show what is referenced.",
+        "cost": 10
+      },
+      {
+        "text": "Do not forget `secretKeyRef` in env entries, not only volumes.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl get secrets -n shop2",
+      "kubectl get pods -n shop2 -o jsonpath='{range .items[*]}{.spec.volumes[*].secret.secretName} {.spec.containers[*].env[*].valueFrom.secretKeyRef.name}{\"\\n\"}{end}'",
+      "kubectl get ingress -n shop2 -o jsonpath='{.items[*].spec.tls[*].secretName}'",
+      "printf 'old-payment-gateway\\nmysql-legacy\\n' > /root/unused-secrets.txt",
+      "kubectl delete secret old-payment-gateway mysql-legacy -n shop2"
+    ],
+    "explanation": "Unused Secrets are pure risk: they still hold valid credentials, nobody watches them, and they are included in every backup and every `list secrets` leak. Kubernetes has no built-in \"unused\" flag, so an audit has to collect references from every place that can use a Secret: pod volumes (`secret`, `projected`), `env[].valueFrom.secretKeyRef`, `envFrom[].secretRef`, `imagePullSecrets` (on pods and ServiceAccounts), Ingress `tls[].secretName`, and controllers that reference Secrets by name (cert-manager, external-dns, operators).\n\nBefore deleting, check with the owners or at least the audit log for recent reads, and revoke the credentials at their source. Deleting the Kubernetes object does not invalidate a key that was copied elsewhere.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/secrets-good-practices/",
+      "https://kubernetes.io/docs/concepts/configuration/secret/"
+    ]
+  },
+  {
+    "id": "lab-120",
+    "number": 120,
+    "title": "Capstone: Isolate a Payment Ledger",
+    "domain": 4,
+    "difficulty": "expert",
+    "xp": 500,
+    "timeLimitMinutes": 40,
+    "tags": [
+      "capstone",
+      "secrets",
+      "runtimeclass",
+      "mtls",
+      "pss",
+      "securitycontext"
+    ],
+    "summary": "Apply every Domain 4 control to one service: private image pull, sandboxed runtime, file-mounted immutable secret, restricted pods and strict mTLS.",
+    "scenario": "Deployment `ledger` in namespace `vault` (manifest `/root/ledger.yaml`) signs payment batches. It is currently broken (it cannot pull its image) and badly exposed. Fix it so that:\n\n1. **Image**: pods pull `registry.corp.example.com/payments/ledger:2.4.1` with a pull secret `corp-registry` (credentials in `/root/registry-credentials.txt`) set on the pod spec.\n2. **Secret**: `ledger-signing` is **immutable** and mounted read-only at `/etc/ledger` with mode `0400` instead of being exposed as the `SIGNING_KEY` environment variable.\n3. **Runtime**: pods run in the `gvisor` RuntimeClass (create it, handler `runsc`).\n4. **Pod Security**: the namespace enforces **restricted**, and the pods comply, with a read-only root filesystem.\n5. **mTLS**: the namespace joins the Istio mesh (injection on) with **STRICT** mTLS for the whole namespace.\n\nThe Deployment must be available afterwards, with the sidecar injected.",
+    "setup": {
+      "resources": [
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: istiod\n  namespace: istio-system\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: istiod\n      istio: pilot\n  template:\n    metadata:\n      labels:\n        app: istiod\n        istio: pilot\n    spec:\n      containers:\n      - name: istiod\n        image: docker.io/istio/pilot:1.23.2\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: vault\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: ledger-signing\n  namespace: vault\nstringData:\n  key: \"ed25519:9f2c7a41\"\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: vault\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n        env:\n        - name: SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: ledger-signing\n              key: key\n"
+      ],
+      "files": [
+        {
+          "path": "/root/ledger.yaml",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: vault\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n        env:\n        - name: SIGNING_KEY\n          valueFrom:\n            secretKeyRef:\n              name: ledger-signing\n              key: key\n"
+        },
+        {
+          "path": "/root/registry-credentials.txt",
+          "content": "server:   registry.corp.example.com\nusername: robot-k8s-pull\npassword: Zq8u4Kp2vW7tR1xe\n",
+          "mode": "600"
+        }
+      ]
+    },
+    "objectives": [
+      {
+        "id": "o1",
+        "text": "The image is pulled with a pull secret",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.imagePullSecrets[0].name",
+            "namespace": "vault",
+            "equals": "corp-registry"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "corp-registry",
+            "query": "type",
+            "namespace": "vault",
+            "equals": "kubernetes.io/dockerconfigjson"
+          }
+        ]
+      },
+      {
+        "id": "o2",
+        "text": "The signing key is immutable and file-mounted",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Secret",
+            "name": "ledger-signing",
+            "query": "immutable",
+            "namespace": "vault",
+            "equals": true
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n vault deploy/ledger -c ledger -- env",
+            "notContains": "ed25519:9f2c7a41"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n vault deploy/ledger -c ledger -- cat /etc/ledger/key",
+            "contains": "ed25519:9f2c7a41"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.volumes[0].secret.defaultMode",
+            "namespace": "vault",
+            "equals": 256
+          }
+        ]
+      },
+      {
+        "id": "o3",
+        "text": "Pods run in gVisor",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "RuntimeClass",
+            "name": "gvisor",
+            "query": "handler",
+            "equals": "runsc"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl exec -n vault deploy/ledger -c ledger -- uname -r",
+            "matches": "^4\\.4\\.0"
+          }
+        ]
+      },
+      {
+        "id": "o4",
+        "text": "The namespace enforces restricted and the pods comply",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "vault",
+            "query": "metadata.labels['pod-security.kubernetes.io/enforce']",
+            "equals": "restricted"
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            "namespace": "vault",
+            "equals": true
+          },
+          {
+            "type": "resourceField",
+            "kind": "Deployment",
+            "name": "ledger",
+            "query": "status.readyReplicas",
+            "namespace": "vault",
+            "equals": 1
+          }
+        ]
+      },
+      {
+        "id": "o5",
+        "text": "The namespace is in the mesh with STRICT mTLS",
+        "checks": [
+          {
+            "type": "resourceField",
+            "kind": "Namespace",
+            "name": "vault",
+            "query": "metadata.labels['istio-injection']",
+            "equals": "enabled"
+          },
+          {
+            "type": "resourceField",
+            "kind": "PeerAuthentication",
+            "name": "default",
+            "query": "spec.mtls.mode",
+            "namespace": "vault",
+            "equals": "STRICT"
+          },
+          {
+            "type": "commandOutput",
+            "command": "kubectl get pods -n vault -l app=ledger -o jsonpath='{.items[*].spec.containers[*].name}'",
+            "contains": "istio-proxy"
+          }
+        ]
+      }
+    ],
+    "hints": [
+      {
+        "text": "Start with what blocks the pods: `kubectl describe` shows the pull error. Create the docker-registry Secret first.",
+        "cost": 5
+      },
+      {
+        "text": "`kubectl patch secret ledger-signing -n vault -p '{\"immutable\":true}'` keeps its data.",
+        "cost": 5
+      },
+      {
+        "text": "Label the namespace (restricted and istio-injection) before applying the new Deployment, so that the new pods are checked and injected.",
+        "cost": 15
+      },
+      {
+        "text": "The image runs as uid 10001. Restricted needs `runAsNonRoot`, `seccompProfile`, `allowPrivilegeEscalation: false` and `drop: [\"ALL\"]`.",
+        "cost": 10
+      }
+    ],
+    "solution": [
+      "kubectl create secret docker-registry corp-registry -n vault --docker-server=registry.corp.example.com --docker-username=robot-k8s-pull --docker-password=Zq8u4Kp2vW7tR1xe",
+      "kubectl patch secret ledger-signing -n vault -p '{\"immutable\":true}'",
+      "cat <<'EOF' > /root/gvisor.yaml\napiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: gvisor\nhandler: runsc\nEOF",
+      "kubectl apply -f /root/gvisor.yaml",
+      "kubectl label namespace vault pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest istio-injection=enabled",
+      "cat <<'EOF' > /root/strict.yaml\napiVersion: security.istio.io/v1\nkind: PeerAuthentication\nmetadata:\n  name: default\n  namespace: vault\nspec:\n  mtls:\n    mode: STRICT\nEOF",
+      "kubectl apply -f /root/strict.yaml",
+      "cat <<'EOF' > /root/ledger.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ledger\n  namespace: vault\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ledger\n  template:\n    metadata:\n      labels:\n        app: ledger\n    spec:\n      runtimeClassName: gvisor\n      imagePullSecrets:\n      - name: corp-registry\n      securityContext:\n        runAsNonRoot: true\n        seccompProfile:\n          type: RuntimeDefault\n      containers:\n      - name: ledger\n        image: registry.corp.example.com/payments/ledger:2.4.1\n        securityContext:\n          allowPrivilegeEscalation: false\n          readOnlyRootFilesystem: true\n          capabilities:\n            drop: [\"ALL\"]\n        volumeMounts:\n        - name: signing\n          mountPath: /etc/ledger\n          readOnly: true\n      volumes:\n      - name: signing\n        secret:\n          secretName: ledger-signing\n          defaultMode: 0400\nEOF",
+      "kubectl apply -f /root/ledger.yaml",
+      "kubectl get pods -n vault",
+      "kubectl exec -n vault deploy/ledger -c ledger -- uname -r"
+    ],
+    "explanation": "Each control in this lab closes a different path:\n\n- **Private registry with a pull secret**: the image cannot be pulled (or replaced) by anyone without the robot credentials.\n- **Immutable, file-mounted Secret**: the key cannot be swapped through the API and does not leak through the environment.\n- **gVisor**: a kernel exploit in the ledger hits the sandbox kernel, not the node.\n- **Restricted Pod Security with a read-only root filesystem**: no root, no capabilities, no privilege escalation, nowhere to write tools.\n- **STRICT mTLS**: only workloads with a mesh identity can talk to the ledger, and the traffic is encrypted.\n\nOrder matters when several admission controls interact: label the namespace before rolling the Deployment so that the new pods are both checked against restricted and injected with the sidecar. The injected `istio-proxy` container is itself restricted-compliant (non-root, no capabilities), which is why it passes the same policy.",
+    "references": [
+      "https://kubernetes.io/docs/concepts/security/",
+      "https://istio.io/latest/docs/concepts/security/",
+      "https://kubernetes.io/docs/concepts/containers/runtime-class/"
+    ]
+  }
+]

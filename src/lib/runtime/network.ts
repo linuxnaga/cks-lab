@@ -202,7 +202,8 @@ export function podListens(pod: K8sObject, port: number): boolean {
   if (declared.includes(port)) return true;
   const images = containers.map((c) => String(c.image ?? ""));
   const implicit: [RegExp, number[]][] = [
-    [/nginx|httpd|apache/, [80]],
+    [/nginx-unprivileged/, [8080]],
+    [/(^|\/)(nginx|httpd|apache)(?!.*unprivileged)/, [80]],
     [/redis/, [6379]],
     [/postgres/, [5432]],
     [/mysql|mariadb/, [3306]],

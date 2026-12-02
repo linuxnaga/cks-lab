@@ -2,6 +2,7 @@
 import type { MockRuntime } from "../runtime";
 import type { CmdResult } from "../shell";
 import { resolveKind, type K8sObject } from "../k8s";
+import { authorizationDenies, mtlsRejects } from "../mesh";
 import { canResolveDns, evaluateConnectivity, podListens, resolveTarget } from "../network";
 import { decodePem, formatSubject } from "../crypto";
 import { fromBase64 } from "../crypto";
@@ -56,7 +57,7 @@ function parseUrl(raw: string): ParsedUrl | null {
 
 type Probe =
   | { ok: true; body: string; status: number; headers?: string; tlsSubject?: string; tlsIssuer?: string; selfSigned?: boolean; ip: string }
-  | { ok: false; kind: "dns" | "timeout" | "refused"; ip?: string; message?: string };
+  | { ok: false; kind: "dns" | "timeout" | "refused" | "reset"; ip?: string; message?: string };
 
 function ingressProbe(rt: MockRuntime, url: ParsedUrl): Probe | null {
   const ings = rt.cluster.list("Ingress", null);
@@ -106,7 +107,7 @@ function resolveTargetRt(rt: MockRuntime, host: string, port: number, ns: string
   return resolveTarget(rt.cluster, host, port, ns);
 }
 
-export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "TCP"): Probe {
+export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "TCP", method = "GET"): Probe {
   const fromNs = src.pod?.metadata.namespace ?? "default";
   if (!src.pod) {
     const ing = ingressProbe(rt, url);
@@ -133,6 +134,10 @@ export function probe(rt: MockRuntime, src: Source, url: ParsedUrl, protocol = "
     return { ok: true, status: 200, body: `<!doctype html><html><head><title>${url.host}</title></head><body>${url.host}</body></html>\n`, ip: ep.ip };
   }
   if (ep.pod && !podListens(ep.pod, target.port)) return { ok: false, kind: "refused", ip: ep.ip };
+  if (ep.pod && mtlsRejects(rt.cluster, src.pod, ep.pod, target.port)) return { ok: false, kind: "reset", ip: ep.ip, message: "plaintext rejected by STRICT mTLS" };
+  if (ep.pod && url.scheme !== "tcp" && authorizationDenies(rt.cluster, src.pod, ep.pod, { method, path: url.path.split("?")[0] || "/", port: target.port })) {
+    return { ok: true, status: 403, body: "RBAC: access denied", headers: "HTTP/1.1 403 Forbidden\ncontent-length: 19\ncontent-type: text/plain\nserver: istio-envoy\n", ip: ep.ip };
+  }
   return { ok: true, status: 200, body: httpBody(ep.pod, url.path), ip: ep.ip };
 }
 
@@ -166,11 +171,13 @@ export function curl(rt: MockRuntime, argv: string[], src: Source): CmdResult {
   const url = parseUrl(raw);
   if (!url) return { stderr: `curl: (3) URL rejected: Malformed input to a URL function\n`, code: 3 };
   const timeout = Number(a.flags.m ?? a.flags["max-time"] ?? a.flags["connect-timeout"] ?? 0);
-  const res = probe(rt, src, url);
+  const method = String(a.flags.X ?? (a.flags.d !== undefined ? "POST" : a.flags.I || a.flags.head ? "HEAD" : "GET")).toUpperCase();
+  const res = probe(rt, src, url, "TCP", method);
   const silent = !!(a.flags.s || a.flags.silent) && !a.flags.S;
   if (!res.ok) {
     if (res.kind === "dns") return { stderr: silent ? "" : `curl: (6) Could not resolve host: ${url.host}\n`, code: 6 };
     if (res.kind === "refused") return { stderr: silent ? "" : `curl: (7) Failed to connect to ${url.host} port ${url.port} after 2 ms: Couldn't connect to server\n`, code: 7 };
+    if (res.kind === "reset") return { stderr: silent ? "" : "curl: (56) Recv failure: Connection reset by peer\n", code: 56 };
     const ms = timeout ? timeout * 1000 + 1 : 130_001;
     return { stderr: silent ? "" : `curl: (28) Failed to connect to ${url.host} port ${url.port} after ${ms} ms: ${timeout ? "Timeout was reached" : "Connection timed out"}\n`, code: 28 };
   }
@@ -203,10 +210,12 @@ export function wget(rt: MockRuntime, argv: string[], src: Source): CmdResult {
   const res = probe(rt, src, url);
   if (!res.ok) {
     if (res.kind === "dns") return { stderr: `wget: bad address '${url.host}${url.port !== 80 && url.port !== 443 ? ":" + url.port : ""}'\n`, code: 1 };
+    if (res.kind === "reset") return { stderr: `Connecting to ${url.host}${url.port !== 80 ? ":" + url.port : ""} (${res.ip ?? url.host}:${url.port})\nwget: error getting response: Connection reset by peer\n`, code: 1 };
     if (res.kind === "refused") return { stderr: `Connecting to ${url.host}${url.port !== 80 ? ":" + url.port : ""} (${res.ip ?? url.host}:${url.port})\nwget: can't connect to remote host (${res.ip ?? url.host}): Connection refused\n`, code: 1 };
     return { stderr: `Connecting to ${url.host}${url.port !== 80 ? ":" + url.port : ""} (${res.ip ?? url.host}:${url.port})\nwget: download timed out\n`, code: 1 };
   }
   const header = a.flags.q ? "" : `Connecting to ${url.host} (${res.ip}:${url.port})\n`;
+  if (res.status >= 400) return { stderr: `${header}wget: server returned error: HTTP/1.1 ${res.status} ${res.status === 403 ? "Forbidden" : res.status === 404 ? "Not Found" : res.status === 401 ? "Unauthorized" : "Error"}\n`, code: 1 };
   if (a.flags.spider) return { stderr: header + (a.flags.q ? "" : "remote file exists\n"), code: 0 };
   if (a.flags.O === "-" || a.flags.q) return { stdout: res.body, stderr: header, code: 0 };
   if (!src.pod) rt.vfs.write(`${rt.state.cwd}/index.html`, res.body);
@@ -219,7 +228,7 @@ export function nc(rt: MockRuntime, argv: string[], src: Source): CmdResult {
   if (!host || !portStr) return { stderr: "usage: nc [-46CDdFhklNnrStUuvZz] [-w timeout] [destination] [port]\n", code: 1 };
   const port = Number(portStr);
   const res = probe(rt, src, { scheme: "tcp", host, port, path: "/" }, a.flags.u ? "UDP" : "TCP");
-  if (res.ok) return { stderr: a.flags.v ? `${host} (${res.ip}:${port}) open\n` : "", code: 0 };
+  if (res.ok || res.kind === "reset") return { stderr: a.flags.v ? `${host} (${res.ok ? res.ip : res.ip ?? host}:${port}) open\n` : "", code: 0 };
   if (res.kind === "dns") return { stderr: `nc: bad address '${host}'\n`, code: 1 };
   if (res.kind === "refused") return { stderr: a.flags.v ? `nc: ${host} (${res.ip}:${port}): Connection refused\n` : "", code: 1 };
   return { stderr: a.flags.v || a.flags.w ? `nc: ${host} (${res.ip}:${port}): Operation timed out\n` : "", code: 1 };

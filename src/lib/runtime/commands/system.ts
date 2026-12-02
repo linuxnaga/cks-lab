@@ -5,7 +5,7 @@ import { abs, fail, ok, parseArgs, table, C } from "./util";
 import { COMPONENTS, K8S_VERSION, MANIFEST_PATH, NODE_IP, parseStaticPod } from "../control-plane";
 import { K8S_PATCH_RELEASES } from "../packages";
 import { shortHash, queryOne, type K8sObject } from "../k8s";
-import { lookupImage, normalizeImage } from "../images";
+import { imageRepository, lookupImage, normalizeImage } from "../images";
 import { decodePem, fromBase64, sha256 } from "../crypto";
 import { curl, nc, wget } from "./net";
 import { falcoAlerts } from "./security";
@@ -179,6 +179,11 @@ const journalctl: Command = (ctx) => {
   return ok(text);
 };
 
+/** The host PID of a container's init process, as `crictl inspect` and `ps` report it. */
+export function containerPid(id: string): number {
+  return 31000 + (parseInt(id.slice(0, 4), 36) % 9000);
+}
+
 function processes(ctx: CmdCtx): { user: string; pid: number; cmd: string }[] {
   const procs: { user: string; pid: number; cmd: string }[] = [
     { user: "root", pid: 1, cmd: "/sbin/init" },
@@ -205,11 +210,13 @@ function processes(ctx: CmdCtx): { user: string; pid: number; cmd: string }[] {
   }
   for (const p of ctx.rt.cluster.list("Pod", null)) {
     if (((p as Spec).status as Spec | undefined)?.phase !== "Running") continue;
+    const statuses = ((((p as Spec).status as Spec | undefined)?.containerStatuses as Spec[] | undefined) ?? []);
     for (const c of ((p.spec as Spec).containers as Spec[]) ?? []) {
+      const cid = String(statuses.find((x) => x.name === c.name)?.containerID ?? "").replace("containerd://", "") || shortHash(p.metadata.name + String(c.name), 26);
       const sc = (c.securityContext ?? {}) as Spec;
       const uid = sc.runAsUser ?? (((p.spec as Spec).securityContext as Spec | undefined)?.runAsUser) ?? 0;
       const cmdline = [...(((c.command as string[]) ?? []) as string[]), ...(((c.args as string[]) ?? []) as string[])].join(" ") || (String(c.image).includes("nginx") ? "nginx: master process nginx -g daemon off;" : String(c.image).includes("redis") ? "redis-server *:6379" : "sleep 3600");
-      procs.push({ user: uid === 0 ? "root" : String(uid), pid: pid++, cmd: cmdline });
+      procs.push({ user: uid === 0 ? "root" : String(uid), pid: containerPid(cid), cmd: cmdline });
     }
   }
   return procs;
@@ -223,7 +230,8 @@ const ps: Command = (ctx) => {
 };
 
 const pgrep: Command = (ctx) => {
-  const full = ctx.argv.includes("-a") || ctx.argv.includes("-f");
+  const flags = ctx.argv.slice(1).filter((x) => /^-[a-z]+$/.test(x)).join("");
+  const full = flags.includes("a");
   const pat = ctx.argv.slice(1).filter((x) => !x.startsWith("-"))[0] ?? "";
   const matches = processes(ctx).filter((p) => p.cmd.includes(pat));
   if (!matches.length) return { code: 1 };
@@ -317,7 +325,7 @@ function containers(ctx: CmdCtx): CriContainer[] {
 const crictl: Command = (ctx) => {
   const [sub, ...rest] = ctx.argv.slice(1);
   if (!ctx.rt.state.services.containerd?.active) return fail('E0115 09:00:00.000000   validate service connection: validate CRI v1 runtime API for endpoint "unix:///run/containerd/containerd.sock": rpc error: code = Unavailable desc = connection error');
-  const a = parseArgs(rest, { bool: ["a", "all", "q", "quiet", "v", "verbose", "latest", "l"], string: ["name", "namespace", "pod", "p", "o", "output", "label", "state", "tail", "image"] });
+  const a = parseArgs(rest, { bool: ["a", "all", "q", "quiet", "v", "verbose", "latest", "l", "digests"], string: ["name", "namespace", "pod", "p", "o", "output", "label", "state", "tail", "image", "template"] });
   const list = containers(ctx);
   const nameRe = a.flags.name ? new RegExp(String(a.flags.name)) : undefined;
   switch (sub) {
@@ -348,12 +356,17 @@ const crictl: Command = (ctx) => {
       const imgs = new Set(list.map((c) => c.image).filter((i) => i.includes(":") || i.includes("/")));
       for (const c of COMPONENTS) imgs.add(c === "etcd" ? "registry.k8s.io/etcd:3.5.15-0" : `registry.k8s.io/${c}:${ctx.rt.apiServerVersion()}`);
       imgs.add("registry.k8s.io/pause:3.10");
-      return ok(table([["IMAGE", "TAG", "IMAGE ID", "SIZE"], ...[...imgs].sort().map((i) => {
-        const n = normalizeImage(i);
-        const idx = n.lastIndexOf(":");
-        const repo = n.includes("/") || n.includes(".") ? n.slice(0, idx) : `docker.io/library/${n.slice(0, idx)}`;
-        return [repo, n.slice(idx + 1), (lookupImage(i)?.digest ?? "sha256:" + shortHash(i, 13)).replace("sha256:", "").slice(0, 13), lookupImage(i)?.size ?? "24.5MB"];
-      })]));
+      const digests = !!a.flags.digests;
+      const rows = [...imgs].map((i) => {
+        const n = normalizeImage(i).split("@")[0];
+        const tag = n.match(/:([^/:]+)$/)?.[1] ?? "<none>";
+        const info = lookupImage(i);
+        const digest = info?.digest ?? `sha256:${sha256(`image:${i}`)}`;
+        return [imageRepository(i), i.includes("@") && !/:[^/:]+@/.test(i) ? "<none>" : tag, ...(digests ? [digest.replace("sha256:", "").slice(0, 13)] : []), digest.replace("sha256:", "").slice(0, 13), info?.size ?? "24.5MB"];
+      });
+      const seen = new Set<string>();
+      const unique = rows.filter((r) => !seen.has(r.join(" ")) && !!seen.add(r.join(" "))).sort((x, y) => x[0].localeCompare(y[0]) || x[1].localeCompare(y[1]));
+      return ok(table([["IMAGE", "TAG", ...(digests ? ["DIGEST"] : []), "IMAGE ID", "SIZE"], ...unique]));
     }
     case "inspect": {
       const id = a.positional[0];
@@ -362,9 +375,17 @@ const crictl: Command = (ctx) => {
       const sc = (c.container?.securityContext ?? {}) as Spec;
       const info = {
         status: { id: c.id, metadata: { attempt: c.attempt, name: c.name }, state: c.state === "Running" ? "CONTAINER_RUNNING" : "CONTAINER_EXITED", image: { image: c.image }, labels: { "io.kubernetes.container.name": c.name, "io.kubernetes.pod.name": c.pod, "io.kubernetes.pod.namespace": c.ns }, mounts: (((c.container?.volumeMounts as Spec[]) ?? []).map((m) => ({ containerPath: m.mountPath, readonly: !!m.readOnly }))) },
-        info: { sandboxID: c.podId, pid: 31000 + (parseInt(c.id.slice(0, 4), 36) % 9000), runtimeSpec: { process: { user: { uid: Number(sc.runAsUser ?? 0), gid: Number(sc.runAsGroup ?? 0) }, args: [...(((c.container?.command as string[]) ?? []) as string[]), ...(((c.container?.args as string[]) ?? []) as string[])], capabilities: { bounding: sc.privileged ? ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "..."] : ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_SETGID", "CAP_SETUID"] }, apparmorProfile: ((sc.appArmorProfile as Spec | undefined)?.localhostProfile as string | undefined) ?? "cri-containerd.apparmor.d" }, root: { readonly: sc.readOnlyRootFilesystem === true } }, privileged: sc.privileged === true },
+        info: { sandboxID: c.podId, pid: containerPid(c.id), runtimeSpec: { process: { user: { uid: Number(sc.runAsUser ?? 0), gid: Number(sc.runAsGroup ?? 0) }, args: [...(((c.container?.command as string[]) ?? []) as string[]), ...(((c.container?.args as string[]) ?? []) as string[])], capabilities: { bounding: sc.privileged ? ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "..."] : ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_SETGID", "CAP_SETUID"] }, apparmorProfile: ((sc.appArmorProfile as Spec | undefined)?.localhostProfile as string | undefined) ?? "cri-containerd.apparmor.d" }, root: { readonly: sc.readOnlyRootFilesystem === true } }, privileged: sc.privileged === true },
       };
-      if (a.flags.o === "go-template" || rest.some((x) => x.startsWith("--template"))) return ok(`${info.info.pid}\n`);
+      if (a.flags.template !== undefined || (a.flags.o ?? a.flags.output) === "go-template") {
+        // Minimal go-template support: {{.path.to.field}} placeholders.
+        const tpl = String(a.flags.template ?? "{{.info.pid}}");
+        const text = tpl.replace(/\{\{\s*\.([A-Za-z0-9_.]+)\s*\}\}/g, (_m, path: string) => {
+          const v = path.split(".").reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), info);
+          return v === undefined ? "<no value>" : typeof v === "object" ? JSON.stringify(v) : String(v);
+        });
+        return ok(text.endsWith("\n") ? text : `${text}\n`);
+      }
       return ok(JSON.stringify(info, null, 2) + "\n");
     }
     case "inspectp": {

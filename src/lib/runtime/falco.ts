@@ -15,6 +15,52 @@ export interface FalcoRule {
   enabled: boolean;
   tags?: string[];
   source: string;
+  exceptions?: FalcoException[];
+}
+
+export interface FalcoException {
+  name: string;
+  fields: string[] | string;
+  comps?: string[] | string;
+  values?: unknown[];
+}
+
+function mergeExceptions(existing: FalcoException[] | undefined, extra: FalcoException[]): FalcoException[] {
+  const out = (existing ?? []).map((e) => ({ ...e, values: [...(e.values ?? [])] }));
+  for (const x of extra) {
+    const same = out.find((e) => e.name === x.name);
+    if (same) same.values = [...(same.values ?? []), ...(x.values ?? [])];
+    else out.push({ ...x, values: [...(x.values ?? [])] });
+  }
+  return out;
+}
+
+const quote = (v: unknown) => `"${String(v).replace(/"/g, '\\"')}"`;
+
+/** The condition a rule effectively evaluates: its own condition minus its exceptions. */
+export function effectiveCondition(rule: FalcoRule): string {
+  const parts: string[] = [];
+  for (const ex of rule.exceptions ?? []) {
+    const fields = Array.isArray(ex.fields) ? ex.fields : [ex.fields];
+    const single = !Array.isArray(ex.fields);
+    const comps = Array.isArray(ex.comps) ? ex.comps : fields.map(() => (ex.comps as string | undefined) ?? (single ? "in" : "="));
+    for (const v of ex.values ?? []) {
+      if (single) {
+        const vals = Array.isArray(v) ? v : [v];
+        const op = comps[0] ?? "in";
+        parts.push(op === "in" ? `${fields[0]} in (${vals.map(quote).join(", ")})` : `${fields[0]} ${op} ${quote(vals[0])}`);
+        continue;
+      }
+      const vals = Array.isArray(v) ? v : [v];
+      const conj = fields.map((f, i) => {
+        const op = comps[i] ?? "=";
+        const val = vals[i];
+        return op === "in" ? `${f} in (${(Array.isArray(val) ? val : [val]).map(quote).join(", ")})` : `${f} ${op} ${quote(val)}`;
+      });
+      parts.push(`(${conj.join(" and ")})`);
+    }
+  }
+  return parts.length ? `(${rule.condition}) and not (${parts.join(" or ")})` : rule.condition;
 }
 
 export interface FalcoRuleset {
@@ -57,7 +103,8 @@ export function loadRuleset(files: { path: string; content: string }[]): FalcoRu
         if (existing && (append || override || (Object.keys(item).length <= 2 && "enabled" in item))) {
           if (item.condition) existing.condition = append || override?.condition === "append" ? `${existing.condition} ${item.condition}` : String(item.condition);
           if (item.output) existing.output = override?.output === "append" ? `${existing.output} ${item.output}` : String(item.output);
-          if (item.priority) existing.priority = String(item.priority);
+          if (item.priority) existing.priority = String(item.priority).toUpperCase();
+          if (Array.isArray(item.exceptions)) existing.exceptions = append || override?.exceptions === "append" ? mergeExceptions(existing.exceptions, item.exceptions as FalcoException[]) : (item.exceptions as FalcoException[]);
           if (item.desc) existing.desc = String(item.desc);
           if ("enabled" in item) existing.enabled = item.enabled !== false;
           continue;
@@ -66,7 +113,7 @@ export function loadRuleset(files: { path: string; content: string }[]): FalcoRu
           rs.errors.push(`${f.path}: Rule "${name}" is missing required fields (desc, condition, output, priority)`);
           continue;
         }
-        const rule: FalcoRule = { rule: name, desc: String(item.desc ?? ""), condition: String(item.condition), output: String(item.output).trim(), priority: String(item.priority).toUpperCase(), enabled: item.enabled !== false, tags: item.tags as string[] | undefined, source: f.path };
+        const rule: FalcoRule = { rule: name, desc: String(item.desc ?? ""), condition: String(item.condition), output: String(item.output).trim(), priority: String(item.priority).toUpperCase(), enabled: item.enabled !== false, tags: item.tags as string[] | undefined, source: f.path, exceptions: Array.isArray(item.exceptions) ? (item.exceptions as FalcoException[]) : undefined };
         if (existing) rs.rules[rs.rules.indexOf(existing)] = rule;
         else rs.rules.push(rule);
       }
@@ -185,6 +232,8 @@ class Parser {
     const tk = this.next();
     if (!tk) throw new Error("unexpected end of condition");
     if (tk.t === "word" || tk.t === "str") return [tk.v];
+    // `evt.dir=<` and `evt.dir=>`: the direction markers look like operators.
+    if (tk.t === "op" && (tk.v === "<" || tk.v === ">")) return [tk.v];
     throw new Error("expected value");
   }
   expandList(name: string, seen = new Set<string>()): string[] {
@@ -302,18 +351,50 @@ export function formatOutput(rule: FalcoRule, e: FalcoEvent): string {
   return `${time}: ${PRIORITY_NAME[rule.priority] ?? rule.priority} ${body}`;
 }
 
-export function evaluate(rs: FalcoRuleset, events: FalcoEvent[]): { alerts: string[]; errors: string[] } {
-  const alerts: string[] = [];
+export const PRIORITIES = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFORMATIONAL", "DEBUG"];
+const prioIndex = (p: string) => {
+  const u = p.toUpperCase() === "INFO" ? "INFORMATIONAL" : p.toUpperCase();
+  const i = PRIORITIES.indexOf(u);
+  return i < 0 ? PRIORITIES.length : i;
+};
+
+export interface FalcoAlert {
+  rule: FalcoRule;
+  event: FalcoEvent;
+  text: string;
+}
+
+/** Evaluates events against the ruleset; `minPriority` drops less severe rules, like falco.yaml's `priority`. */
+export function evaluateDetailed(rs: FalcoRuleset, events: FalcoEvent[], minPriority = "DEBUG"): { alerts: FalcoAlert[]; errors: string[] } {
+  const alerts: FalcoAlert[] = [];
   const errors: string[] = [...rs.errors];
   const compiled: { rule: FalcoRule; node: Node }[] = [];
   for (const r of rs.rules) {
     if (!r.enabled) continue;
     try {
-      compiled.push({ rule: r, node: compileCondition(r.condition, rs) });
+      compiled.push({ rule: r, node: compileCondition(effectiveCondition(r), rs) });
     } catch (err) {
       errors.push(`Rule "${r.rule}" (${r.source}): ${(err as Error).message}`);
     }
   }
-  for (const e of events) for (const { rule, node } of compiled) if (evalNode(node, e, rs)) alerts.push(formatOutput(rule, e));
+  const max = prioIndex(minPriority);
+  for (const e of events) for (const { rule, node } of compiled) if (prioIndex(rule.priority) <= max && evalNode(node, e, rs)) alerts.push({ rule, event: e, text: formatOutput(rule, e) });
   return { alerts, errors };
+}
+
+export function evaluate(rs: FalcoRuleset, events: FalcoEvent[], minPriority = "DEBUG"): { alerts: string[]; errors: string[] } {
+  const res = evaluateDetailed(rs, events, minPriority);
+  return { alerts: res.alerts.map((a) => a.text), errors: res.errors };
+}
+
+/** An alert in Falco's json_output format. */
+export function alertJson(a: FalcoAlert, hostname: string): string {
+  const fields: Record<string, unknown> = {};
+  for (const m of a.rule.output.matchAll(/%([a-zA-Z0-9_.\[\]]+)/g)) {
+    const v = field(a.event, m[1]);
+    fields[m[1]] = v === undefined ? null : v;
+  }
+  const text = a.text.replace(/^\S+: \S+ /, "");
+  const t = String(a.event["evt.datetime"] ?? `2026-01-15T${String(a.event["evt.time"] ?? "09:41:12.482915203")}Z`);
+  return JSON.stringify({ hostname, output: `${String(a.event["evt.time"] ?? "09:41:12.482915203")}: ${PRIORITY_NAME[a.rule.priority] ?? a.rule.priority} ${text}`, output_fields: fields, priority: PRIORITY_NAME[a.rule.priority] ?? a.rule.priority, rule: a.rule.rule, source: "syscall", tags: a.rule.tags ?? [], time: t });
 }

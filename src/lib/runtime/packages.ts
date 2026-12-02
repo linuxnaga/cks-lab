@@ -113,6 +113,11 @@ export const CATALOG: Record<string, CatalogEntry> = {
     unit: { port: 161, description: "Simple Network Management Protocol (SNMP) Daemon.", command: "/usr/sbin/snmpd -LOw -u Debian-snmp -g Debian-snmp -I -smux,mteTrigger,mteTriggerConf -f -p /run/snmpd.pid" },
     configFiles: { "/etc/snmp/snmpd.conf": "agentaddress udp:161\nrocommunity public default\n" },
   },
+  gcc: { versions: ["4:11.2.0-1ubuntu1"], description: "GNU C compiler", repo: UBUNTU, binaries: { "/usr/bin/gcc": () => "gcc 11.2.0" } },
+  make: { versions: ["4.3-4.1build1"], description: "utility for directing compilation", repo: UBUNTU, binaries: { "/usr/bin/make": () => "GNU Make 4.3" } },
+  gdb: { versions: ["12.1-0ubuntu1~22.04.2"], description: "GNU Debugger", repo: UBUNTU, binaries: { "/usr/bin/gdb": () => "GNU gdb 12.1" } },
+  strace: { versions: ["5.16-0ubuntu3"], description: "System call tracer", repo: UBUNTU, binaries: { "/usr/bin/strace": () => "strace 5.16" } },
+  tcpdump: { versions: ["4.99.1-3ubuntu0.2"], description: "command-line network traffic analyzer", repo: UBUNTU, binaries: { "/usr/bin/tcpdump": () => "tcpdump 4.99.1" } },
   "etcd-client": { versions: ["3.3.25+dfsg-7ubuntu0.22.04.1"], description: "highly-available key value store -- client", repo: UNIVERSE },
 };
 
